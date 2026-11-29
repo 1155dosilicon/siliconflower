@@ -59,7 +59,7 @@ Esta lista é tudo o que **deve** ser diferente entre os sistemas. Fora daqui, o
 
 ## Requisitos mínimos
 
-A tabela está no README (Requisitos no Linux). As versões de glibc (2.25 no app, 2.17 no agente) foram medidas nos binários da 0.8.0; kernel e CPU vêm da [documentação do Bun](https://bun.sh/docs/installation). Ao subir a versão do Electron ou do Bun, meça de novo:
+A tabela está no [Guia de uso](GUIA.md#requisitos-no-linux). As versões de glibc (2.25 no app, 2.17 no agente) foram medidas nos binários da 0.8.0; kernel e CPU vêm da [documentação do Bun](https://bun.sh/docs/installation). Ao subir a versão do Electron ou do Bun, meça de novo:
 
 ```bash
 objdump -T dist-desktop/linux-unpacked/siliconflower-desktop | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1

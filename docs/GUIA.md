@@ -1,0 +1,294 @@
+# Guia de uso do Siliconflower
+
+O [README](../README.md) é o resumo. Este guia traz os detalhes: instalação em cada sistema, a interface, a configuração completa, o agente no terminal, o servidor MCP e o que fazer quando algo dá errado.
+
+- [Instalação](#instalação)
+- [Interface](#interface)
+- [Configuração](#configuração)
+- [No terminal (`siliconflower run`)](#no-terminal-siliconflower-run)
+- [Servidor MCP (`siliconflower mcp`)](#servidor-mcp-siliconflower-mcp)
+- [Diagnóstico](#diagnóstico)
+- [Problemas comuns](#problemas-comuns)
+
+O mesmo código roda em todos os sistemas; o que muda entre eles está em [PLATAFORMAS.md](PLATAFORMAS.md).
+
+---
+
+## Instalação
+
+### Windows
+
+Baixe `Siliconflower-Setup-<versão>.exe` na [última versão](https://github.com/1155dosilicon/siliconflower/releases/latest) (Windows 10 ou 11, x64). O instalador não pede administrador e não é assinado: se o SmartScreen avisar, clique em **Mais informações** > **Executar assim mesmo**. No Windows, o agente usa o Windows PowerShell 5.1, que já vem no sistema.
+
+### Linux
+
+Há três jeitos de instalar o app:
+
+| Jeito | Para quem | Onde fica / como remover |
+| :--- | :--- | :--- |
+| `sudo apt install ./Siliconflower-<versão>-amd64.deb` | Debian, Ubuntu, elementary e derivados | `/opt/Siliconflower`; `sudo apt remove siliconflower-desktop` |
+| `bash install-appimage.sh Siliconflower-<versão>-x86_64.AppImage` | só o seu usuário, sem senha, qualquer distribuição | `~/.local/share/siliconflower-desktop`; rode de novo com `--uninstall` |
+| AppImage direto (`chmod +x` e abrir) | testar sem instalar | precisa de FUSE 2 (`libfuse2t64`) |
+
+O `.deb` e o script não precisam de FUSE, e o script também atualiza o app. Nenhum deles apaga sua configuração e suas conversas.
+
+> [!WARNING]
+> **Não instale o pacote `fuse`** (`apt install fuse`). No Ubuntu 24.04, no elementary OS 8 e derivados, ele remove o `fuse3` e parte da área de trabalho (Flatpak, portais, arquivos). Se já instalou, `sudo apt install fuse3` e os pacotes removidos (veja `/var/log/apt/history.log`) desfazem o estrago.
+
+### Requisitos no Linux
+
+| Item | App de desktop | Agente avulso |
+| :--- | :--- | :--- |
+| Arquitetura | x86_64 (sem ARM nem 32 bits) | x86_64 (sem ARM nem 32 bits) |
+| CPU | qualquer x86_64 | SSE4.2 (Intel 2008 / AMD 2011 em diante); não exige AVX2 |
+| glibc | **2.25+** | 2.17+ |
+| Kernel | qualquer atual | 3.10+ (5.6+ recomendado pelo Bun) |
+| Distribuição (estimativa) | Ubuntu 18.04, Debian 10, elementary OS 5, Mint 19, Fedora 28 ou mais novas | Ubuntu 14.04, Debian 8, RHEL/CentOS 7 ou mais novas |
+| Bibliotecas | GTK 3, NSS, libnotify, libsecret, libgbm, ALSA, libXss, libXtst, AT-SPI, `xdg-utils` (o `.deb` instala) | só a glibc |
+| Opcionais | FUSE 2 (`libfuse2t64`), só para abrir o AppImage direto | `git` (worktrees); `xdg-open`, para o `gui` abrir o navegador |
+
+Testado de verdade no elementary OS 8 e no Ubuntu 24.04. No Ubuntu 14.04 e 16.04 o app não abre (`GLIBC_2.25 not found`); o agente avulso deve funcionar, sem teste.
+
+### Agente avulso (sem o app)
+
+Baixe `siliconflower-portatil-windows-x64.exe` (Windows) ou `siliconflower-portatil-linux-x64` (Linux), renomeie para `siliconflower.exe` ou `siliconflower` e coloque numa pasta do `PATH` (`~/.local/bin` no Linux). Dentro da pasta do projeto, `siliconflower gui` abre a interface no navegador e, na primeira vez, o assistente de configuração no terminal. Sem argumentos, o comando só mostra a ajuda.
+
+### A partir do código-fonte
+
+Requer [Bun >= 1.3](https://bun.sh). Sem Bun, os subcomandos que não são `gui` rodam com Node.js >= 20 após `npm install` (`node bin/siliconflower.js`).
+
+```bash
+git clone https://github.com/1155dosilicon/siliconflower.git
+cd siliconflower
+bun install
+bun run start -- gui     # abre a interface (assistente de configuração na 1ª vez)
+
+bun run build            # gera dist/siliconflower (dist/siliconflower.exe no Windows)
+npm run install:bin      # Linux: ~/.local/bin; Windows: %LOCALAPPDATA%\Programs\siliconflower + PATH
+```
+
+Abra um novo terminal depois do `install:bin`. Para gerar o app de desktop, veja [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+---
+
+## Interface
+
+Vale para o app e para o navegador.
+
+| Ação | Como |
+| :--- | :--- |
+| Enviar / quebrar linha | `Enter` / `Shift+Enter` |
+| Cancelar a resposta ou a pergunta em andamento | `Esc` ou **Parar** |
+| Modo de trabalho | seletor **Modo**: `ultracódigo` (o modo `programação`), `sistema` ou `plano` |
+| Raciocínio | seletor **Pensamento**: `none`, `low`, `medium`, `high`, `max`, `ultra` (os dois últimos só existem em alguns provedores; se o seu recusar, o pedido segue com `high`) |
+| Conversas | lateral: **+ Nova conversa**, clique para retomar, **✎** para renomear, **×** para apagar; o campo de busca aparece com duas ou mais |
+| Editar a última mensagem | botão **Editar** ao passar o mouse sobre ela |
+| Anexar | botão 📎, colar ou arrastar uma imagem (áudio e vídeo só na API Xiaomi MiMo) |
+| Conferir se está tudo funcionando | **🩺 Diagnóstico** (veja [Diagnóstico](#diagnóstico)) |
+
+Enquanto o agente trabalha, aparece **Pensando...** (o texto do raciocínio não é mostrado) e cada ferramenta ganha um cartão com argumentos e resultado. As conversas ficam salvas por projeto; uma resposta só é salva ao terminar ou ser interrompida.
+
+**Modos:** `programação` (que a interface mostra como **ultracódigo**, só no nome) e `sistema` só mudam o foco do prompt (código ou administração do sistema) e não limitam nada. `plano` só deixa ler, buscar e perguntar: edições, comandos, subagentes e MCP ficam bloqueados.
+
+### App de desktop
+
+Cada projeto abre em sua própria janela, com seu agente:
+
+- `Ctrl+O` abre outra pasta;
+- `Ctrl+Shift+O` mostra a tela inicial (os recentes e o **🩺 Diagnóstico**);
+- **Arquivo > Configurações** (`Ctrl+,`) muda provedor, chave e modelo. **Testar conexão** confere antes de salvar; a chave nunca volta para a tela.
+
+Fechar a janela encerra o agente e os comandos em background daquele projeto. Reabrir começa com uma conversa vazia; a anterior está na lateral.
+
+**Variáveis de ambiente e PATH:** aberto pelo menu, o app não lê o `.bashrc`/`.zshrc`. O que só é definido ali (`SILICONFLOWER_API_KEY`, ou o `PATH` do nvm, usado por `npx` em MCP e hooks) não chega ao agente. Defina em `~/.profile` ou `~/.config/environment.d/` (Linux) ou nas variáveis de ambiente do usuário (Windows), ou use caminhos completos no `config.json`.
+
+### No navegador (`siliconflower gui`)
+
+Rode **dentro da pasta do projeto**: ela é a pasta de trabalho do agente. A página abre no navegador padrão; com `--no-open`, só imprime a URL. Para vários projetos, rode um `gui` em cada pasta. Fechar a aba encerra o agente em cerca de 15 s (`Ctrl+C` no terminal encerra na hora). A URL traz um token de acesso: não a compartilhe.
+
+---
+
+## Configuração
+
+Tudo fica em `~/.siliconflower/` (ou em `SILICONFLOWER_DATA_DIR`, se definida):
+
+| O quê | Onde |
+| :--- | :--- |
+| Configuração | `config.json` |
+| Skills | `skills/` |
+| Memórias e artefatos globais | `memory/`, `artifacts/` |
+| Dados do projeto (memórias, artefatos, hooks, conversas em texto puro, arquivos anexados em `uploads/`) | `workspaces/<workspace-id>/` |
+| Logs e saídas longas truncadas (apagadas depois de 7 dias) | `logs/`, `outputs/` |
+
+Exemplo completo do `config.json`:
+
+```json
+{
+  "baseURL": "https://api.siliconflow.com/v1",
+  "apiKey": "sk-...",
+  "model": "deepseek-ai/DeepSeek-V4-Pro",
+  "reasoning": "high",
+  "mode": "programação",
+  "system": "prompt personalizado (opcional)",
+  "contextTokens": 90000,
+  "askAfterSteps": 150,
+  "askAfterTokens": 8000000,
+  "askAfterMinutes": 60,
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/user/Workspace"],
+      "env": { "EXEMPLO_API_KEY": "..." }
+    },
+    "remoto": {
+      "url": "https://exemplo.com/mcp",
+      "headers": { "Authorization": "Bearer ..." }
+    }
+  },
+  "hooks": {
+    "onEdit": "bun x tsc --noEmit",
+    "postTool": "git status --short"
+  }
+}
+```
+
+### Variáveis de ambiente e chaves
+
+- `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem os campos do `config.json` sem serem gravadas nele.
+- A chave de API e as chaves de MCP aparecem como `***` em tudo que as ferramentas devolvem ao modelo, até num `cat` do `config.json`. O que isso cobre e o que não cobre está no [SECURITY.md](../SECURITY.md).
+
+### Contexto
+
+`contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. O padrão é 90 mil; aumente em modelos com janela maior (de 8 mil a 2 milhões). Nos modelos DeepSeek V4 (janela de 1M) o padrão já é 800 mil, para não derrubar o cache do provedor.
+
+- Os resultados que o modelo ainda não viu são os últimos a encolher: se não couberem inteiros, cada um mostra o começo e diz como ler o resto.
+- O plano aberto (`todowrite`) entra na nota de compactação, então continua valendo depois de um histórico descartado.
+- Se o provedor recusar o pedido por tamanho, o histórico é cortado pela metade e o pedido repetido, até três vezes; `429` e `5xx` são repetidos com espera exponencial, respeitando o `Retry-After`.
+
+### Limites por resposta
+
+Não há um teto fixo, mas três orçamentos por resposta:
+
+| Campo | Mede | Padrão |
+| :--- | :--- | :--- |
+| `askAfterSteps` | passos de ferramentas | 150 |
+| `askAfterTokens` | custo de todos os pedidos ao modelo somados | 8 milhões |
+| `askAfterMinutes` | tempo, conferido entre os passos | 60 |
+
+Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeça dali; `0` desliga cada um. Sem ninguém para perguntar (subagentes, `run` sem terminal, MCP), o modelo é avisado quando faltam 10% e, se chegar ao fim, a resposta termina com um resumo escrito sem ferramentas: o que foi feito, o que descobriu, o que falta e o próximo passo.
+
+### MCP, hooks, skills e projetos
+
+- **MCP:** um servidor sobe por stdio (`command`) ou é acessado por HTTP (`url`, com `headers` opcionais). As ferramentas aparecem para o modelo como `mcp_<servidor>_<ferramenta>_<hash>`; se ele esquecer o `_<hash>` e só uma ferramenta tiver aquele nome, ela é usada mesmo assim. Um servidor que caiu é reconectado na chamada seguinte.
+- **Hooks:** `preTool`, `postTool`, `onEdit`, `onCommand`, `onSessionStart` e `onSessionEnd`, no `config.json` ou num `hooks.json` em `workspaces/<workspace-id>/` ou na raiz de `~/.siliconflower/`. Cada evento vem do `config.json` quando está lá e, se não, do `hooks.json`; um `hooks.json` dentro do repositório não roda. Quando cada um roda e as variáveis que recebe: [ARCHITECTURE.md](ARCHITECTURE.md#hooks-corehooksts).
+- **Skills:** arquivos Markdown em `~/.siliconflower/skills/`, lidos pelo agente com `read_skill` quando relevantes.
+- **Projeto:** uma pasta com `SILICONFLOWER.md` ou `AGENTS.md` vira projeto; o arquivo traz suas instruções e liga a memória do projeto, guardada fora do repositório. `siliconflower init` cria o `SILICONFLOWER.md` na pasta atual. Sem esse arquivo na pasta ou acima dela, a memória de projeto fica desligada.
+- **Git worktrees:** ficam em `<repo>/.worktrees/<branch>`, sem mexer na sua área de trabalho.
+
+### Provedores
+
+Qualquer API compatível com a da OpenAI funciona. Dois provedores têm tratamento próprio, reconhecido pelo `baseURL`:
+
+- **Xiaomi MiMo** (`xiaomimimo.com`): o raciocínio vira desligado/ligado (`none`/`high`), enviado como `thinking.type`. Também é o único que aceita áudio e vídeo.
+- **DeepSeek** (`api.deepseek.com`): todos os níveis de **Pensamento** valem (`low` a `ultra`), `none` desliga o pensamento de verdade (lá ele vem ligado por padrão), e o limite de saída sobe para 393216 tokens (384 mil, o teto deles). Num gateway que hospeda modelos DeepSeek (SiliconFlow, modo compatível da Aliyun...), o modelo é reconhecido pelo nome e ganha a janela e o limite de saída maiores.
+
+Como cada provedor é tratado em detalhe: [ARCHITECTURE.md](ARCHITECTURE.md#provedores-e-raciocínio).
+
+---
+
+## No terminal (`siliconflower run`)
+
+Roda uma resposta completa do agente, com as mesmas ferramentas, skills, MCP e memória do app, e sai. A conversa é salva no projeto, então aparece no app e pode ser continuada.
+
+```bash
+siliconflower run "corrija o teste que está falhando"
+siliconflower run -c "agora rode os testes de novo"        # continua a conversa mais recente
+siliconflower run --resume <id> "e o outro arquivo?"        # continua uma conversa específica
+siliconflower run -a tela.png "o que está errado nesta tela?"   # anexos (até 4)
+cat erro.log | siliconflower run --stdin "explique este erro"   # junta o que veio pelo pipe
+echo "resuma o README" | siliconflower run                      # sem texto, lê a mensagem do pipe
+siliconflower run --json -q "quantos testes existem?"           # uma linha de JSON, para scripts
+```
+
+- A resposta vai para a saída padrão (aparecendo aos poucos num terminal, inteira no fim quando redirecionada); as ferramentas usadas e os erros vão para a saída de erro, que `-q` silencia.
+- `--json` imprime no fim `{ok, cancelled, text, error, conversationId, tools, tokens, turnTokens, turnCost, cachedTokens, stopped}`:
+  - `tokens` é o tamanho do último pedido e `turnTokens` o total bruto da resposta;
+  - `turnCost` é o mesmo turno já ponderado como em `askAfterTokens`, e `cachedTokens` mostra quanto disso o provedor serviu do cache;
+  - `stopped` (`reason`: `steps`, `tokens`, `time` ou `loop`) aparece quando ela parou num limite, com `text` sendo o resumo.
+- `--max-steps`, `--max-tokens` e `--max-minutes` trocam os limites só nesta execução (`0` = sem limite).
+- Num terminal, as perguntas do agente (`ask_question` e o "continuar?" dos limites) aparecem para você responder; um número escolhe a opção. Sem terminal (script, pipe), o agente põe a pergunta na resposta final e, num limite, a resposta termina com o resumo, como nos subagentes.
+- Ctrl+C cancela a resposta; um segundo Ctrl+C sai na hora. Código de saída: `0` ok, `1` erro, `130` cancelado.
+- O agente tem o mesmo poder que no app: roda comandos e altera arquivos na pasta atual sem pedir confirmação. Use `--mode plano` para só analisar.
+
+Opções globais, para qualquer comando e só naquela execução: `-m/--model`, `-r/--reasoning`, `--mode`, `--base-url`, `--api-key`.
+
+---
+
+## Servidor MCP (`siliconflower mcp`)
+
+`siliconflower mcp` transforma o agente num servidor MCP (stdio). Com ele, o Claude Code (ou o Claude Desktop, o Cursor e qualquer cliente MCP) pode delegar tarefas ao siliconflower, pedir uma segunda opinião com outro modelo ou pôr os dois para trabalhar em paralelo.
+
+No Claude Code, uma vez só, para todos os projetos:
+
+```bash
+claude mcp add --scope user siliconflower -- siliconflower mcp
+```
+
+Em clientes configurados por JSON (Claude Desktop, Cursor...):
+
+```json
+{
+  "mcpServers": {
+    "siliconflower": { "command": "siliconflower", "args": ["mcp"] }
+  }
+}
+```
+
+Ferramentas oferecidas ao cliente:
+
+| Ferramenta | O que faz |
+| :--- | :--- |
+| `ask` | Manda uma tarefa ou pergunta e espera a resposta final. Argumentos: `message`; opcionais `cwd` (pasta do projeto, padrão: a pasta onde o cliente iniciou o servidor), `conversation_id` ou `continue` (continuar uma conversa), `attachments` (até 4 imagens ou PDFs), `mode`, `model`, `reasoning` e os limites `max_steps`, `max_tokens` e `max_minutes`. A resposta termina com o `conversation_id`, para continuar depois; se parou num limite ou num loop, diz o motivo (`stopped=...`) e que a resposta é um resumo parcial. |
+| `list_conversations` | Lista as conversas salvas de um projeto, com o id de cada uma. |
+| `read_conversation` | Mostra as últimas mensagens de uma conversa salva. |
+
+- Cada `ask` roda um `siliconflower run` próprio dentro de `cwd`, com a configuração, as skills, os servidores MCP e a memória daquele projeto. As conversas são as mesmas do app: o que o Claude pediu aparece lá, e você pode continuar dali.
+- Enquanto trabalha, cada ferramenta que o agente usa chega ao cliente como notificação de progresso.
+- Cancelar a chamada no cliente (Esc no Claude Code) encerra o agente e tudo o que ele iniciou, inclusive comandos em segundo plano. O mesmo vale quando o cliente fecha.
+- Não há ninguém para responder perguntas: o agente as põe na resposta final, e o cliente responde com um novo `ask` no mesmo `conversation_id`.
+- As opções globais valem como padrão para todos os pedidos: `siliconflower mcp --mode plano` deixa o agente só analisar, a menos que o pedido escolha outro modo. A chave de `--api-key` chega a cada pedido pelo ambiente, não pela linha de comando.
+
+> [!CAUTION]
+> O cliente ganha o mesmo poder do agente na pasta que escolher, sem confirmação a cada comando. Veja [SECURITY.md](../SECURITY.md#servidor-mcp-siliconflower-mcp).
+
+---
+
+## Diagnóstico
+
+No app, comece por **🩺 Diagnóstico**, no rodapé da tela inicial (a que lista os projetos recentes; `Ctrl+Shift+O` volta a ela). Ele funciona antes de abrir qualquer pasta e olha os hooks e as conversas de todos os projetos recentes de uma vez. No navegador, o botão **🩺** fica no canto superior direito da página e olha o projeto aberto.
+
+Nos dois, ele confere a configuração, faz um pedido mínimo ao provedor (chave, endereço e modelo), mostra como estão os servidores MCP, roda um comando no shell e olha a pasta de dados, o git, os hooks, as conversas salvas e os erros recentes do log. Cada item aparece como certo (✓), aviso (!) ou problema (✕), e os dois últimos trazem o jeito de resolver.
+
+- **Corrigir o que der** aparece quando há algo que dá para resolver sozinho, sem apagar nada: renomeia conversas danificadas para `*.jsonl.danificada` (o aviso some da interface) e, no Linux, fecha a pasta de dados para outros usuários (`chmod 700`).
+- **Verificar de novo** repete as verificações depois de você mexer em algo.
+- Se o app nem abre o projeto, ele mostra as **Configurações**, onde **Testar conexão** faz o mesmo pedido ao provedor.
+
+No terminal, `siliconflower doctor` faz as mesmas verificações (com `--fix` e `--offline`, que pula o provedor e os servidores MCP) e sai com código `1` quando algo impede o agente de funcionar.
+
+O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --level error`), também para o app.
+
+## Problemas comuns
+
+- **HTTP 401:** confira a chave no `config.json` e em `SILICONFLOWER_API_KEY`.
+- **HTTP 404:** confira o endereço base (normalmente termina em `/v1`) e o nome exato do modelo.
+- **`config.json` com erro:** a CLI e o app mostram o problema e não mexem no arquivo, para não perder hooks e servidores MCP. Corrija-o num editor (no app, depois clique em **Recarregar o arquivo**) ou apague-o para configurar do zero.
+- **Hooks pararam depois de atualizar:** `<projeto>/.siliconflower/hooks.json` não roda mais, porque um repositório clonado poderia executar comandos assim. Mova o arquivo para `~/.siliconflower/workspaces/<workspace-id>/hooks.json`; `show_hooks` mostra o caminho exato.
+- **MCP não conecta:** a interface mostra o aviso e as ferramentas nativas continuam. `Executable not found in $PATH` no log quer dizer que o agente não acha o `command` (comum com `npx` do nvm no app aberto pelo menu): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH` (veja [App de desktop](#app-de-desktop)).
+- **Alias ou função do shell não funciona em `execute_command` (Linux/Unix):** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc`. Use caminhos completos.
+- **Memória de outro projeto, ou nenhuma:** a memória de projeto só existe dentro de uma pasta com `SILICONFLOWER.md`/`AGENTS.md`. Confira com `siliconflower show` (linha `Project`).
+- **Comando em background parou ao fechar:** fechar a janela ou a GUI encerra esses comandos. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`).
+- **Resposta ou arquivo cortado:** cada resposta tem até 32768 tokens de saída (16384 se o provedor recusar; em modelos DeepSeek, até 393216, o teto deles). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com o pensamento em `low`; se acontecer de novo, baixe o **Pensamento** ou divida o pedido.
+- **A conexão caiu no meio da resposta (`ECONNRESET`):** o passo é repetido até duas vezes, e a interface mostra "a conexão caiu; repetindo". Nenhuma ferramenta roda em dobro, porque elas só executam depois que a resposta termina.
+- **O agente não para de chamar ferramentas:** não há limite fixo de passos por mensagem, para tarefas longas irem até o fim. A mesma chamada com o mesmo resultado, ou o mesmo erro de uma ferramenta com argumentos diferentes, leva um aviso ao modelo na 3ª vez, uma instrução para mudar de abordagem na 5ª e para a resposta na 8ª (no app, pergunta antes); buscas seguidas sem resultado também são avisadas. Além disso, os [limites por resposta](#limites-por-resposta) fazem a interface perguntar se deve continuar. A qualquer momento, `Esc` ou **Parar** encerram a resposta: o que as ferramentas já fizeram fica no histórico.
+- **AppImage pede FUSE / `libfuse.so.2`:** use o `.deb` ou o `install-appimage.sh`. **Nunca** `apt install fuse` (veja o [aviso](#linux)).
+- **`siliconflower: command not found`:** abra um novo terminal e confira se `~/.local/bin` está no `PATH`. O app de desktop não instala esse comando.
