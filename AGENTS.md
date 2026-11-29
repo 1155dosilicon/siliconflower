@@ -66,7 +66,7 @@ O merge (`gh pr merge --squash --delete-branch`) só depois do CI verde e com o 
 
 - Teste em `tests/`. Regressões de bugs vão em `tests/regressions.test.ts`.
 - `CHANGELOG.md`: uma linha por item em `[Unreleased]`.
-- `README.md` se a mudança afeta quem usa; `docs/ARCHITECTURE.md` se afeta fluxo ou arquitetura; `SECURITY.md` se afeta garantias de segurança.
+- `README.md` (resumo) e `docs/GUIA.md` (detalhes) se a mudança afeta quem usa; `docs/ARCHITECTURE.md` se afeta fluxo ou arquitetura; `SECURITY.md` se afeta garantias de segurança.
 - Contagens (número de ferramentas etc.) aparecem só no README.
 - `tests/docs-sync.test.ts` confere o badge de versão, a contagem e a lista de ferramentas (README e ARCHITECTURE) e os comandos da CLI no README: se falhar, atualize a doc, não o teste. O CI (`scripts/check-changes.ts`) recusa mudança de código sem linha no CHANGELOG.
 - **Antes de concluir**, releia o que mudou (`git diff --stat`) e confira cada doc acima: o que o usuário vê, o fluxo descrito no ARCHITECTURE, a tabela de diferenças do `docs/PLATAFORMAS.md`. Trechos que citam números ou nomes do código (limites, timeouts, mensagens do protocolo) são os que mais ficam velhos.

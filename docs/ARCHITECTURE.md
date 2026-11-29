@@ -1,6 +1,6 @@
 # Arquitetura do Siliconflower
 
-Referência para quem vai mudar o código. Comandos, regras e mapa resumido estão em [AGENTS.md](../AGENTS.md); uso, instalação e configuração estão no [README](../README.md).
+Referência para quem vai mudar o código. Comandos, regras e mapa resumido estão em [AGENTS.md](../AGENTS.md); uso, instalação e configuração estão no [README](../README.md) (resumo) e no [Guia de uso](GUIA.md) (detalhes).
 
 ## Fluxo de uma mensagem
 
