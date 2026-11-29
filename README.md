@@ -16,7 +16,7 @@ App de desktop ou interface no navegador, com o modelo que você escolher.
 
 <br>
 
-<img src="docs/img/conversa.png" alt="Conversa no app de desktop do Siliconflower" width="860">
+<img src="docs/img/conversa.png" alt="Janela do Siliconflower: conversas à esquerda, a pergunta “Como posso ajudar?” no centro e a caixa de mensagem com os seletores de modo e de pensamento" width="860">
 
 </div>
 
