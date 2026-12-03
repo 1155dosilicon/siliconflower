@@ -1,5 +1,6 @@
 appId: com.siliconflower.desktop
 productName: Siliconflower
+copyright: Copyright (c) 1155dosilicon
 directories:
   # Not the default "build": that is where desktop/build.ts writes the bundle.
   buildResources: resources

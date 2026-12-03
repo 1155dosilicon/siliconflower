@@ -7,10 +7,46 @@
 
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\siliconflower")
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\siliconflower"),
+    [Alias("Desinstalar")]
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
+$Publisher = "1155dosilicon"
+$UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\1155dosilicon.siliconflower"
+$regKey = "HKCU:\Environment"
+$installDirNorm = $InstallDir.TrimEnd("\")
+
+function Remove-FromUserPath {
+    param([string]$Dir)
+    $key = Get-Item -LiteralPath $regKey -ErrorAction SilentlyContinue
+    if (-not $key) { return }
+    $rawPath = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if (-not $rawPath) { return }
+    $parts = $rawPath.Split([char]";", [System.StringSplitOptions]::RemoveEmptyEntries)
+    $kept = @($parts | Where-Object { $_.TrimEnd("\") -ine $Dir })
+    if ($kept.Count -ne $parts.Count) {
+        $kind = "ExpandString"
+        try { $kind = $key.GetValueKind("Path") } catch { }
+        New-ItemProperty -LiteralPath $regKey -Name "Path" -Value ($kept -join ";") -PropertyType $kind -Force | Out-Null
+        Write-Host "[ok] '$Dir' removido do PATH do usuário." -ForegroundColor Green
+    }
+}
+
+if ($Uninstall) {
+    Get-Process -Name "siliconflower" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+    Remove-FromUserPath -Dir $installDirNorm
+    if (Test-Path -LiteralPath $UninstallKey) {
+        Remove-Item -LiteralPath $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $InstallDir) {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "[ok] Siliconflower (CLI) desinstalado." -ForegroundColor Green
+    return
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $repoRoot "dist\siliconflower.exe"
@@ -25,15 +61,35 @@ if (-not (Test-Path -LiteralPath $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
 
-# Copia o binário (sobrescreve versão anterior)
-Copy-Item -LiteralPath $source -Destination $InstallDir -Force
-Write-Host "[ok] binário copiado para: $InstallDir\siliconflower.exe" -ForegroundColor Green
+# Copia o binário (sobrescreve versão anterior) e o script de desinstalação
+$exeDest = Join-Path $InstallDir "siliconflower.exe"
+Copy-Item -LiteralPath $source -Destination $exeDest -Force
+$uninstallScript = Join-Path $InstallDir "uninstall.ps1"
+if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+    Copy-Item -LiteralPath $PSCommandPath -Destination $uninstallScript -Force
+}
+Write-Host "[ok] binário copiado para: $exeDest" -ForegroundColor Green
+
+# Registra em Programas e Recursos / Aplicativos Instalados (HKCU)
+$ver = (Get-Item -LiteralPath $exeDest).VersionInfo.ProductVersion
+$sizeKb = [int]((Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1KB)
+$uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`" -Uninstall"
+New-Item -Path $UninstallKey -Force | Out-Null
+Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "Siliconflower (CLI)"
+if ($ver) { Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value $ver }
+Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value $Publisher
+Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "`"$exeDest`",0"
+Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
+Set-ItemProperty -Path $UninstallKey -Name "UninstallString" -Value $uninstallCmd
+Set-ItemProperty -Path $UninstallKey -Name "QuietUninstallString" -Value $uninstallCmd
+Set-ItemProperty -Path $UninstallKey -Name "EstimatedSize" -Type DWord -Value $sizeKb
+Set-ItemProperty -Path $UninstallKey -Name "NoModify" -Type DWord -Value 1
+Set-ItemProperty -Path $UninstallKey -Name "NoRepair" -Type DWord -Value 1
+Write-Host "[ok] registrado em Programas e Recursos ($Publisher)." -ForegroundColor Green
 
 # Adiciona ao PATH do usuário (escopo User, sem admin). Preserva o tipo do
 # registro (REG_EXPAND_SZ) para não quebrar entradas com %VARIÁVEL%; faz
 # fallback para a API .NET (REG_SZ) se o acesso ao registro falhar.
-$regKey = "HKCU:\Environment"
-$installDirNorm = $InstallDir.TrimEnd("\")
 
 function Add-ToUserPath {
     param([string]$Dir)

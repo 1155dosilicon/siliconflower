@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, readdirSync, renameSync, statSync, cpSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, readdirSync, renameSync, statSync, cpSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -108,10 +108,32 @@ mkdirSync(outDir, { recursive: true });
 // Skills are embedded in the binary via EMBEDDED_SKILLS in skills.ts
 // No need to copy skills/ directory to dist/
 
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string };
+const rawVersion = (pkg.version ?? "0.0.0").split("-")[0] ?? "0.0.0";
+const verParts = rawVersion.split(".").map((n) => Number.parseInt(n, 10) || 0);
+while (verParts.length < 4) verParts.push(0);
+const winVersion = verParts.slice(0, 4).join(".");
+const winIcon = join(root, "desktop", "resources", "icon.ico");
+
+const compileOption: Bun.BuildConfig["compile"] =
+  process.platform === "win32"
+    ? {
+        target: "bun-windows-x64",
+        windows: {
+          ...(existsSync(winIcon) ? { icon: winIcon } : {}),
+          title: "Siliconflower",
+          publisher: "1155dosilicon",
+          version: winVersion,
+          description: "Siliconflower - Agente de IA para Windows e Linux",
+          copyright: "Copyright (c) 1155dosilicon",
+        },
+      }
+    : true;
+
 const result = await Bun.build({
   entrypoints: [join(root, "src", "index.tsx")],
   outdir: outDir,
-  compile: true,
+  compile: compileOption,
   target: bunTarget as "bun-windows-x64",
   minify: {
     whitespace: true,
