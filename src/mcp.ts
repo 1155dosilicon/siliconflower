@@ -1,13 +1,60 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import {
+  ListRootsRequestSchema,
+  PromptListChangedNotificationSchema,
+  ResourceListChangedNotificationSchema,
+  ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
-import type { McpServerConfig, McpTool, McpToolAnnotations, MediaAttachment, ToolResult } from "./types.js";
+import { basename, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { McpOAuthConfig, McpServerConfig, McpTool, McpToolAnnotations, MediaAttachment, ToolResult } from "./types.js";
 import { APP_VERSION } from "./version.js";
 import { log, redactSecrets } from "./logger.js";
 import { withoutSecrets } from "./shell.js";
 import { MAX_MEDIA_BYTES } from "./services/media.js";
+import { estimateTokens } from "./context.js";
+import { resolveWorkspaceRoot } from "./project.js";
+
+export interface McpResource {
+  server: string;
+  uri: string;
+  name?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface McpPromptArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+export interface McpPrompt {
+  server: string;
+  name: string;
+  description?: string;
+  arguments?: McpPromptArgument[];
+}
+
+export interface McpPromptResult {
+  description?: string;
+  text: string;
+}
+
+export interface McpServerDetails {
+  server: string;
+  disabled: boolean;
+  error?: string;
+  tools: McpTool[];
+  resources: McpResource[];
+  prompts: McpPrompt[];
+  stderr: string[];
+}
 
 interface ConnectedServer {
   name: string;
@@ -15,6 +62,8 @@ interface ConnectedServer {
   client: Client;
   transport: Transport;
   tools: McpTool[];
+  resources: McpResource[];
+  prompts: McpPrompt[];
   instructions?: string;
   stderrLines: string[];
   /** The server process ended or the connection dropped: reconnect before the next call. */
@@ -29,12 +78,70 @@ const MAX_MCP_CALL_TIMEOUT_MS = 1_800_000;
 const MAX_INSTRUCTIONS_PER_SERVER_CHARS = 4_000;
 const MAX_STDERR_LINES = 30;
 const MAX_STDERR_LINE_CHARS = 400;
+const MAX_LIST_PAGES = 100;
+
+/** Above this many deferred MCP tools (or their schema size), only a compact index is sent. */
+export const LAZY_MCP_TOOL_THRESHOLD = 15;
+/** Estimated tokens of MCP tool schemas above which deferred loading kicks in. */
+export const LAZY_MCP_SCHEMA_TOKEN_THRESHOLD = 8_000;
 
 export function mcpCallTimeoutMs(value: unknown): number {
   const n = Number(value);
   return value !== undefined && value !== null && Number.isFinite(n)
     ? Math.min(MAX_MCP_CALL_TIMEOUT_MS, Math.max(MIN_MCP_CALL_TIMEOUT_MS, Math.floor(n)))
     : DEFAULT_MCP_CALL_TIMEOUT_MS;
+}
+
+/** Transport chosen for a server entry: explicit `transport`/`type`, else inferred from `url`. */
+export function mcpTransportKind(cfg: Pick<McpServerConfig, "transport" | "type" | "url">): "stdio" | "http" | "sse" {
+  const kind = cfg.transport ?? cfg.type;
+  if (kind === "sse" || kind === "http" || kind === "stdio") return kind;
+  return typeof cfg.url === "string" && cfg.url.trim() ? "http" : "stdio";
+}
+
+/**
+ * Basic OAuth: resolves a bearer token from a static `accessToken` or by the client-credentials
+ * grant at `tokenUrl`. Exported so tests can exercise the token request without a transport.
+ */
+export async function fetchMcpOAuthToken(
+  name: string,
+  oauth: McpOAuthConfig,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ token: string; expiresAt: number }> {
+  if (oauth.accessToken?.trim()) return { token: oauth.accessToken.trim(), expiresAt: Number.MAX_SAFE_INTEGER };
+  if (!oauth.tokenUrl?.trim() || !oauth.clientId?.trim()) {
+    throw new Error(`oauth do servidor MCP "${name}" precisa de "accessToken" ou de "tokenUrl" e "clientId"`);
+  }
+  const form = new URLSearchParams({ grant_type: "client_credentials", client_id: oauth.clientId });
+  if (oauth.clientSecret) form.set("client_secret", oauth.clientSecret);
+  if (oauth.scope) form.set("scope", oauth.scope);
+  let res: Response;
+  try {
+    res = await fetchImpl(oauth.tokenUrl, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: form,
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    throw new Error(`oauth do servidor MCP "${name}": falha ao pedir token: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const body = await res.text();
+  if (!res.ok) {
+    throw new Error(`oauth do servidor MCP "${name}": HTTP ${res.status} ao pedir token${body.trim() ? ` (${redactSecrets(body.trim().slice(0, 200))})` : ""}`);
+  }
+  let data: { access_token?: unknown; expires_in?: unknown };
+  try {
+    data = JSON.parse(body) as { access_token?: unknown; expires_in?: unknown };
+  } catch {
+    throw new Error(`oauth do servidor MCP "${name}": resposta do token não é JSON`);
+  }
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    throw new Error(`oauth do servidor MCP "${name}": resposta do token sem "access_token"`);
+  }
+  const expiresIn = Number(data.expires_in);
+  const ttlMs = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn * 1000 : 300_000;
+  return { token: data.access_token, expiresAt: Date.now() + ttlMs };
 }
 
 export interface McpConnectFailure {
@@ -59,12 +166,12 @@ export interface McpCallOptions {
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, serverName: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+  return new Promise<T>((resolvePromise, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`Timeout de ${ms / 1000}s ao conectar ao servidor MCP "${serverName}"`));
     }, ms);
     promise.then(
-      (v) => { clearTimeout(timer); resolve(v); },
+      (v) => { clearTimeout(timer); resolvePromise(v); },
       (e) => { clearTimeout(timer); reject(e); }
     );
   });
@@ -76,6 +183,8 @@ export interface McpServerStatus {
   tools: number;
   error?: string;
   disabled?: boolean;
+  resources?: number;
+  prompts?: number;
 }
 
 function extractAnnotations(raw: unknown): McpToolAnnotations | undefined {
@@ -109,12 +218,71 @@ function attachStderrCapture(name: string, transport: Transport, bucket: string[
   });
 }
 
+function mapSdkTool(serverName: string, t: { name: string; description?: string; inputSchema?: unknown; annotations?: unknown }): McpTool {
+  const annotations = extractAnnotations(t.annotations);
+  return {
+    server: serverName,
+    name: qualifyMcpToolName(serverName, t.name),
+    originalName: t.name,
+    description: t.description,
+    inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
+    ...(annotations ? { annotations } : {}),
+  };
+}
+
+function toolMatchesList(list: string[] | undefined, tool: McpTool): boolean {
+  if (!Array.isArray(list) || !list.length) return false;
+  return list.some((name) => name === tool.name || name === tool.originalName || name === withoutHash(tool.name));
+}
+
+/** Applies per-server `allowedTools` / `disabledTools` (qualified, hashed or original names). */
+export function filterServerTools(tools: McpTool[], cfg: Pick<McpServerConfig, "allowedTools" | "disabledTools">): McpTool[] {
+  let out = tools;
+  if (Array.isArray(cfg.allowedTools) && cfg.allowedTools.length) out = out.filter((t) => toolMatchesList(cfg.allowedTools, t));
+  if (Array.isArray(cfg.disabledTools) && cfg.disabledTools.length) out = out.filter((t) => !toolMatchesList(cfg.disabledTools, t));
+  return out;
+}
+
+function rootsFor(cfg: McpServerConfig): { uri: string; name: string }[] {
+  const paths = cfg.roots?.length ? cfg.roots : [resolveWorkspaceRoot(process.cwd())];
+  return paths.map((p) => {
+    const abs = resolve(process.cwd(), p);
+    return { uri: pathToFileURL(abs).href, name: basename(abs) || abs };
+  });
+}
+
 export class McpManager {
   private servers = new Map<string, ConnectedServer>();
   private failures: McpConnectFailure[] = [];
   private configured: string[] = [];
   private disabledServers = new Set<string>();
   private stderrHistory = new Map<string, string[]>();
+  private configs = new Map<string, McpServerConfig>();
+  /** Qualified names activated on demand (deferred loading). */
+  private activeTools = new Set<string>();
+  private changeListeners = new Set<() => void>();
+  private oauthCache = new Map<string, { token: string; expiresAt: number }>();
+  /** Bumped on every state change; memoizes lazy selection for the hot path (estimateTokens). */
+  private revision = 0;
+  private toolCache: { revision: number; lazy: boolean; offered: McpTool[]; deferred: McpTool[] } | undefined;
+
+  /** Called whenever the offered tools or server state change (list_changed, activation, reconnect). */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
+  private notifyChange(): void {
+    this.revision++;
+    this.toolCache = undefined;
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener();
+      } catch (e) {
+        void log("warn", `[MCP] listener de mudanca falhou: ${String(e)}`);
+      }
+    }
+  }
 
   /**
    * Connects every configured server (skipping those with `enabled: false`).
@@ -123,7 +291,12 @@ export class McpManager {
   async connectAll(config: Record<string, McpServerConfig> | undefined): Promise<McpTool[]> {
     this.failures = [];
     this.configured = Object.keys(config ?? {});
+    this.configs.clear();
+    for (const [name, cfg] of Object.entries(config ?? {})) this.configs.set(name, cfg ?? {});
     this.disabledServers.clear();
+    this.activeTools.clear();
+    this.revision++;
+    this.toolCache = undefined;
     if (!config) return [];
     const entries = Object.entries(config).filter(([name, cfg]) => {
       if (cfg?.enabled === false) {
@@ -154,12 +327,32 @@ export class McpManager {
 
   /** Every server given to connectAll, in the order of the config, for diagnosis and `/mcp`. */
   status(): McpServerStatus[] {
-    return this.configured.map((server) => ({
+    return this.configured.map((server) => {
+      const s = this.servers.get(server);
+      return {
+        server,
+        tools: s?.tools.length ?? 0,
+        ...(this.disabledServers.has(server) ? { disabled: true } : {}),
+        error: this.failures.find((f) => f.server === server)?.error,
+        ...(s?.resources.length ? { resources: s.resources.length } : {}),
+        ...(s?.prompts.length ? { prompts: s.prompts.length } : {}),
+      };
+    });
+  }
+
+  /** Everything `/mcp <servidor>` shows: tools, resources, prompts and the stderr tail. */
+  serverDetails(server: string): McpServerDetails | undefined {
+    if (!this.configured.includes(server) && !this.servers.has(server)) return undefined;
+    const s = this.servers.get(server);
+    return {
       server,
-      tools: this.servers.get(server)?.tools.length ?? 0,
-      ...(this.disabledServers.has(server) ? { disabled: true } : {}),
+      disabled: this.disabledServers.has(server),
       error: this.failures.find((f) => f.server === server)?.error,
-    }));
+      tools: s ? [...s.tools] : [],
+      resources: s ? [...s.resources] : [],
+      prompts: s ? [...s.prompts] : [],
+      stderr: this.serverLogs(server),
+    };
   }
 
   /** Recent stderr lines captured from a stdio MCP server (for `/mcp` diagnostics). */
@@ -181,16 +374,40 @@ export class McpManager {
     return out;
   }
 
-  private transportFor(name: string, cfg: McpServerConfig): Transport {
+  private async oauthToken(name: string, oauth: McpOAuthConfig): Promise<string> {
+    if (oauth.accessToken?.trim()) return oauth.accessToken.trim();
+    const key = `${oauth.tokenUrl}|${oauth.clientId}|${oauth.scope ?? ""}`;
+    const cached = this.oauthCache.get(key);
+    if (cached && cached.expiresAt > Date.now() + 10_000) return cached.token;
+    const fresh = await fetchMcpOAuthToken(name, oauth);
+    this.oauthCache.set(key, { token: fresh.token, expiresAt: fresh.expiresAt });
+    return fresh.token;
+  }
+
+  private async headersFor(name: string, cfg: McpServerConfig): Promise<Record<string, string>> {
+    const headers: Record<string, string> = { ...(cfg.headers ?? {}) };
+    if (!cfg.oauth) return headers;
+    if (Object.keys(headers).some((h) => h.toLowerCase() === "authorization")) return headers;
+    headers.Authorization = `Bearer ${await this.oauthToken(name, cfg.oauth)}`;
+    return headers;
+  }
+
+  private async transportFor(name: string, cfg: McpServerConfig): Promise<Transport> {
+    const kind = mcpTransportKind(cfg);
     if (typeof cfg.url === "string" && cfg.url.trim()) {
       const url = new URL(cfg.url.trim());
       if (url.protocol !== "http:" && url.protocol !== "https:") {
         throw new Error(`"url" do servidor MCP "${name}" precisa ser http:// ou https://`);
       }
-      return new StreamableHTTPClientTransport(url, cfg.headers ? { requestInit: { headers: cfg.headers } } : undefined);
+      const headers = await this.headersFor(name, cfg);
+      const opts = Object.keys(headers).length ? { requestInit: { headers } } : undefined;
+      return kind === "sse" ? new SSEClientTransport(url, opts) : new StreamableHTTPClientTransport(url, opts);
+    }
+    if (kind === "sse" || kind === "http") {
+      throw new Error(`o servidor MCP "${name}" com transporte "${kind}" precisa de "url"`);
     }
     if (typeof cfg.command !== "string" || !cfg.command.trim()) {
-      throw new Error(`o servidor MCP "${name}" precisa de "command" (stdio) ou "url" (HTTP)`);
+      throw new Error(`o servidor MCP "${name}" precisa de "command" (stdio) ou "url" (HTTP/SSE)`);
     }
     // The API key stays out of the server unless its own "env" sets it explicitly.
     const rawEnv = { ...withoutSecrets(process.env), ...(cfg.env ?? {}) };
@@ -220,16 +437,114 @@ export class McpManager {
     });
   }
 
+  private async listServerTools(s: ConnectedServer): Promise<McpTool[]> {
+    const out: McpTool[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const res = await s.client.listTools(cursor ? { cursor } : undefined);
+      for (const t of res.tools ?? []) out.push(mapSdkTool(s.name, t));
+      cursor = res.nextCursor;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  private async listServerResources(s: ConnectedServer): Promise<McpResource[]> {
+    const out: McpResource[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const res = await s.client.listResources(cursor ? { cursor } : undefined);
+      for (const r of res.resources ?? []) {
+        out.push({
+          server: s.name,
+          uri: r.uri,
+          ...(r.name ? { name: r.name } : {}),
+          ...(r.description ? { description: r.description } : {}),
+          ...(r.mimeType ? { mimeType: r.mimeType } : {}),
+        });
+      }
+      cursor = res.nextCursor;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  private async listServerPrompts(s: ConnectedServer): Promise<McpPrompt[]> {
+    const out: McpPrompt[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const res = await s.client.listPrompts(cursor ? { cursor } : undefined);
+      for (const p of res.prompts ?? []) {
+        out.push({
+          server: s.name,
+          name: p.name,
+          ...(p.description ? { description: p.description } : {}),
+          ...(p.arguments?.length
+            ? {
+                arguments: p.arguments.map((a) => ({
+                  name: a.name,
+                  ...(a.description ? { description: a.description } : {}),
+                  ...(a.required ? { required: true } : {}),
+                })),
+              }
+            : {}),
+        });
+      }
+      cursor = res.nextCursor;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  private async refreshServerTools(name: string): Promise<void> {
+    const s = this.servers.get(name);
+    if (!s || s.closed) return;
+    try {
+      const tools = filterServerTools(await this.listServerTools(s), s.config);
+      s.tools = tools;
+      await log("info", `[MCP] "${name}" atualizou a lista de ferramentas (${tools.length})`);
+      this.notifyChange();
+    } catch (e) {
+      await log("warn", `[MCP] "${name}": falha ao reler ferramentas: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  private async refreshServerResources(name: string): Promise<void> {
+    const s = this.servers.get(name);
+    if (!s || s.closed) return;
+    try {
+      s.resources = await this.listServerResources(s);
+      await log("info", `[MCP] "${name}" atualizou a lista de recursos (${s.resources.length})`);
+      this.notifyChange();
+    } catch (e) {
+      await log("warn", `[MCP] "${name}": falha ao reler recursos: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  private async refreshServerPrompts(name: string): Promise<void> {
+    const s = this.servers.get(name);
+    if (!s || s.closed) return;
+    try {
+      s.prompts = await this.listServerPrompts(s);
+      await log("info", `[MCP] "${name}" atualizou a lista de prompts (${s.prompts.length})`);
+      this.notifyChange();
+    } catch (e) {
+      await log("warn", `[MCP] "${name}": falha ao reler prompts: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   private async connect(name: string, cfg: McpServerConfig): Promise<void> {
     const stderrLines: string[] = [];
     this.stderrHistory.set(name, stderrLines);
-    const transport = this.transportFor(name, cfg);
+    const transport = await this.transportFor(name, cfg);
     attachStderrCapture(name, transport, stderrLines);
 
     const client = new Client(
       { name: "siliconflower", version: APP_VERSION },
-      { capabilities: {} }
+      { capabilities: { roots: { listChanged: true } } }
     );
+    const roots = rootsFor(cfg);
+    client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots }));
     try {
       await withTimeout(client.connect(transport), MCP_CONNECT_TIMEOUT_MS, name);
     } catch (err) {
@@ -240,31 +555,50 @@ export class McpManager {
     }
 
     const instructions = client.getInstructions?.()?.trim() || undefined;
-    let toolList: McpTool[] = [];
-    try {
-      const res = await client.listTools();
-      toolList = (res.tools ?? []).map((t) => {
-        const annotations = extractAnnotations((t as { annotations?: unknown }).annotations);
-        return {
-          server: name,
-          name: qualifyMcpToolName(name, t.name),
-          originalName: t.name,
-          description: t.description,
-          inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
-          ...(annotations ? { annotations } : {}),
-        };
-      });
-    } catch (err) {
-      // The server stays connected, but with no tool to offer: say why in the log.
-      await log("warn", `[MCP] "${name}" conectou mas nao listou ferramentas: ${err instanceof Error ? err.message : String(err)}`);
-      toolList = [];
-    }
-    const server: ConnectedServer = { name, config: cfg, client, transport, tools: toolList, instructions, stderrLines, closed: false };
+    const server: ConnectedServer = {
+      name,
+      config: cfg,
+      client,
+      transport,
+      tools: [],
+      resources: [],
+      prompts: [],
+      instructions,
+      stderrLines,
+      closed: false,
+    };
+    this.servers.set(name, server);
     client.onclose = () => {
       server.closed = true;
       void log("warn", `[MCP] conexao com "${name}" encerrada`);
     };
-    this.servers.set(name, server);
+    // Manual handlers: react even if the server did not advertise listChanged in capabilities.
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => { void this.refreshServerTools(name); });
+    client.setNotificationHandler(ResourceListChangedNotificationSchema, () => { void this.refreshServerResources(name); });
+    client.setNotificationHandler(PromptListChangedNotificationSchema, () => { void this.refreshServerPrompts(name); });
+
+    try {
+      server.tools = filterServerTools(await this.listServerTools(server), cfg);
+    } catch (err) {
+      // The server stays connected, but with no tool to offer: say why in the log.
+      await log("warn", `[MCP] "${name}" conectou mas nao listou ferramentas: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const caps = client.getServerCapabilities();
+    if (caps?.resources) {
+      try {
+        server.resources = await this.listServerResources(server);
+      } catch (err) {
+        await log("warn", `[MCP] "${name}" nao listou recursos: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (caps?.prompts) {
+      try {
+        server.prompts = await this.listServerPrompts(server);
+      } catch (err) {
+        await log("warn", `[MCP] "${name}" nao listou prompts: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    this.notifyChange();
   }
 
   /**
@@ -276,12 +610,76 @@ export class McpManager {
     await server.transport.close().catch(() => {});
     const previousTools = server.tools;
     const previousInstructions = server.instructions;
+    const previousResources = server.resources;
+    const previousPrompts = server.prompts;
     await this.connect(server.name, server.config);
     const fresh = this.servers.get(server.name)!;
     // The schemas the model already has stay valid even if the list could not be read again.
     if (!fresh.tools.length) fresh.tools = previousTools;
     if (!fresh.instructions && previousInstructions) fresh.instructions = previousInstructions;
+    if (!fresh.resources.length) fresh.resources = previousResources;
+    if (!fresh.prompts.length) fresh.prompts = previousPrompts;
     return fresh;
+  }
+
+  /** `/mcp reconnect <servidor>`: closes and connects again, refreshing tools/resources/prompts. */
+  async reconnectServer(name: string): Promise<void> {
+    const existing = this.servers.get(name);
+    if (existing) {
+      try {
+        await this.reconnect(existing);
+        this.failures = this.failures.filter((f) => f.server !== name);
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        this.failures = [...this.failures.filter((f) => f.server !== name), { server: name, error }];
+        this.notifyChange();
+        throw new Error(error);
+      }
+      return;
+    }
+    const cfg = this.configs.get(name);
+    if (!cfg) throw new Error(`Servidor MCP "${name}" não está configurado.`);
+    if (cfg.enabled === false) this.configs.set(name, { ...cfg, enabled: true });
+    this.disabledServers.delete(name);
+    try {
+      await this.connect(name, this.configs.get(name)!);
+      this.failures = this.failures.filter((f) => f.server !== name);
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      this.failures = [...this.failures.filter((f) => f.server !== name), { server: name, error }];
+      this.notifyChange();
+      throw new Error(error);
+    }
+  }
+
+  /** `/mcp off <servidor>` / `/mcp on <servidor>` without closing the session. */
+  async setServerEnabled(name: string, enabled: boolean): Promise<void> {
+    const cfg = this.configs.get(name);
+    if (!cfg) throw new Error(`Servidor MCP "${name}" não está configurado.`);
+    if (!this.configured.includes(name)) this.configured.push(name);
+    if (!enabled) {
+      const s = this.servers.get(name);
+      if (s) {
+        await s.transport.close().catch(() => {});
+        this.servers.delete(name);
+      }
+      this.disabledServers.add(name);
+      this.failures = this.failures.filter((f) => f.server !== name);
+      await log("info", `[MCP] servidor "${name}" desativado`);
+      this.notifyChange();
+      return;
+    }
+    this.disabledServers.delete(name);
+    try {
+      await this.connect(name, { ...cfg, enabled: true });
+      this.failures = this.failures.filter((f) => f.server !== name);
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      this.failures = [...this.failures.filter((f) => f.server !== name), { server: name, error }];
+      this.notifyChange();
+      throw new Error(error);
+    }
+    await log("ok", `[MCP] servidor "${name}" ativado`);
   }
 
   /** The tool a name from the model refers to, also without the hash suffix or bare originalName when unique. */
@@ -305,6 +703,123 @@ export class McpManager {
       }
     }
     return out;
+  }
+
+  /* ----------------------------- Lazy / deferred tools ----------------------------- */
+
+  private computeToolSelection(): { lazy: boolean; offered: McpTool[]; deferred: McpTool[] } {
+    if (this.toolCache?.revision === this.revision) return this.toolCache;
+    const all = this.allTools();
+    const candidates = all.filter((t) => this.servers.get(t.server)?.config.eager !== true);
+    const lazy = shouldDeferMcpTools(candidates);
+    const offered = lazy
+      ? all.filter((t) => this.servers.get(t.server)?.config.eager === true || this.activeTools.has(t.name))
+      : all;
+    const offeredNames = new Set(offered.map((t) => t.name));
+    const deferred = lazy ? all.filter((t) => !offeredNames.has(t.name)) : [];
+    this.toolCache = { revision: this.revision, lazy, offered, deferred };
+    return this.toolCache;
+  }
+
+  /** True while the non-eager MCP tools exceed the count or schema-size threshold. */
+  isLazy(): boolean {
+    return this.computeToolSelection().lazy;
+  }
+
+  /** Tools whose full schemas are sent now: all, or only eager/activated ones in lazy mode. */
+  offeredTools(): McpTool[] {
+    return [...this.computeToolSelection().offered];
+  }
+
+  /** Tools kept out of the request in lazy mode (listed compactly in the system prompt). */
+  deferredTools(): McpTool[] {
+    return [...this.computeToolSelection().deferred];
+  }
+
+  activateTool(name: string): McpTool {
+    const tool = this.resolveTool(name);
+    if (!tool) throw new Error(toolNotFoundMessage(name, this.allTools().map((t) => t.name)));
+    if (!this.activeTools.has(tool.name)) {
+      this.activeTools.add(tool.name);
+      void log("info", `[MCP] ferramenta ativada sob demanda: ${tool.name}`);
+      this.notifyChange();
+    }
+    return tool;
+  }
+
+  activateServer(server: string): McpTool[] {
+    const s = this.servers.get(server);
+    if (!s) throw new Error(`Servidor MCP "${server}" não conectado ou desconhecido.`);
+    let changed = false;
+    for (const t of s.tools) {
+      if (!this.activeTools.has(t.name)) {
+        this.activeTools.add(t.name);
+        changed = true;
+      }
+    }
+    if (changed) {
+      void log("info", `[MCP] servidor ativado sob demanda: ${server} (${s.tools.length} ferramentas)`);
+      this.notifyChange();
+    }
+    return [...s.tools];
+  }
+
+  allResources(server?: string): McpResource[] {
+    const list = server ? [this.servers.get(server)].filter((s): s is ConnectedServer => Boolean(s)) : [...this.servers.values()];
+    return list.flatMap((s) => s.resources);
+  }
+
+  allPrompts(server?: string): McpPrompt[] {
+    const list = server ? [this.servers.get(server)].filter((s): s is ConnectedServer => Boolean(s)) : [...this.servers.values()];
+    return list.flatMap((s) => s.prompts);
+  }
+
+  async readResource(opts: { server?: string; uri: string }): Promise<ToolResult> {
+    const uri = opts.uri.trim();
+    if (!uri) throw new Error('Informe o "uri" do recurso.');
+    let serverName = opts.server?.trim() || undefined;
+    if (serverName) {
+      if (!this.servers.has(serverName)) throw new Error(`Servidor MCP "${serverName}" não conectado ou desconhecido.`);
+    } else {
+      const matches = [...this.servers.values()].filter((s) => s.resources.some((r) => r.uri === uri)).map((s) => s.name);
+      if (matches.length === 1) serverName = matches[0];
+      else if (matches.length > 1) throw new Error(`O recurso "${uri}" existe em mais de um servidor (${matches.join(", ")}); informe "server".`);
+      else if (this.servers.size === 1) serverName = [...this.servers.keys()][0];
+      else throw new Error(`Recurso "${uri}" não encontrado nos servidores conectados. Use mcp_list_resources para ver os disponíveis.`);
+    }
+    const known = this.servers.get(serverName!)!;
+    const s = known.closed ? await this.reconnect(known) : known;
+    const res = await s.client.readResource({ uri });
+    return resourceContentsToResult((res.contents as unknown[]) ?? [], s.name);
+  }
+
+  async getPrompt(server: string, name: string, args: Record<string, string> = {}): Promise<McpPromptResult> {
+    const s0 = this.servers.get(server);
+    if (!s0) throw new Error(`Servidor MCP "${server}" não conectado ou desconhecido.`);
+    let prompt = s0.prompts.find((p) => p.name === name);
+    if (!prompt) {
+      try {
+        s0.prompts = await this.listServerPrompts(s0);
+      } catch {
+        /* the error below tells what is available */
+      }
+      prompt = s0.prompts.find((p) => p.name === name);
+    }
+    if (!prompt) {
+      const available = s0.prompts.map((p) => p.name);
+      throw new Error(`Prompt MCP "${name}" não encontrado em "${server}".${available.length ? ` Disponíveis: ${available.join(", ")}.` : ""}`);
+    }
+    const missing = (prompt.arguments ?? []).filter((a) => a.required && !args[a.name]?.trim()).map((a) => a.name);
+    if (missing.length) {
+      const usage = (prompt.arguments ?? []).map((a) => `${a.name}=${a.required ? "<valor>" : "[valor]"}`).join(" ");
+      throw new Error(`Faltam argumentos para o prompt "${name}": ${missing.join(", ")}. Uso: /mcp:${server}:${name} ${usage}`.trimEnd());
+    }
+    const s = s0.closed ? await this.reconnect(s0) : s0;
+    const res = await s.client.getPrompt({ name, arguments: args });
+    return {
+      ...(res.description ? { description: res.description } : {}),
+      text: promptMessagesToText((res.messages as unknown[]) ?? []),
+    };
   }
 
   async callTool(
@@ -369,7 +884,6 @@ export class McpManager {
     this.servers.clear();
   }
 }
-
 const MEDIA_NAMES: Record<string, string> = { image: "imagem", audio: "áudio" };
 const SUPPORTED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"]);
 
@@ -457,6 +971,118 @@ export function mcpContentText(content: unknown[]): string {
       return JSON.stringify(c);
     })
     .join("\n");
+}
+
+/** Contents returned by `resources/read`: text blocks stay text, valid images become attachments. */
+function resourceContentsToResult(contents: unknown[], serverName: string): ToolResult {
+  const parts: string[] = [];
+  const media: MediaAttachment[] = [];
+  for (const [index, raw] of contents.entries()) {
+    if (!raw || typeof raw !== "object") {
+      parts.push(String(raw));
+      continue;
+    }
+    const c = raw as { uri?: unknown; text?: unknown; blob?: unknown; mimeType?: unknown };
+    const uri = String(c.uri ?? "");
+    if (typeof c.text === "string") {
+      parts.push(c.text);
+      continue;
+    }
+    if (typeof c.blob === "string") {
+      const mime = String(c.mimeType ?? "").toLowerCase();
+      const approxBytes = Math.floor((c.blob.length * 3) / 4);
+      if (SUPPORTED_IMAGE_MIMES.has(mime) && c.blob.length > 0 && approxBytes <= MAX_MEDIA_BYTES) {
+        const ext = mime.split("/")[1] ?? "png";
+        media.push({ kind: "image", path: `mcp-resource-${serverName}-${index + 1}.${ext}`, mime, data: c.blob });
+        parts.push(`[imagem do recurso ${uri} anexada (${mime})]`);
+        continue;
+      }
+      parts.push(`[recurso ${uri} omitido: conteúdo binário (${mime || "tipo desconhecido"}, ${c.blob.length} caracteres em Base64)]`);
+      continue;
+    }
+    parts.push(JSON.stringify(raw));
+  }
+  return {
+    result: parts.join("\n") || "(recurso vazio)",
+    isError: false,
+    ...(media.length ? { media } : {}),
+  };
+}
+
+function promptBlockText(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return String(raw);
+  const block = raw as {
+    type?: unknown;
+    text?: unknown;
+    data?: unknown;
+    mimeType?: unknown;
+    uri?: unknown;
+    name?: unknown;
+    description?: unknown;
+    resource?: { uri?: unknown; text?: unknown; blob?: unknown; mimeType?: unknown };
+  };
+  if (typeof block.text === "string") return block.text;
+  if (block.type === "resource" && block.resource) {
+    if (typeof block.resource.text === "string") return block.resource.text;
+    return `[recurso ${String(block.resource.uri ?? "")} omitido: conteúdo binário (${String(block.resource.mimeType ?? "tipo desconhecido")})]`;
+  }
+  if (block.type === "resource_link") {
+    return `[recurso ${String(block.uri ?? "")}${block.name ? ` (${String(block.name)})` : ""}${block.description ? `: ${String(block.description)}` : ""}]`;
+  }
+  if (typeof block.data === "string") {
+    const kind = MEDIA_NAMES[String(block.type)] ?? String(block.type ?? "conteúdo");
+    return `[${kind} omitido(a) (${String(block.mimeType ?? "tipo desconhecido")}, ${block.data.length} caracteres em Base64)]`;
+  }
+  return JSON.stringify(raw);
+}
+
+/** Flattens the messages of a `prompts/get` result into the text handed to the model. */
+export function promptMessagesToText(messages: unknown[]): string {
+  const out: string[] = [];
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") {
+      out.push(String(raw));
+      continue;
+    }
+    const msg = raw as { role?: unknown; content?: unknown };
+    const role = String(msg.role ?? "user");
+    const text = promptBlockText(msg.content);
+    out.push(`[${role}]\n${text}`);
+  }
+  return out.join("\n\n") || "(prompt vazio)";
+}
+
+/** Tool schema size that decides whether deferred loading kicks in (name, description and parameters). */
+function mcpToolsSchemaTokens(tools: McpTool[]): number {
+  return estimateTokens(JSON.stringify(tools.map((t) => ({ name: t.name, description: t.description ?? "", parameters: t.inputSchema }))));
+}
+
+/** True when this set of MCP tools is large enough to be deferred behind a compact index. */
+export function shouldDeferMcpTools(tools: McpTool[]): boolean {
+  if (tools.length > LAZY_MCP_TOOL_THRESHOLD) return true;
+  return mcpToolsSchemaTokens(tools) > LAZY_MCP_SCHEMA_TOKEN_THRESHOLD;
+}
+
+/** Compact index of deferred tools: one short line each, grouped by server. */
+export function formatMcpToolIndex(tools: McpTool[]): string {
+  if (!tools.length) return "";
+  const byServer = new Map<string, McpTool[]>();
+  for (const t of tools) {
+    const list = byServer.get(t.server) ?? [];
+    list.push(t);
+    byServer.set(t.server, list);
+  }
+  const lines: string[] = [];
+  for (const [server, list] of byServer) {
+    lines.push(`- servidor "${server}" (${list.length} ferramenta(s)):`);
+    for (const t of list) {
+      const desc = (t.description ?? "").replace(/\s+/g, " ").trim();
+      const short = desc.length > 100 ? `${desc.slice(0, 99)}…` : desc;
+      const ro = t.annotations?.readOnlyHint === true ? " [somente leitura]" : "";
+      lines.push(`  - ${t.name}${ro}${short ? ` — ${short}` : ""}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 const HASH_SUFFIX = /_[0-9a-f]{8}$/;

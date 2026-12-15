@@ -18,6 +18,11 @@ export interface ChatOptions {
   config: AppConfig;
   messages: ChatMessage[];
   tools: McpTool[];
+  /**
+   * Re-read before every step: deferred MCP tools activated during the turn must reach the
+   * next request (mcp_activate_tool) without waiting for a new user message.
+   */
+  getTools?: () => McpTool[];
   reasoning: ReasoningLevel;
   executeTool: (name: string, args: Record<string, unknown>) => Promise<ToolResult>;
   signal?: AbortSignal;
@@ -413,12 +418,13 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
-  const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan } = opts;
+  const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan, getTools } = opts;
   // Retries are ours (`isTransientFailure`): the SDK's own would multiply them and ignore the
   // `Retry-After` the provider sends.
   const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
   const secrets = await knownSecrets(config);
-  const apiTools = buildOpenAITools(tools);
+  // `let`: `getTools` refreshes it between steps when lazy MCP tools are activated.
+  let apiTools = buildOpenAITools(getTools ? getTools() : tools);
   const isXiaomiMimo = isXiaomiMimoEndpoint(config.baseURL);
   // DeepSeek's own API: thinking is on by default there, so "off" needs `thinking.disabled`.
   const isDeepSeek = isDeepSeekEndpoint(config.baseURL);
@@ -584,6 +590,18 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   // on; with nobody to ask, the turn ends with a summary (wrapUp).
   for (let step = 0; ; step++) {
     throwIfAborted(signal);
+    if (getTools) {
+      const nextTools = buildOpenAITools(getTools());
+      if (JSON.stringify(nextTools) !== JSON.stringify(apiTools)) {
+        apiTools = nextTools;
+        // A provider-forced shrink of historyBudget in this turn is kept only when no tool changed.
+        historyBudget = Math.max(
+          MIN_HISTORY_TOKENS,
+          contextBudget(config.contextTokens, config.model) - estimateTokens(config.system ?? "") - estimateTokens(JSON.stringify(apiTools))
+        );
+        void log("info", `LLM step ${step}: ferramentas atualizadas (${apiTools.length})`);
+      }
+    }
     const hit: LimitHit | null = loopStop
       ? { reason: "loop", limit: 0, detail: loopStop, ...budget.usage() }
       : budget.exceeded();

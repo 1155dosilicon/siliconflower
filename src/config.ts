@@ -115,6 +115,8 @@ export function configSecrets(config: AppConfig): string[] {
   for (const server of Object.values(config.mcpServers ?? {})) {
     for (const [name, value] of Object.entries(server.env ?? {})) if (SECRET_ENV_NAME.test(name)) out.push(value);
     for (const value of Object.values(server.headers ?? {})) out.push(value);
+    if (server.oauth?.accessToken) out.push(server.oauth.accessToken);
+    if (server.oauth?.clientSecret) out.push(server.oauth.clientSecret);
   }
   return out;
 }

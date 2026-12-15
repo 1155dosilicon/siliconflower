@@ -1,5 +1,15 @@
 import { buildOpenAITools, streamChat } from "./llm.js";
-import { McpManager, toolNotFoundMessage, type McpServerStatus } from "./mcp.js";
+import {
+  McpManager,
+  formatMcpToolIndex,
+  toolNotFoundMessage,
+  type McpPromptResult,
+  type McpResource,
+  type McpPrompt,
+  type McpServerDetails,
+  type McpServerStatus,
+} from "./mcp.js";
+import { resolveProjectMcpServers, type ProjectMcpProposal } from "./mcp-project.js";
 import { builtinToolsAsMcp, isBuiltin, runBuiltin } from "./tools.js";
 import { loadSkills, readSkillContent, SKILL_TOOL, type Skill } from "./skills.js";
 import { buildSystemPrompt, nextMode, type Mode } from "./modes.js";
@@ -22,7 +32,7 @@ import { ensureDir, getWorkspaceDataDir } from "./fs-util.js";
 import { estimateTokens, estimateMessagesTokens, formatTokenCount } from "./context.js";
 import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
-import type { AppConfig, ChatMessage, McpTool, MediaAttachment, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
+import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
 import { hasReadOnlyUse, isToolAllowedInMode } from "./tool-policy.js";
 import { resolveHooks, runHook } from "./core/hooks.js";
 import { isXiaomiMimoEndpoint, reasoningLabel, reasoningOptions } from "./reasoning.js";
@@ -104,6 +114,8 @@ export interface SessionDeps {
    * to put the question in its final answer, and the turn stops at `askAfterSteps`, as in subagents.
    */
   interactive?: boolean;
+  /** Explicit approval of the project `.mcp.json`; without it an untrusted file is skipped. */
+  confirmProjectMcp?: (proposal: ProjectMcpProposal) => Promise<boolean> | boolean;
 }
 
 /** The question at a turn limit: what ran out, in the user's terms. */
@@ -141,6 +153,7 @@ export class AgentSession {
   private readonly activityListeners = new Set<(activity: ToolActivity) => void>();
   private readonly store: ConversationStore | undefined;
   private readonly interactive: boolean;
+  private readonly confirmProjectMcp: ((proposal: ProjectMcpProposal) => Promise<boolean> | boolean) | undefined;
   private activities: ToolActivity[] = [];
   private nextActivityKey = 1;
   /** The running turn, so close() can wait for it to be saved. */
@@ -151,9 +164,14 @@ export class AgentSession {
   private history: ChatMessage[] = [];
   private mcp: McpManager | null = null;
   private mcpReady = false;
+  private effectiveMcpServers: Record<string, McpServerConfig> | undefined;
+  private unsubscribeMcp: (() => void) | undefined;
+  /** Bumped when MCP tools change (list_changed, lazy activation, reconnect, on/off). */
+  private toolsRevision = 0;
   private skills: Skill[] = [];
   private memoryPrompt = "";
-  private schemaTokens?: { toolCount: number; tokens: number };
+  private schemaTokens?: { toolCount: number; revision: number; tokens: number };
+  private toolIndexCache?: { revision: number; mode: Mode; text: string | undefined };
   private abort: AbortController | null = null;
   private pending: { resolve: (answer: string) => void; reject: (err: Error) => void; options?: string[] } | null = null;
   private statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -170,6 +188,7 @@ export class AgentSession {
     this.stream = deps.stream ?? streamChat;
     this.store = deps.store;
     this.interactive = deps.interactive ?? true;
+    this.confirmProjectMcp = deps.confirmProjectMcp;
     const mode = overrides.mode ?? config.mode ?? "programação";
     this.state = {
       model: overrides.model ?? config.model,
@@ -392,6 +411,11 @@ export class AgentSession {
     this.unsubscribeTasks = onBackgroundTasksChange(() => { if (!this.closed) this.patch({ backgroundTasks: this.runningTasks() }); });
     const mcp = new McpManager();
     this.mcp = mcp;
+    this.unsubscribeMcp = mcp.onChange(() => {
+      if (this.closed) return;
+      this.toolsRevision++;
+      this.patch({ toolCount: this.allTools().length });
+    });
 
     const loaded = await loadSkills();
     if (this.closed) return;
@@ -404,8 +428,38 @@ export class AgentSession {
     const hooks = await resolveHooks(this.config.hooks);
     if (hooks) await runHook("onSessionStart", hooks, { cwd: process.cwd() });
     this.patch({ status: "conectando MCP..." });
+    // Project `.mcp.json`: merged only when its content hash was already trusted or the user
+    // approves it now (explicit hash saved in the workspace data dir; editing it asks again).
+    let servers: Record<string, McpServerConfig> = { ...(this.config.mcpServers ?? {}) };
     try {
-      const tools = await mcp.connectAll(this.config.mcpServers);
+      const project = await resolveProjectMcpServers(
+        process.cwd(),
+        this.confirmProjectMcp ? { confirm: this.confirmProjectMcp } : {}
+      );
+      for (const warning of project.warnings) await log("warn", `[MCP projeto] ${warning}`);
+      if (project.status === "invalid") {
+        await log("error", `MCP do projeto invalido: ${project.error}`);
+        this.patch({ error: `MCP do projeto (.mcp.json): ${project.error}` });
+      } else if (project.status === "unapproved") {
+        const names = project.proposal?.servers.map((s) => s.name).join(", ") ?? "";
+        await log("warn", `[MCP projeto] ${project.proposal?.path ?? ".mcp.json"} nao aprovado${names ? ` (${names})` : ""}`);
+        this.patch({ error: `MCP do projeto (.mcp.json) não aprovado${names ? ` (${names})` : ""}: abra a CLI interativa para revisar e confiar.` });
+      } else if (project.status === "denied") {
+        await log("info", `[MCP projeto] ${project.proposal?.path ?? ".mcp.json"} recusado nesta sessao`);
+      } else if (project.status === "approved") {
+        await log("ok", `[MCP projeto] ${project.proposal?.path ?? ".mcp.json"} aprovado e confiado`);
+      }
+      if (this.closed) return;
+      for (const [name, cfg] of Object.entries(project.servers)) {
+        if (name in servers) await log("info", `[MCP projeto] "${name}" do .mcp.json substitui o da configuracao`);
+        servers[name] = cfg;
+      }
+    } catch (e) {
+      await log("error", `MCP do projeto indisponivel: ${String(e)}`);
+    }
+    this.effectiveMcpServers = servers;
+    try {
+      const tools = await mcp.connectAll(servers);
       this.mcpReady = true;
       if (this.closed) return;
       this.patch({ toolCount: this.allTools().length });
@@ -435,6 +489,41 @@ export class AgentSession {
     return this.mcp ? this.mcp.serverLogs(server) : [];
   }
 
+  /** Tools, resources, prompts and stderr of one server (for `/mcp <servidor>`). */
+  mcpServerDetails(server: string): McpServerDetails | undefined {
+    return this.mcp ? this.mcp.serverDetails(server) : undefined;
+  }
+
+  /** `/mcp reconnect <servidor>`: closes and connects again, refreshing tools. */
+  async mcpReconnect(server: string): Promise<void> {
+    if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
+    await this.mcp.reconnectServer(server);
+    this.toolsRevision++;
+    this.patch({ toolCount: this.allTools().length });
+  }
+
+  /** `/mcp on|off <servidor>` without closing the session. */
+  async mcpSetEnabled(server: string, enabled: boolean): Promise<void> {
+    if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
+    await this.mcp.setServerEnabled(server, enabled);
+    this.toolsRevision++;
+    this.patch({ toolCount: this.allTools().length });
+  }
+
+  /** Runs `prompts/get` on a server (`/mcp:<servidor>:<prompt>`). */
+  async mcpPrompt(server: string, name: string, args: Record<string, string> = {}): Promise<McpPromptResult> {
+    if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
+    return this.mcp.getPrompt(server, name, args);
+  }
+
+  mcpResources(server?: string): McpResource[] {
+    return this.mcp ? this.mcp.allResources(server) : [];
+  }
+
+  mcpPrompts(server?: string): McpPrompt[] {
+    return this.mcp ? this.mcp.allPrompts(server) : [];
+  }
+
   /** Aborts the running turn, runs the session hook and disconnects the MCP servers. */
   async close(): Promise<void> {
     if (this.closed) return;
@@ -442,6 +531,7 @@ export class AgentSession {
     this.clearStatusTimer();
     this.unsubscribeTodos?.();
     this.unsubscribeTasks?.();
+    this.unsubscribeMcp?.();
     this.abort?.abort();
     const pendingWork: Promise<unknown>[] = [];
     if (this.turn) pendingWork.push(this.turn); // what the aborted turn did must still be saved
@@ -631,12 +721,14 @@ export class AgentSession {
         this.config.system,
         this.skills,
         this.memoryPrompt,
-        this.mcp?.serverInstructions()
+        this.mcp?.serverInstructions(),
+        this.mcpToolIndex(this.state.mode)
       );
       const gen = this.stream({
-        config: { ...this.config, system: systemPrompt, model: this.state.model },
+        config: this.runtimeConfig(systemPrompt),
         messages,
         tools: this.allTools(),
+        getTools: () => this.allTools(),
         reasoning: this.state.reasoning,
         signal: controller.signal,
         // Read at turn start: the plan is what survives a compaction, so it must be current.
@@ -758,15 +850,37 @@ export class AgentSession {
     await this.saveConversation();
   }
 
+  private runtimeConfig(system?: string): AppConfig {
+    return {
+      ...this.config,
+      ...(system !== undefined ? { system } : {}),
+      model: this.state.model,
+      ...(this.effectiveMcpServers ? { mcpServers: this.effectiveMcpServers } : {}),
+    };
+  }
+
+  /** Compact index of deferred MCP tools visible in this mode (empty outside lazy mode). */
+  private mcpToolIndex(mode: Mode = this.state.mode): string | undefined {
+    if (!this.mcp) return undefined;
+    if (this.toolIndexCache?.revision === this.toolsRevision && this.toolIndexCache.mode === mode) {
+      return this.toolIndexCache.text;
+    }
+    const deferred = this.mcp.deferredTools();
+    const visible = mode === "plano" ? deferred.filter((t) => hasReadOnlyUse(t.name, t)) : deferred;
+    const text = formatMcpToolIndex(visible) || undefined;
+    this.toolIndexCache = { revision: this.toolsRevision, mode, text };
+    return text;
+  }
+
   private allTools(): McpTool[] {
     const list: McpTool[] = [...builtinToolsAsMcp()];
     list.push({ server: "skill", name: SKILL_TOOL.name, description: SKILL_TOOL.description, inputSchema: SKILL_TOOL.inputSchema });
-    if (this.mcp) list.push(...this.mcp.allTools());
+    if (this.mcp) list.push(...this.mcp.offeredTools());
     return this.state.mode === "plano" ? list.filter((t) => hasReadOnlyUse(t.name, t)) : list;
   }
 
   private async executeTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
-    const { mode, model, reasoning } = this.state;
+    const { mode, reasoning } = this.state;
     const mcpTool = !isBuiltin(name) && name !== SKILL_TOOL.name ? this.mcp?.resolveTool(name) : undefined;
     if (!isToolAllowedInMode(mode, name, args, mcpTool)) {
       return {
@@ -786,7 +900,7 @@ export class AgentSession {
     if (isBuiltin(name)) {
       return runBuiltin(name, args, {
         // Carry CLI overrides (e.g. --model) so subagents use the same model, reasoning and MCP.
-        config: { ...this.config, model },
+        config: this.runtimeConfig(),
         mode,
         reasoning,
         mcp: this.mcp,
@@ -795,6 +909,13 @@ export class AgentSession {
       });
     }
     if (this.mcp && mcpTool) {
+      // Deferred tools only run after mcp_activate_tool puts their schema in front of the model.
+      if (!this.mcp.offeredTools().some((t) => t.name === mcpTool.name)) {
+        return {
+          result: `A ferramenta MCP "${mcpTool.name}" está adiada (carregamento sob demanda). Chame mcp_activate_tool (name ou server) e repita no próximo passo; use mcp_describe_tool para ver o schema.`,
+          isError: true,
+        };
+      }
       // The same preTool/postTool hooks as the native tools (runBuiltin runs those).
       const signal = this.abort?.signal;
       const hooks = mode !== "plano" ? await resolveHooks(this.config.hooks) : undefined;
@@ -857,15 +978,28 @@ export class AgentSession {
   /** Runs on every state change (each stream chunk), so the serialized schemas are cached. */
   private toolSchemaTokens(): number {
     const tools = this.allTools();
-    if (this.schemaTokens?.toolCount !== tools.length) {
-      this.schemaTokens = { toolCount: tools.length, tokens: estimateTokens(JSON.stringify(buildOpenAITools(tools))) };
+    if (this.schemaTokens?.toolCount !== tools.length || this.schemaTokens?.revision !== this.toolsRevision) {
+      this.schemaTokens = {
+        toolCount: tools.length,
+        revision: this.toolsRevision,
+        tokens: estimateTokens(JSON.stringify(buildOpenAITools(tools))),
+      };
     }
     return this.schemaTokens.tokens;
   }
 
   private estimateTokens(state: SessionState): number {
     return (
-      estimateTokens(buildSystemPrompt(state.mode, this.config.system, this.skills, this.memoryPrompt)) +
+      estimateTokens(
+        buildSystemPrompt(
+          state.mode,
+          this.config.system,
+          this.skills,
+          this.memoryPrompt,
+          this.mcp?.serverInstructions(),
+          this.mcpToolIndex(state.mode)
+        )
+      ) +
       this.toolSchemaTokens() +
       estimateMessagesTokens(this.history) +
       estimateTokens(state.liveText)

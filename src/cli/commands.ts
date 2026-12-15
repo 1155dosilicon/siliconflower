@@ -15,7 +15,39 @@ export interface SlashCommandContext {
   doctor?: typeof runDoctor;
 }
 
-export type SlashResult = "handled" | "exit" | "not_command";
+export type SlashResult = "handled" | "exit" | "not_command" | { type: "send"; text: string; label: string };
+
+/** Parses `chave=valor` prompt arguments, accepting quoted values with spaces. */
+export function parsePromptArgs(input: string): { args: Record<string, string>; error?: string } {
+  const args: Record<string, string> = {};
+  let i = 0;
+  while (i < input.length) {
+    while (i < input.length && /\s/.test(input[i]!)) i++;
+    if (i >= input.length) break;
+    const eq = input.indexOf("=", i);
+    if (eq === -1) return { args, error: `Argumento inválido: "${input.slice(i)}". Use nome=valor.` };
+    const key = input.slice(i, eq).trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(key)) return { args, error: `Nome de argumento inválido: "${key}".` };
+    i = eq + 1;
+    let value = "";
+    if (input[i] === '"' || input[i] === "'") {
+      const quote = input[i]!;
+      i++;
+      const end = input.indexOf(quote, i);
+      if (end === -1) return { args, error: `Aspas não fechadas no argumento "${key}".` };
+      value = input.slice(i, end);
+      i = end + 1;
+      if (i < input.length && !/\s/.test(input[i]!)) return { args, error: `Argumento inválido depois de "${key}".` };
+    } else {
+      let end = i;
+      while (end < input.length && !/\s/.test(input[end]!)) end++;
+      value = input.slice(i, end);
+      i = end;
+    }
+    args[key] = value;
+  }
+  return { args };
+}
 
 function parseMode(raw: string): Mode | undefined {
   const lower = raw.toLowerCase().trim();
@@ -43,6 +75,30 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
   const arg = rest.join(" ").trim();
   const { session, write } = ctx;
 
+  // MCP prompts: /mcp:<servidor>:<prompt> [arg=valor ...]
+  if (cmd.startsWith("/mcp:")) {
+    const match = /^\/mcp:([^:\s]+):([^\s]+)$/.exec(cmdRaw!);
+    if (!match) {
+      write(s.red("Uso: /mcp:<servidor>:<prompt> [arg=valor ...]\n"));
+      return "handled";
+    }
+    const [, server, promptName] = match;
+    const parsed = parsePromptArgs(arg);
+    if (parsed.error) {
+      write(s.red(`${parsed.error}\n`));
+      return "handled";
+    }
+    try {
+      const res = await session.mcpPrompt(server!, promptName!, parsed.args);
+      write(s.gray(`Prompt MCP ${server}/${promptName}${res.description ? ` — ${res.description}` : ""}\n`));
+      return { type: "send", text: res.text, label: `mcp:${server}:${promptName}` };
+    } catch (e) {
+      write(s.red(`${e instanceof Error ? e.message : String(e)}\n`));
+      return "handled";
+    }
+  }
+
+
   switch (cmd) {
     case "/exit":
     case "/quit":
@@ -63,10 +119,12 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
           `  ${s.cyan("/conversations")}                lista conversas salvas do projeto`,
           `  ${s.cyan("/resume")} <n|id>                reabre uma conversa salva`,
-          `  ${s.cyan("/mcp")}                          mostra status dos servidores MCP`,
+          `  ${s.cyan("/mcp")}                          status dos servidores MCP e ferramentas`,
           `  ${s.cyan("/skills")}                       lista skills carregadas`,
           `  ${s.cyan("/doctor")} [--fix]               roda o diagnóstico do ambiente`,
           `  ${s.cyan("/logs")} [linhas]                mostra últimas linhas do log`,
+          `  ${s.cyan("/mcp:<servidor>:<prompt>")} [args] executa um prompt MCP (arg=valor)`,
+          `  ${s.gray("/mcp <servidor> | /mcp reconnect|on|off <servidor> | resources|prompts [servidor]")}`,
           `  ${s.cyan("/clear")}                        limpa a tela (${s.yellow("Ctrl+L")})`,
           `  ${s.cyan("/exit")}                         encerra o siliconflower (${s.yellow("Ctrl+D")})`,
           s.gray("Durante uma resposta: Esc ou Ctrl+C cancela o turno atual."),
@@ -157,34 +215,120 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
     }
 
     case "/mcp": {
-      if (arg) {
-        const logs = session.mcpLogs(arg);
-        if (!logs.length) {
-          write(s.gray(`Nenhum log stderr registrado para o servidor MCP "${arg}".\n`));
-        } else {
-          write(`${s.bold(s.blue(`stderr de ${arg}:`))}\n${logs.map((l) => `  ${s.gray(l)}`).join("\n")}\n`);
+      const parts = arg ? arg.split(/\s+/) : [];
+      const subRaw = parts[0] ?? "";
+      const sub = subRaw.toLowerCase();
+      const target = parts.slice(1).join(" ").trim();
+
+      if (!sub) {
+        const statuses = session.mcpStatus();
+        if (statuses === null) {
+          write(s.gray("MCP ainda conectando...\n"));
+          return "handled";
+        }
+        if (!statuses.length) {
+          write(s.gray("Nenhum servidor MCP configurado (config.json ou .mcp.json do projeto).\n"));
+          return "handled";
+        }
+        for (const st of statuses) {
+          const extra = `${st.resources ? ` · ${st.resources} recurso(s)` : ""}${st.prompts ? ` · ${st.prompts} prompt(s)` : ""}`;
+          if (st.disabled) {
+            write(`  ${s.gray("○")} ${st.server}: ${s.gray("desativado (enabled: false)")}\n`);
+          } else if (st.error) {
+            write(`  ${s.red("✗")} ${st.server}: ${s.red(st.error)}\n`);
+          } else {
+            write(`  ${s.green("✓")} ${st.server}: ${s.yellow(String(st.tools))} ferramenta(s)${extra}\n`);
+          }
+        }
+        write(s.gray("Use /mcp <servidor> (detalhes e stderr), /mcp reconnect|off|on <servidor>, /mcp resources|prompts [servidor].\n"));
+        write(s.gray("Prompts MCP: /mcp:<servidor>:<prompt> [arg=valor ...]\n"));
+        return "handled";
+      }
+
+      if (sub === "reconnect" || sub === "restart") {
+        if (!target) {
+          write(s.red("Informe o servidor: /mcp reconnect <servidor>.\n"));
+          return "handled";
+        }
+        try {
+          await session.mcpReconnect(target);
+          write(s.green(`Servidor MCP "${target}" reconectado.\n`));
+        } catch (e) {
+          write(s.red(`Falha ao reconectar "${target}": ${e instanceof Error ? e.message : String(e)}\n`));
         }
         return "handled";
       }
-      const statuses = session.mcpStatus();
-      if (statuses === null) {
-        write(s.gray("MCP ainda conectando...\n"));
-        return "handled";
-      }
-      if (!statuses.length) {
-        write(s.gray("Nenhum servidor MCP configurado em ~/.siliconflower/config.json.\n"));
-        return "handled";
-      }
-      for (const st of statuses) {
-        if (st.disabled) {
-          write(`  ${s.gray("○")} ${st.server}: ${s.gray("desativado (enabled: false)")}\n`);
-        } else if (st.error) {
-          write(`  ${s.red("✗")} ${st.server}: ${s.red(st.error)}\n`);
-        } else {
-          write(`  ${s.green("✓")} ${st.server}: ${s.yellow(String(st.tools))} ferramenta(s)\n`);
+
+      if (sub === "on" || sub === "off" || sub === "enable" || sub === "disable") {
+        if (!target) {
+          write(s.red(`Informe o servidor: /mcp ${sub} <servidor>.\n`));
+          return "handled";
         }
+        const enable = sub === "on" || sub === "enable";
+        try {
+          await session.mcpSetEnabled(target, enable);
+          write(s.green(`Servidor MCP "${target}" ${enable ? "ativado" : "desativado"}.\n`));
+        } catch (e) {
+          write(s.red(`Falha ao ${enable ? "ativar" : "desativar"} "${target}": ${e instanceof Error ? e.message : String(e)}\n`));
+        }
+        return "handled";
       }
-      write(s.gray("Use /mcp <servidor> para ver o stderr capturado.\n"));
+
+      if (sub === "resources") {
+        const resources = session.mcpResources(target || undefined);
+        if (!resources.length) {
+          write(s.gray(target ? `Nenhum recurso MCP disponível em "${target}".\n` : "Nenhum recurso MCP disponível.\n"));
+          return "handled";
+        }
+        for (const r of resources) {
+          write(`  ${s.cyan("•")} ${r.uri} ${s.gray(`[${r.server}]`)}${r.name ? ` — ${r.name}` : ""}${r.mimeType ? s.gray(` (${r.mimeType})`) : ""}\n`);
+        }
+        return "handled";
+      }
+
+      if (sub === "prompts") {
+        const prompts = session.mcpPrompts(target || undefined);
+        if (!prompts.length) {
+          write(s.gray(target ? `Nenhum prompt MCP disponível em "${target}".\n` : "Nenhum prompt MCP disponível.\n"));
+          return "handled";
+        }
+        for (const p of prompts) {
+          const args = p.arguments?.map((a) => `${a.name}${a.required ? "" : "?"}`).join(", ") ?? "";
+          write(`  ${s.cyan("•")} ${s.cyan(`/mcp:${p.server}:${p.name}`)}${args ? s.yellow(` ${args}`) : ""}${p.description ? s.gray(` — ${p.description}`) : ""}\n`);
+        }
+        return "handled";
+      }
+
+      // Anything else is a server name: details, tools and stderr tail.
+      const server = arg.trim();
+      const details = session.mcpServerDetails(server);
+      if (!details) {
+        write(s.gray(`Servidor MCP "${server}" não encontrado. Use /mcp para listar os servidores.\n`));
+        return "handled";
+      }
+      const mark = details.disabled ? s.gray("○") : details.error ? s.red("✗") : s.green("✓");
+      write(`${mark} ${s.bold(details.server)}${details.disabled ? s.gray(" — desativado") : ""}${details.error ? ` — ${s.red(details.error)}` : ""}\n`);
+      if (details.tools.length) {
+        write(`${s.blue("Ferramentas:")}\n`);
+        for (const t of details.tools) {
+          const desc = (t.description ?? "").replace(/\s+/g, " ").trim();
+          const short = desc.length > 110 ? `${desc.slice(0, 109)}…` : desc;
+          write(`  ${s.cyan("•")} ${t.originalName ?? t.name}${t.annotations?.readOnlyHint ? s.gray(" [leitura]") : ""}${short ? s.gray(` — ${short}`) : ""}\n`);
+        }
+      } else {
+        write(s.gray("Ferramentas: nenhuma\n"));
+      }
+      if (details.resources.length) {
+        write(`${s.blue("Recursos:")} ${details.resources.map((r) => r.uri).join(", ")}\n`);
+      }
+      if (details.prompts.length) {
+        write(`${s.blue("Prompts:")} ${details.prompts.map((p) => `/mcp:${details.server}:${p.name}`).join(", ")}\n`);
+      }
+      if (details.stderr.length) {
+        write(`${s.blue(`stderr de ${server}:`)}\n${details.stderr.map((l) => `  ${s.gray(l)}`).join("\n")}\n`);
+      } else {
+        write(s.gray(`Nenhum log stderr registrado para o servidor MCP "${server}".\n`));
+      }
       return "handled";
     }
 

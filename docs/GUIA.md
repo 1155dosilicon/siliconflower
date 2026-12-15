@@ -52,10 +52,10 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode [prog\|sistema\|plano]` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new` |
-| MCP, skills, diagnóstico e logs | `/mcp`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
+| MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
-**Modos:** `programação` e `sistema` mudam o foco do prompt e não restringem ferramentas. `plano` é somente leitura: bloqueia edições, comandos, subagentes e MCP.
+**Modos:** `programação` e `sistema` mudam o foco do prompt e não restringem ferramentas. `plano` é somente leitura: bloqueia edições, comandos e subagentes; ferramentas MCP só entram quando o servidor as marca com `annotations.readOnlyHint: true`.
 
 ---
 
@@ -130,7 +130,10 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 
 ### MCP, hooks, skills e projetos
 
-- **MCP:** um servidor sobe por stdio (`command`) ou é acessado por HTTP (`url`, com `headers` opcionais). As ferramentas aparecem para o modelo como `mcp_<servidor>_<ferramenta>_<hash>`; se ele esquecer o `_<hash>` e só uma ferramenta tiver aquele nome, ela é usada mesmo assim. Um servidor que caiu é reconectado na chamada seguinte.
+- **MCP:** um servidor sobe por stdio (`command`) ou é acessado por HTTP/SSE (`url`, com `headers` opcionais e `transport: "sse"` quando for o transporte legado; `oauth` aceita `accessToken` ou `tokenUrl`/`clientId`/`clientSecret`/`scope` para `client_credentials`). As ferramentas aparecem para o modelo como `mcp_<servidor>_<ferramenta>_<hash>`; se ele esquecer o `_<hash>` e só uma ferramenta tiver aquele nome, ela é usada mesmo assim. Um servidor que caiu é reconectado na chamada seguinte.
+  - **Carregamento sob demanda:** acima de 15 ferramentas MCP (ou de 8 mil tokens de schema) o prompt recebe só um índice compacto; o modelo usa `mcp_describe_tool` para ver o schema e `mcp_activate_tool` (`name` ou `server`) para ativá-la — o schema completo entra no próximo passo. Marque `"eager": true` num servidor para sempre enviar as ferramentas dele.
+  - **Recursos e prompts:** `mcp_list_resources` e `mcp_read_resource` leem recursos como `anvil://skills/*`; prompts viram `/mcp:<servidor>:<prompt> chave=valor ...` (valores com espaço entre aspas). Na CLI, `/mcp` lista os servidores, `/mcp <servidor>` mostra ferramentas, recursos, prompts e o stderr, e `/mcp reconnect|on|off <servidor>` mexe no servidor sem fechar a sessão. `notifications/tools/list_changed` atualiza as ferramentas em runtime.
+  - **`.mcp.json` do projeto:** na raiz do workspace, com o formato `{ "mcpServers": { ... } }` e expansão de `${VAR}`/`${VAR:-padrão}`; aceita `allowedTools`, `disabledTools`, `eager`, `transport`/`type` e `oauth` por servidor. Na primeira vez a CLI interativa mostra os servidores e pede confirmação; o hash SHA-256 do arquivo fica em `~/.siliconflower/workspaces/<id>/trusted-mcp.json` e qualquer edição pede aprovação de novo. Em execuções sem terminal (`run` não interativo, `siliconflower mcp`), um `.mcp.json` não aprovado é ignorado com aviso.
 - **Hooks:** `preTool`, `postTool`, `onEdit`, `onCommand`, `onSessionStart` e `onSessionEnd`, no `config.json` ou num `hooks.json` em `workspaces/<workspace-id>/` ou na raiz de `~/.siliconflower/`. Cada evento vem do `config.json` quando está lá e, se não, do `hooks.json`; um `hooks.json` dentro do repositório não roda. Quando cada um roda e as variáveis que recebe: [ARCHITECTURE.md](ARCHITECTURE.md#hooks-corehooksts).
 - **Skills:** arquivos Markdown em `~/.siliconflower/skills/`, lidos pelo agente com `read_skill` quando relevantes.
 - **Projeto:** uma pasta com `SILICONFLOWER.md` ou `AGENTS.md` vira projeto; o arquivo traz suas instruções e liga a memória do projeto, guardada fora do repositório. `siliconflower init` cria o `SILICONFLOWER.md` na pasta atual. Sem esse arquivo na pasta ou acima dela, a memória de projeto fica desligada.

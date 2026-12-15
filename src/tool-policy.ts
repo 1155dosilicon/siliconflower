@@ -17,6 +17,10 @@ const PLAN_READ_ONLY_TOOLS = new Set([
   "show_hooks",
   "read_skill",
   "todowrite",
+  "mcp_list_resources",
+  "mcp_read_resource",
+  "mcp_describe_tool",
+  "mcp_activate_tool",
 ]);
 
 /** Tools whose read-only use depends on the `action` argument (see isToolAllowedInMode). */

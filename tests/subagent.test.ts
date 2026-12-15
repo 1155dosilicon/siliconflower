@@ -141,6 +141,8 @@ describe("subagent service", () => {
     };
     const fakeMcp = {
       allTools: () => [roTool, rwTool],
+      offeredTools: () => [roTool, rwTool],
+      deferredTools: () => [],
       serverInstructions: () => [{ server: "anvil", instructions: "Prefira lsp_hover para tipos." }],
     } as unknown as McpManager;
 

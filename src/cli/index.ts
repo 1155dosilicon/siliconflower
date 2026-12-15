@@ -11,6 +11,7 @@ import { createStyler, divider, formatStatusBar } from "./ansi.js";
 import { handleSlashCommand } from "./commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
 import { readPrompt } from "./prompt.js";
+import type { ProjectMcpProposal } from "../mcp-project.js";
 
 export interface StartCliOptions {
   continueLatest?: boolean;
@@ -23,6 +24,26 @@ const THINKING_PREVIEW_CHARS = 180;
 function oneLine(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+async function confirmProjectMcp(proposal: ProjectMcpProposal, styler = createStyler()): Promise<boolean> {
+  if (process.stdout.isTTY) process.stdout.write("\x1b[2K\r");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    process.stdout.write("\n");
+    process.stdout.write(`${styler.bold(styler.yellow("?"))} O projeto tem um ${styler.cyan(".mcp.json")} ainda não aprovado:\n`);
+    process.stdout.write(`${styler.gray(proposal.path)}\n`);
+    for (const server of proposal.servers) {
+      process.stdout.write(`  ${styler.cyan("•")} ${styler.bold(server.name)} — ${server.summary}\n`);
+    }
+    process.stdout.write(styler.gray("Esses servidores terão acesso ao sistema e à rede como você. O hash do arquivo fica salvo neste workspace; se ele mudar, a pergunta volta.\n"));
+    const answer = (await rl.question(`${styler.magenta(">")} Confiar e conectar? [s/N] `)).trim();
+    return /^s(i[m]?)?$/i.test(answer);
+  } catch {
+    return false;
+  } finally {
+    rl.close();
+  }
 }
 
 async function askInlineQuestion(question: SessionQuestion, styler = createStyler()): Promise<string> {
@@ -54,7 +75,11 @@ export async function startCli(
   const out = process.stdout;
   const s = createStyler(Boolean(out.isTTY));
   const store = new ConversationStore(join(getWorkspaceDataDir(process.cwd()), "sessions"));
-  const session = new AgentSession(config, overrides, { store, interactive: true });
+  const session = new AgentSession(config, overrides, {
+    store,
+    interactive: true,
+    confirmProjectMcp: (proposal) => confirmProjectMcp(proposal, s),
+  });
   const history: string[] = [];
 
   const printBanner = () => {
@@ -139,6 +164,13 @@ export async function startCli(
       });
       if (slash === "exit") break;
       if (slash === "handled") continue;
+      if (typeof slash === "object" && slash.type === "send") {
+        const preview = oneLine(slash.text, 400);
+        out.write(`${s.bold(s.cyan("voce>"))} ${s.gray(`[${slash.label}]`)} ${s.gray(preview)}\n\n`);
+        await runInteractiveTurn(session, slash.text, s);
+        out.write("\n");
+        continue;
+      }
 
       out.write(`${s.bold(s.cyan("voce>"))}\n${raw}\n\n`);
       await runInteractiveTurn(session, raw, s);

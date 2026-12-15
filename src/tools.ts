@@ -22,7 +22,8 @@ import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile } from 
 import { processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
 import { getShellLabel } from "./platform.js";
-import type { McpManager } from "./mcp.js";
+import { resolveMcpToolName, toolNotFoundMessage, type McpManager } from "./mcp.js";
+import { isReadOnlyMcpTool } from "./tool-policy.js";
 import type { AppConfig, McpTool, Mode, ReasoningLevel, TodoItem, ToolResult } from "./types.js";
 import { log } from "./logger.js";
 
@@ -1010,6 +1011,131 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         return { result: `Nenhum hook configurado em ~/.siliconflower/workspaces/<workspace-id>/hooks.json ou ~/.siliconflower/hooks.json.${note}`, isError: false };
       }
       return { result: JSON.stringify(cfg, null, 2) + note, isError: false };
+    },
+  },
+  {
+    name: "mcp_list_resources",
+    description:
+      "Lista os recursos MCP (resources) dos servidores conectados, como `anvil://skills/*`. Somente leitura. Use mcp_read_resource para ler um deles.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "Servidor MCP específico (opcional; padrão: todos)" },
+      },
+    },
+    run: async (a, ctx) => {
+      if (!ctx?.mcp) return { result: "Nenhum servidor MCP conectado.", isError: true };
+      const server = typeof a.server === "string" && a.server.trim() ? a.server.trim() : undefined;
+      const resources = ctx.mcp.allResources(server);
+      if (!resources.length) {
+        return {
+          result: server
+            ? `Nenhum recurso MCP disponível no servidor "${server}".`
+            : "Nenhum recurso MCP disponível nos servidores conectados.",
+          isError: false,
+        };
+      }
+      const lines = resources.map((r) => {
+        const mime = r.mimeType ? ` (${r.mimeType})` : "";
+        const name = r.name ? ` — ${r.name}` : "";
+        const desc = r.description ? `: ${r.description}` : "";
+        return `- ${r.uri} [${r.server}]${name}${mime}${desc}`;
+      });
+      return { result: lines.join("\n"), isError: false };
+    },
+  },
+  {
+    name: "mcp_read_resource",
+    description:
+      "Lê um recurso MCP pelo URI (ex.: `anvil://skills/rust`) e retorna o texto ou anexa imagens. Informe `server` quando o URI existir em mais de um servidor.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        uri: { type: "string", description: "URI do recurso MCP" },
+        server: { type: "string", description: "Servidor MCP dono do recurso (opcional se o URI for único)" },
+      },
+      required: ["uri"],
+    },
+    run: async (a, ctx) => {
+      if (!ctx?.mcp) return { result: "Nenhum servidor MCP conectado.", isError: true };
+      const uri = String(a.uri ?? "").trim();
+      if (!uri) return { result: "Informe o uri do recurso MCP.", isError: true };
+      try {
+        const server = typeof a.server === "string" && a.server.trim() ? a.server.trim() : undefined;
+        return await ctx.mcp.readResource({ ...(server ? { server } : {}), uri });
+      } catch (e) {
+        return { result: `Erro ao ler o recurso MCP ${uri}: ${e instanceof Error ? e.message : String(e)}`, isError: true };
+      }
+    },
+  },
+  {
+    name: "mcp_describe_tool",
+    description:
+      "Mostra a descrição e o schema completo de uma ferramenta MCP adiada (carregamento sob demanda). Chame antes de usar uma ferramenta que aparece só no índice compacto do prompt; para ativá-la, use mcp_activate_tool.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Nome da ferramenta MCP (original ou qualificado)" },
+        server: { type: "string", description: "Restringe a busca a este servidor MCP (opcional)" },
+      },
+      required: ["name"],
+    },
+    run: async (a, ctx) => {
+      if (!ctx?.mcp) return { result: "Nenhum servidor MCP conectado.", isError: true };
+      const name = String(a.name ?? "").trim();
+      if (!name) return { result: "Informe o name da ferramenta MCP.", isError: true };
+      const server = typeof a.server === "string" && a.server.trim() ? a.server.trim() : undefined;
+      const all = ctx.mcp.allTools();
+      const scoped = server ? all.filter((t) => t.server === server) : all;
+      const tool = resolveMcpToolName(name, scoped);
+      if (!tool) return { result: toolNotFoundMessage(name, scoped.map((t) => t.name)), isError: true };
+      const annotations = tool.annotations ? `Annotations: ${JSON.stringify(tool.annotations)}\n` : "";
+      const description = tool.description ? `Descrição: ${tool.description}\n` : "";
+      return {
+        result: `Ferramenta MCP: ${tool.name} (original: ${tool.originalName ?? tool.name}) — servidor: ${tool.server}\n${description}${annotations}Schema (JSON):\n${JSON.stringify(tool.inputSchema, null, 2)}`,
+        isError: false,
+      };
+    },
+  },
+  {
+    name: "mcp_activate_tool",
+    description:
+      "Ativa uma ferramenta MCP adiada (ou todas de um servidor) para que o schema completo dela seja enviado no próximo passo. Informe `name` (ferramenta) ou `server` (todas as ferramentas do servidor).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Nome da ferramenta MCP (original ou qualificado)" },
+        server: { type: "string", description: "Servidor MCP: ativa todas as ferramentas dele" },
+      },
+    },
+    run: async (a, ctx) => {
+      if (!ctx?.mcp) return { result: "Nenhum servidor MCP conectado.", isError: true };
+      const name = typeof a.name === "string" ? a.name.trim() : "";
+      const server = typeof a.server === "string" ? a.server.trim() : "";
+      if (!name && !server) return { result: "Informe name (ferramenta) ou server.", isError: true };
+      try {
+        if (server && !name) {
+          const tools = ctx.mcp.activateServer(server);
+          const available = ctx.mode === "plano" ? tools.filter((t) => isReadOnlyMcpTool(t)) : tools;
+          return {
+            result: `Servidor MCP "${server}" ativado: ${available.length} ferramenta(s) com schema completo no próximo passo${ctx.mode === "plano" ? " (somente leitura no modo plano)" : ""}.`,
+            isError: false,
+          };
+        }
+        const scoped = server ? ctx.mcp.allTools().filter((t) => t.server === server) : ctx.mcp.allTools();
+        const tool = resolveMcpToolName(name, scoped);
+        if (!tool) return { result: toolNotFoundMessage(name, scoped.map((t) => t.name)), isError: true };
+        if (ctx.mode === "plano" && !isReadOnlyMcpTool(tool)) {
+          return { result: `[MODO PLANO ATIVO] A ferramenta "${tool.name}" não é somente leitura; ela continua bloqueada neste modo.`, isError: true };
+        }
+        ctx.mcp.activateTool(tool.name);
+        return {
+          result: `Ferramenta MCP "${tool.name}" ativada; o schema completo dela segue no próximo passo.`,
+          isError: false,
+        };
+      } catch (e) {
+        return { result: `Erro ao ativar ferramenta MCP: ${e instanceof Error ? e.message : String(e)}`, isError: true };
+      }
     },
   },
   {

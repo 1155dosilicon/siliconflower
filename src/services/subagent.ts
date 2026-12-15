@@ -5,7 +5,7 @@ import { SKILL_TOOL, loadSkills, readSkillContent } from "../skills.js";
 import { hasReadOnlyUse, isToolAllowedInMode } from "../tool-policy.js";
 import { resolveHooks, runHook } from "../core/hooks.js";
 import { reasoningOptions } from "../reasoning.js";
-import type { McpManager, McpServerInstructions } from "../mcp.js";
+import { formatMcpToolIndex, type McpManager, type McpServerInstructions } from "../mcp.js";
 import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../types.js";
 import { registerBackgroundTask, settleBackgroundTask } from "./background-tasks.js";
 import { buildMemorySystemPrompt } from "./memory.js";
@@ -114,13 +114,14 @@ export async function buildSubagentSystemPrompt(
   description: string,
   customPrompt: string | undefined,
   userSystem: string | undefined,
-  mcpInstructions?: McpServerInstructions[]
+  mcpInstructions?: McpServerInstructions[],
+  mcpToolIndex?: string
 ): Promise<string> {
   const [skills, memoryPrompt] = await Promise.all([
     loadSkills().catch(() => []),
     buildMemorySystemPrompt(process.cwd()).catch(() => ""),
   ]);
-  return buildSubagentPrompt(getRolePrompt(role, description, customPrompt), userSystem, skills, memoryPrompt, mcpInstructions);
+  return buildSubagentPrompt(getRolePrompt(role, description, customPrompt), userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex);
 }
 
 export function isSubagentToolAllowed(
@@ -142,9 +143,18 @@ export function subagentTools(role: SubagentRole, mcp?: McpManager | null): McpT
       description: SKILL_TOOL.description,
       inputSchema: SKILL_TOOL.inputSchema,
     },
-    ...(mcp ? mcp.allTools() : []),
+    ...(mcp ? mcp.offeredTools() : []),
   ];
   return READ_ONLY_ROLES.has(role) ? tools.filter((t) => hasReadOnlyUse(t.name, t)) : tools;
+}
+
+/** Compact index of deferred MCP tools visible to this role (none outside lazy mode). */
+export function subagentMcpToolIndex(role: SubagentRole, mcp?: McpManager | null): string | undefined {
+  if (!mcp) return undefined;
+  const deferred = mcp.deferredTools();
+  const visible = READ_ONLY_ROLES.has(role) ? deferred.filter((t) => hasReadOnlyUse(t.name, t)) : deferred;
+  const index = formatMcpToolIndex(visible);
+  return index || undefined;
 }
 
 /**
@@ -157,7 +167,8 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     opts.description,
     opts.customPrompt,
     opts.config.system,
-    opts.mcp?.serverInstructions()
+    opts.mcp?.serverInstructions(),
+    subagentMcpToolIndex(role, opts.mcp)
   );
   const sessionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -236,7 +247,8 @@ export async function sendSubagentMessage(
       session.description,
       session.customPrompt,
       config.system,
-      mcp?.serverInstructions()
+      mcp?.serverInstructions(),
+      subagentMcpToolIndex(session.role, mcp)
     );
     const res = await runSubagentExecution(
       {
@@ -262,8 +274,9 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
   const role = session.role;
   const mcp = opts.mcp ?? session.mcp;
   const tools = subagentTools(role, mcp);
-  // Models sometimes call a tool they were not offered (e.g. one named in a prompt).
-  const offered = new Set(tools.map((t) => t.name));
+  // Models sometimes call a tool they were not offered (e.g. one named in a prompt). Re-read:
+  // mcp_activate_tool turns a deferred MCP tool into an offered one for the next step.
+  const offeredNow = () => new Set(subagentTools(role, mcp).map((t) => t.name));
   const reasoning = resolveSubagentReasoning(role, opts.config.baseURL, opts.reasoning ?? opts.config.reasoning);
 
   let accumulatedContent = "";
@@ -281,10 +294,11 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
       config: { ...opts.config, system: systemPrompt },
       messages: session.history,
       tools,
+      getTools: () => subagentTools(role, mcp),
       reasoning,
       signal: opts.signal,
       executeTool: async (name, args) => {
-        if (name === SKILL_TOOL.name && offered.has(name)) {
+        if (name === SKILL_TOOL.name && offeredNow().has(name)) {
           try {
             const content = await readSkillContent(String(args.name ?? ""));
             return { result: content, isError: false };
@@ -293,7 +307,7 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
           }
         }
         if (isBuiltin(name)) {
-          if (!offered.has(name)) {
+          if (!offeredNow().has(name)) {
             return { result: `Ferramenta ${name} não disponível no subagente`, isError: true };
           }
           // Actions such as memory "save" stay in the schema list, so the check is needed here too.
@@ -312,7 +326,16 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
 
         const mcpTool = mcp?.resolveTool(name);
         if (mcp && mcpTool) {
-          if (!offered.has(mcpTool.name) || !isSubagentToolAllowed(role, mcpTool.name, args, mcpTool)) {
+          if (!offeredNow().has(mcpTool.name)) {
+            const isDeferred = mcp.deferredTools().some((t) => t.name === mcpTool.name);
+            return {
+              result: isDeferred
+                ? `A ferramenta MCP "${mcpTool.name}" está adiada: chame mcp_activate_tool (name ou server) e repita no próximo passo.`
+                : `Subagente "${role}" é somente leitura: ${mcpTool.name} bloqueada.`,
+              isError: true,
+            };
+          }
+          if (!isSubagentToolAllowed(role, mcpTool.name, args, mcpTool)) {
             return { result: `Subagente "${role}" é somente leitura: ${mcpTool.name} bloqueada.`, isError: true };
           }
           const hooks = !READ_ONLY_ROLES.has(role) ? await resolveHooks(opts.config.hooks) : undefined;

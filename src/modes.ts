@@ -75,7 +75,8 @@ function contextSections(
   userSystem: string | undefined,
   skills: Skill[],
   memoryPrompt: string | undefined,
-  mcpInstructions?: McpServerInstructions[]
+  mcpInstructions?: McpServerInstructions[],
+  mcpToolIndex?: string
 ): string[] {
   const parts: string[] = [];
   if (memoryPrompt?.trim()) parts.push(memoryPrompt.trim());
@@ -90,6 +91,15 @@ function contextSections(
       .join("\n\n");
     parts.push(`# Servidores MCP conectados\nOrientações fornecidas pelos servidores MCP configurados pelo usuário:\n${blocks}`);
   }
+  if (mcpToolIndex?.trim()) {
+    parts.push(
+      `# Ferramentas MCP sob demanda\n` +
+        `As ferramentas MCP abaixo estão listadas só por nome para economizar contexto; o schema completo não foi enviado. ` +
+        `Chame \`mcp_describe_tool\` (name; server opcional) para ver descrição e schema de uma delas e ` +
+        `\`mcp_activate_tool\` (name ou server) para ativá-la — o schema entra no próximo passo. ` +
+        `Para recursos MCP use \`mcp_list_resources\` e \`mcp_read_resource\`.\n${mcpToolIndex.trim()}`
+    );
+  }
   parts.push(
     `# Ambiente\n- Data: ${localDate(new Date())}\n- Diretório de trabalho: ${process.cwd()}\n- Ao citar caminhos, prefira absolutos.`
   );
@@ -101,13 +111,14 @@ export function buildSystemPrompt(
   userSystem: string | undefined,
   skills: Skill[],
   memoryPrompt?: string,
-  mcpInstructions?: McpServerInstructions[]
+  mcpInstructions?: McpServerInstructions[],
+  mcpToolIndex?: string
 ): string {
   return [
     IDENTITY,
     `# Modo atual\n${MODE_FOCUS[mode]}`,
     MAIN_RULES,
-    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions),
+    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex),
   ].join("\n\n");
 }
 
@@ -117,12 +128,13 @@ export function buildSubagentPrompt(
   userSystem: string | undefined,
   skills: Skill[],
   memoryPrompt?: string,
-  mcpInstructions?: McpServerInstructions[]
+  mcpInstructions?: McpServerInstructions[],
+  mcpToolIndex?: string
 ): string {
   return [
     `# Papel\n${rolePrompt}`,
     SUBAGENT_RULES,
-    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions),
+    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex),
   ].join("\n\n");
 }
 

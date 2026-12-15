@@ -14,6 +14,7 @@ import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { APP_VERSION } from "./version.js";
 import type { SessionQuestion } from "./session.js";
+import type { ProjectMcpProposal } from "./mcp-project.js";
 
 const program = new Command();
 
@@ -91,7 +92,11 @@ program
     const { ConversationStore } = await import("./services/conversations.js");
     const { killAllBackgroundTasks } = await import("./services/background-tasks.js");
     const store = new ConversationStore(join(getWorkspaceDataDir(process.cwd()), "sessions"));
-    const session = new AgentSession(resolved.config, resolved.overrides, { store, interactive });
+    const session = new AgentSession(resolved.config, resolved.overrides, {
+      store,
+      interactive,
+      ...(interactive ? { confirmProjectMcp: confirmProjectMcpAtTerminal } : {}),
+    });
     const err = (text: string) => void process.stderr.write(text);
 
     let exitCode = 1;
@@ -154,6 +159,22 @@ function limitOption(value: unknown, name: string): number | undefined {
 
 /** Under the 2 s killProcessTree waits before SIGKILL, so the cleanup gets to run. */
 const TERMINATE_TIMEOUT_MS = 1_500;
+
+/** Explicit approval for the project `.mcp.json` before its servers get connected. */
+async function confirmProjectMcpAtTerminal(proposal: ProjectMcpProposal): Promise<boolean> {
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    process.stderr.write(`\n? O projeto tem um .mcp.json ainda não aprovado (${proposal.path}):\n`);
+    for (const server of proposal.servers) process.stderr.write(`  • ${server.name} — ${server.summary}\n`);
+    const answer = (await rl.question("Confiar e conectar? [s/N] ")).trim();
+    return /^s(i[m]?)?$/i.test(answer);
+  } catch {
+    return false;
+  } finally {
+    rl.close();
+  }
+}
 
 /** Asks a question of the agent at the terminal: a number picks an option. Ctrl+C cancels. */
 async function askAtTerminal(question: SessionQuestion): Promise<string> {

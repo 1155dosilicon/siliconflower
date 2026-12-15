@@ -2,6 +2,19 @@ export type ReasoningLevel = "none" | "low" | "medium" | "high" | "max" | "ultra
 export type Mode = "programação" | "sistema" | "plano";
 import type { TokenWeights } from "./turn-limits.js";
 
+export type McpTransport = "stdio" | "http" | "sse";
+
+/** Basic OAuth for remote MCP servers: a static token or the client-credentials grant. */
+export interface McpOAuthConfig {
+  /** Static bearer token; when set, no token request is made. */
+  accessToken?: string;
+  /** Token endpoint for `grant_type=client_credentials`. */
+  tokenUrl?: string;
+  clientId?: string;
+  clientSecret?: string;
+  scope?: string;
+}
+
 /** A server started here and reached by stdio (`command`), or a remote one by HTTP (`url`). */
 export interface McpServerConfig {
   command?: string;
@@ -16,6 +29,20 @@ export interface McpServerConfig {
   timeoutMs?: number;
   /** Disable a configured server without removing it from config.json. Default: true. */
   enabled?: boolean;
+  /** Transport kind; inferred from `url`/`command` when absent. `sse` uses the legacy SSE client. */
+  transport?: McpTransport;
+  /** Alias of `transport` accepted from `.mcp.json` files. */
+  type?: McpTransport;
+  /** Basic OAuth settings for HTTP/SSE servers (static token or client credentials). */
+  oauth?: McpOAuthConfig;
+  /** File-system roots advertised to this server; default: the workspace root. */
+  roots?: string[];
+  /** Always send this server's tool schemas, even when deferred loading is active. */
+  eager?: boolean;
+  /** Only these tools (original or qualified names) are exposed by the server. */
+  allowedTools?: string[];
+  /** These tools (original or qualified names) are hidden by the server. */
+  disabledTools?: string[];
 }
 
 export interface AppConfig {
