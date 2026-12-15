@@ -154,4 +154,5 @@ export const SKILL_TOOL = {
     properties: { name: { type: "string", description: "Nome da skill (sem .md)" } },
     required: ["name"],
   },
+  concurrencySafe: true,
 };

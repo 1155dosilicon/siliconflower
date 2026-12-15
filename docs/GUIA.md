@@ -48,10 +48,11 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Ação | Como |
 | :--- | :--- |
 | Enviar / quebrar linha | `Enter` / `Alt+Enter` (ou colar texto multi-linha) |
+| Ajustar o rumo durante a resposta | digite e tecle `Enter` (entra no próximo passo do turno) |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode [prog\|sistema\|plano]` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
-| Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new` |
+| Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
@@ -112,6 +113,7 @@ Exemplo completo do `config.json`:
 
 `contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. O padrão é 90 mil; aumente em modelos com janela maior (de 8 mil a 2 milhões). Nos modelos DeepSeek V4 (janela de 1M) o padrão já é 800 mil, para não derrubar o cache do provedor.
 
+- Ao atingir ~80% do orçamento efetivo (histórico, descontados prompt e ferramentas), o agente pede ao próprio modelo um resumo estruturado do começo da conversa (objetivo, decisões, arquivos modificados, testes, pendências) e mantém os turnos recentes. Se o provedor falhar nessa hora, a compactação determinística (`compressHistory`) assume. `/compact` força a compactação na hora.
 - Os resultados que o modelo ainda não viu são os últimos a encolher: se não couberem inteiros, cada um mostra o começo e diz como ler o resto.
 - O plano aberto (`todowrite`) entra na nota de compactação, então continua valendo depois de um histórico descartado.
 - Se o provedor recusar o pedido por tamanho, o histórico é cortado pela metade e o pedido repetido, até três vezes; `429` e `5xx` são repetidos com espera exponencial, respeitando o `Retry-After`.
@@ -130,14 +132,15 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 
 ### MCP, hooks, skills e projetos
 
-- **MCP:** um servidor sobe por stdio (`command`) ou é acessado por HTTP/SSE (`url`, com `headers` opcionais e `transport: "sse"` quando for o transporte legado; `oauth` aceita `accessToken` ou `tokenUrl`/`clientId`/`clientSecret`/`scope` para `client_credentials`). As ferramentas aparecem para o modelo como `mcp_<servidor>_<ferramenta>_<hash>`; se ele esquecer o `_<hash>` e só uma ferramenta tiver aquele nome, ela é usada mesmo assim. Um servidor que caiu é reconectado na chamada seguinte.
+- **MCP:** um servidor sobe por stdio (`command`) ou é acessado por HTTP/SSE (`url`, com `headers` opcionais e `transport: "sse"` quando for o transporte legado; `oauth` aceita `accessToken` ou `tokenUrl`/`clientId`/`clientSecret`/`scope` para `client_credentials`). As ferramentas aparecem para o modelo como `mcp_<servidor>_<ferramenta>_<hash>`; se ele esquecer o `_<hash>` e só uma ferramenta tiver aquele nome, ela é usada mesmo assim. Um servidor que caiu é reconectado na chamada seguinte. Ferramentas MCP com `annotations.readOnlyHint: true` (e sem `destructiveHint`) rodam em paralelo quando o modelo pede várias no mesmo passo. No `siliconflower mcp`, as conexões MCP ficam quentes num `WorkspaceRuntime` e são reaproveitadas entre os `ask` do mesmo projeto.
   - **Carregamento sob demanda:** acima de 15 ferramentas MCP (ou de 8 mil tokens de schema) o prompt recebe só um índice compacto; o modelo usa `mcp_describe_tool` para ver o schema e `mcp_activate_tool` (`name` ou `server`) para ativá-la — o schema completo entra no próximo passo. Marque `"eager": true` num servidor para sempre enviar as ferramentas dele.
   - **Recursos e prompts:** `mcp_list_resources` e `mcp_read_resource` leem recursos como `anvil://skills/*`; prompts viram `/mcp:<servidor>:<prompt> chave=valor ...` (valores com espaço entre aspas). Na CLI, `/mcp` lista os servidores, `/mcp <servidor>` mostra ferramentas, recursos, prompts e o stderr, e `/mcp reconnect|on|off <servidor>` mexe no servidor sem fechar a sessão. `notifications/tools/list_changed` atualiza as ferramentas em runtime.
   - **`.mcp.json` do projeto:** na raiz do workspace, com o formato `{ "mcpServers": { ... } }` e expansão de `${VAR}`/`${VAR:-padrão}`; aceita `allowedTools`, `disabledTools`, `eager`, `transport`/`type` e `oauth` por servidor. Na primeira vez a CLI interativa mostra os servidores e pede confirmação; o hash SHA-256 do arquivo fica em `~/.siliconflower/workspaces/<id>/trusted-mcp.json` e qualquer edição pede aprovação de novo. Em execuções sem terminal (`run` não interativo, `siliconflower mcp`), um `.mcp.json` não aprovado é ignorado com aviso.
 - **Hooks:** `preTool`, `postTool`, `onEdit`, `onCommand`, `onSessionStart` e `onSessionEnd`, no `config.json` ou num `hooks.json` em `workspaces/<workspace-id>/` ou na raiz de `~/.siliconflower/`. Cada evento vem do `config.json` quando está lá e, se não, do `hooks.json`; um `hooks.json` dentro do repositório não roda. Quando cada um roda e as variáveis que recebe: [ARCHITECTURE.md](ARCHITECTURE.md#hooks-corehooksts).
 - **Skills:** arquivos Markdown em `~/.siliconflower/skills/`, lidos pelo agente com `read_skill` quando relevantes.
 - **Projeto:** uma pasta com `SILICONFLOWER.md` ou `AGENTS.md` vira projeto; o arquivo traz suas instruções e liga a memória do projeto, guardada fora do repositório. `siliconflower init` cria o `SILICONFLOWER.md` na pasta atual. Sem esse arquivo na pasta ou acima dela, a memória de projeto fica desligada.
-- **Git worktrees:** ficam em `<repo>/.worktrees/<branch>`, sem mexer na sua área de trabalho.
+- **Git worktrees:** ficam em `<repo>/.worktrees/<branch>`, sem mexer na sua área de trabalho. `run_task` aceita `cwd` (por exemplo, o caminho do worktree) para o subagente trabalhar isolado de verdade.
+- **Tarefas em background:** quando um comando ou subagente em background termina sozinho, o agente é avisado automaticamente para continuar o trabalho (na CLI, o aviso vira um novo turno; com o turno em andamento, entra no próximo passo).
 
 ### Provedores
 

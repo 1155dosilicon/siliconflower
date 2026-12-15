@@ -1,4 +1,5 @@
 import { formatDoctorReport, runDoctor } from "../doctor.js";
+import { formatTokenCount } from "../context.js";
 import { tailLogs } from "../logger.js";
 import { MODES, type Mode } from "../modes.js";
 import { reasoningLabel, reasoningOptions } from "../reasoning.js";
@@ -117,6 +118,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/mode")} [prog|sistema|plano]   alterna o modo (atalho: ${s.yellow("Shift+Tab")})`,
           `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
+          `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
           `  ${s.cyan("/conversations")}                lista conversas salvas do projeto`,
           `  ${s.cyan("/resume")} <n|id>                reabre uma conversa salva`,
           `  ${s.cyan("/mcp")}                          status dos servidores MCP e ferramentas`,
@@ -169,6 +171,23 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       session.newConversation();
       write(s.gray("Nova conversa iniciada.\n"));
       return "handled";
+
+    case "/compact": {
+      const res = await session.compact();
+      if (!res.compacted) {
+        write(s.gray(`${res.detail ?? "Nada para compactar."}\n`));
+        return "handled";
+      }
+      const method = res.method === "semantic" ? "resumo semântico por LLM" : "compactação determinística";
+      write(
+        s.green(
+          `Histórico compactado (${method}): ${res.messagesBefore} → ${res.messagesAfter} mensagens, ` +
+            `${formatTokenCount(res.tokensBefore)} → ${formatTokenCount(res.tokensAfter)} tokens.\n`
+        )
+      );
+      if (res.detail) write(s.gray(`${res.detail}\n`));
+      return "handled";
+    }
 
     case "/conversations":
     case "/list": {

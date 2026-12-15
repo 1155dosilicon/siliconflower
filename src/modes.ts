@@ -76,7 +76,8 @@ function contextSections(
   skills: Skill[],
   memoryPrompt: string | undefined,
   mcpInstructions?: McpServerInstructions[],
-  mcpToolIndex?: string
+  mcpToolIndex?: string,
+  cwd: string = process.cwd()
 ): string[] {
   const parts: string[] = [];
   if (memoryPrompt?.trim()) parts.push(memoryPrompt.trim());
@@ -101,7 +102,7 @@ function contextSections(
     );
   }
   parts.push(
-    `# Ambiente\n- Data: ${localDate(new Date())}\n- Diretório de trabalho: ${process.cwd()}\n- Ao citar caminhos, prefira absolutos.`
+    `# Ambiente\n- Data: ${localDate(new Date())}\n- Diretório de trabalho: ${cwd}\n- Ao citar caminhos, prefira absolutos.`
   );
   return parts;
 }
@@ -112,13 +113,14 @@ export function buildSystemPrompt(
   skills: Skill[],
   memoryPrompt?: string,
   mcpInstructions?: McpServerInstructions[],
-  mcpToolIndex?: string
+  mcpToolIndex?: string,
+  cwd: string = process.cwd()
 ): string {
   return [
     IDENTITY,
     `# Modo atual\n${MODE_FOCUS[mode]}`,
     MAIN_RULES,
-    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex),
+    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex, cwd),
   ].join("\n\n");
 }
 
@@ -129,12 +131,13 @@ export function buildSubagentPrompt(
   skills: Skill[],
   memoryPrompt?: string,
   mcpInstructions?: McpServerInstructions[],
-  mcpToolIndex?: string
+  mcpToolIndex?: string,
+  cwd: string = process.cwd()
 ): string {
   return [
     `# Papel\n${rolePrompt}`,
     SUBAGENT_RULES,
-    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex),
+    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex, cwd),
   ].join("\n\n");
 }
 

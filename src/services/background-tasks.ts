@@ -19,46 +19,232 @@ export interface BackgroundTaskRecord {
   cancel?: () => void;
 }
 
-const backgroundTasks = new Map<string, BackgroundTaskRecord>();
+/** What a front end sees: the task record without the live process handle and cancel hook. */
+export type BackgroundTaskView = Omit<BackgroundTaskRecord, "processRef" | "cancel">;
 
 /** What a running command has printed so far is kept up to here (its end, the newest part). */
 const MAX_PARTIAL_CHARS = 16_000;
-
-const changeListeners = new Set<() => void>();
-
-/** Called when a task starts, ends or is killed. Returns the unsubscribe function. */
-export function onBackgroundTasksChange(listener: () => void): () => void {
-  changeListeners.add(listener);
-  return () => changeListeners.delete(listener);
-}
-
-function notifyChange(): void {
-  for (const listener of changeListeners) {
-    try {
-      listener();
-    } catch {
-      // A listener of the interface must never break a task.
-    }
-  }
-}
-
 // Finished (non-running) records are never removed otherwise, so a long-lived session
 // running many background commands/subagents would grow this map without bound.
 const MAX_FINISHED_TASKS = 200;
 
-function pruneFinishedTasks(): void {
-  const finishedIds = [...backgroundTasks.entries()]
-    .filter(([, t]) => t.status !== "running")
-    .map(([id]) => id);
-  const excess = finishedIds.length - MAX_FINISHED_TASKS;
-  if (excess <= 0) return;
-  // Map preserves insertion order, so the oldest finished tasks are pruned first.
-  for (const id of finishedIds.slice(0, excess)) backgroundTasks.delete(id);
+/**
+ * Registry of the background commands and subagents of one session. Each session owns one
+ * (through SessionContext), so two sessions in the same process no longer see each other's
+ * tasks or wake each other up.
+ */
+export class BackgroundTasks {
+  private readonly tasks = new Map<string, BackgroundTaskRecord>();
+  private readonly changeListeners = new Set<() => void>();
+  private readonly settleListeners = new Set<(task: BackgroundTaskView) => void>();
+
+  /** Called when a task starts, ends or is killed. Returns the unsubscribe function. */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
+  /**
+   * Called once when a running task finishes by itself (completed or failed; a killed task
+   * does not wake anyone up). Returns the unsubscribe function.
+   */
+  onSettled(listener: (task: BackgroundTaskView) => void): () => void {
+    this.settleListeners.add(listener);
+    return () => this.settleListeners.delete(listener);
+  }
+
+  private notifyChange(): void {
+    for (const listener of this.changeListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener of the interface must never break a task.
+      }
+    }
+  }
+
+  private notifySettled(task: BackgroundTaskRecord): void {
+    const view = viewOf(task);
+    for (const listener of this.settleListeners) {
+      try {
+        listener(view);
+      } catch {
+        // A listener of the session must never break a task.
+      }
+    }
+  }
+
+  private pruneFinishedTasks(): void {
+    const finishedIds = [...this.tasks.entries()]
+      .filter(([, t]) => t.status !== "running")
+      .map(([id]) => id);
+    const excess = finishedIds.length - MAX_FINISHED_TASKS;
+    if (excess <= 0) return;
+    // Map preserves insertion order, so the oldest finished tasks are pruned first.
+    for (const id of finishedIds.slice(0, excess)) this.tasks.delete(id);
+  }
+
+  register(task: BackgroundTaskRecord): void {
+    this.tasks.set(task.id, task);
+    this.notifyChange();
+  }
+
+  settle(id: string, status: Extract<BackgroundTaskStatus, "completed" | "failed">, result: string): void {
+    const task = this.tasks.get(id);
+    if (!task || task.status !== "running") return;
+    task.status = status;
+    task.result = result;
+    task.completedAt = new Date().toISOString();
+    this.pruneFinishedTasks();
+    this.notifyChange();
+    this.notifySettled(task);
+  }
+
+  startCommand(command: string, cwd: string = process.cwd(), timeout = 300000): string {
+    timeout = Number.isFinite(timeout) ? Math.min(3_600_000, Math.max(1_000, Math.floor(timeout))) : 300_000;
+    const taskId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const taskRecord: BackgroundTaskRecord = {
+      id: taskId,
+      type: "command",
+      description: `Comando: ${command}`,
+      command,
+      status: "running",
+      startedAt: new Date().toISOString(),
+    };
+
+    this.tasks.set(taskId, taskRecord);
+    let child: ChildProcess;
+    try {
+      const started = startShell(command, { cwd, timeout });
+      child = started.child;
+      // A server or a watcher never ends: its output so far must be readable while it runs.
+      const keepPartial = (chunk: Buffer) => {
+        if (taskRecord.status !== "running") return;
+        taskRecord.result = ((taskRecord.result ?? "") + chunk.toString("utf8")).slice(-MAX_PARTIAL_CHARS);
+      };
+      child.stdout?.on("data", keepPartial);
+      child.stderr?.on("data", keepPartial);
+      void started.done.then((res) => {
+        taskRecord.completedAt = new Date().toISOString();
+        // The process handle is no longer useful once it exits; drop it so it can be collected.
+        taskRecord.processRef = undefined;
+        const stdoutBuf = res.stdout.trim();
+        const stderrBuf = res.stderr.trim();
+
+        let finalOutput = stdoutBuf;
+        if (stderrBuf) {
+          finalOutput += (finalOutput ? "\n--- STDERR ---\n" : "") + stderrBuf;
+        }
+
+        if (taskRecord.status === "killed") return;
+
+        const failure = describeFailure(res, timeout);
+        if (failure) {
+          taskRecord.status = "failed";
+          taskRecord.result = `Erro (${failure})\n${finalOutput}`;
+        } else {
+          taskRecord.status = "completed";
+          taskRecord.result = finalOutput || "(Comando em background concluído sem saída)";
+        }
+        void log("info", `[Background Task ${taskId}] concluída com status: ${taskRecord.status}`);
+        this.pruneFinishedTasks();
+        this.notifyChange();
+        this.notifySettled(taskRecord);
+      });
+    } catch (error) {
+      taskRecord.status = "failed";
+      taskRecord.completedAt = new Date().toISOString();
+      taskRecord.result = `Erro ao iniciar processo: ${error instanceof Error ? error.message : String(error)}`;
+      this.notifyChange();
+      return taskId;
+    }
+
+    taskRecord.processRef = child;
+    this.notifyChange();
+    log("info", `[Background Task ${taskId}] iniciada: ${command}`);
+
+    return taskId;
+  }
+
+  list(): BackgroundTaskView[] {
+    return Array.from(this.tasks.values()).map(viewOf);
+  }
+
+  get(id: string): BackgroundTaskView | undefined {
+    const task = this.tasks.get(id);
+    return task ? viewOf(task) : undefined;
+  }
+
+  /**
+   * Ends every running task, for a front end that is closing: `process.exit` would otherwise
+   * leave the commands running as orphans. Resolves when their process trees are gone.
+   */
+  async killAll(): Promise<void> {
+    const kills: Promise<void>[] = [];
+    for (const task of this.tasks.values()) {
+      if (task.status !== "running") continue;
+      if (task.processRef) kills.push(killProcessTree(task.processRef));
+      try {
+        task.cancel?.();
+      } catch {
+        // Best effort cancellation
+      }
+      task.status = "killed";
+      task.completedAt = new Date().toISOString();
+      task.result = "(Processo em background interrompido ao fechar o aplicativo)";
+    }
+    this.notifyChange();
+    await Promise.allSettled(kills);
+  }
+
+  kill(id: string): { success: boolean; message: string } {
+    const task = this.tasks.get(id);
+    if (!task) {
+      return { success: false, message: `Tarefa com ID '${id}' não encontrada.` };
+    }
+
+    if (task.status !== "running") {
+      return { success: false, message: `A tarefa '${id}' já foi concluída/encerrada com status '${task.status}'.` };
+    }
+
+    if (task.processRef) {
+      // killProcessTree ends the whole process group, so children are not orphaned.
+      killProcessTree(task.processRef);
+    }
+    try {
+      task.cancel?.();
+    } catch {
+      // Best effort cancellation
+    }
+
+    task.status = "killed";
+    task.completedAt = new Date().toISOString();
+    const partial = task.type === "command" && task.result ? `\n${task.result}` : "";
+    task.result = `(Processo em background interrompido pelo usuário)${partial}`;
+    this.pruneFinishedTasks();
+    this.notifyChange();
+
+    return { success: true, message: `Tarefa em background '${id}' foi encerrada com sucesso.` };
+  }
+}
+
+function viewOf(task: BackgroundTaskRecord): BackgroundTaskView {
+  const { processRef, cancel, ...rest } = task;
+  return rest;
+}
+
+/** Registry used when no session context is given (tests and legacy call sites). */
+export const defaultBackgroundTasks = new BackgroundTasks();
+
+/* ----------------------- Legacy module-level functions ----------------------- */
+
+export function onBackgroundTasksChange(listener: () => void): () => void {
+  return defaultBackgroundTasks.onChange(listener);
 }
 
 export function registerBackgroundTask(task: BackgroundTaskRecord): void {
-  backgroundTasks.set(task.id, task);
-  notifyChange();
+  defaultBackgroundTasks.register(task);
 }
 
 export function settleBackgroundTask(
@@ -66,141 +252,25 @@ export function settleBackgroundTask(
   status: Extract<BackgroundTaskStatus, "completed" | "failed">,
   result: string
 ): void {
-  const task = backgroundTasks.get(id);
-  if (!task || task.status !== "running") return;
-  task.status = status;
-  task.result = result;
-  task.completedAt = new Date().toISOString();
-  pruneFinishedTasks();
-  notifyChange();
+  defaultBackgroundTasks.settle(id, status, result);
 }
 
 export function startBackgroundCommand(command: string, cwd: string = process.cwd(), timeout = 300000): string {
-  timeout = Number.isFinite(timeout) ? Math.min(3_600_000, Math.max(1_000, Math.floor(timeout))) : 300_000;
-  const taskId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
-  const taskRecord: BackgroundTaskRecord = {
-    id: taskId,
-    type: "command",
-    description: `Comando: ${command}`,
-    command,
-    status: "running",
-    startedAt: new Date().toISOString(),
-  };
-
-  backgroundTasks.set(taskId, taskRecord);
-  let child: ChildProcess;
-  try {
-    const started = startShell(command, { cwd, timeout });
-    child = started.child;
-    // A server or a watcher never ends: its output so far must be readable while it runs.
-    const keepPartial = (chunk: Buffer) => {
-      if (taskRecord.status !== "running") return;
-      taskRecord.result = ((taskRecord.result ?? "") + chunk.toString("utf8")).slice(-MAX_PARTIAL_CHARS);
-    };
-    child.stdout?.on("data", keepPartial);
-    child.stderr?.on("data", keepPartial);
-    void started.done.then((res) => {
-      taskRecord.completedAt = new Date().toISOString();
-      // The process handle is no longer useful once it exits; drop it so it can be collected.
-      taskRecord.processRef = undefined;
-      const stdoutBuf = res.stdout.trim();
-      const stderrBuf = res.stderr.trim();
-
-      let finalOutput = stdoutBuf;
-      if (stderrBuf) {
-        finalOutput += (finalOutput ? "\n--- STDERR ---\n" : "") + stderrBuf;
-      }
-
-      if (taskRecord.status === "killed") return;
-
-      const failure = describeFailure(res, timeout);
-      if (failure) {
-        taskRecord.status = "failed";
-        taskRecord.result = `Erro (${failure})\n${finalOutput}`;
-      } else {
-        taskRecord.status = "completed";
-        taskRecord.result = finalOutput || "(Comando em background concluído sem saída)";
-      }
-      void log("info", `[Background Task ${taskId}] concluída com status: ${taskRecord.status}`);
-      pruneFinishedTasks();
-      notifyChange();
-    });
-  } catch (error) {
-    taskRecord.status = "failed";
-    taskRecord.completedAt = new Date().toISOString();
-    taskRecord.result = `Erro ao iniciar processo: ${error instanceof Error ? error.message : String(error)}`;
-    notifyChange();
-    return taskId;
-  }
-
-  taskRecord.processRef = child;
-  notifyChange();
-  log("info", `[Background Task ${taskId}] iniciada: ${command}`);
-
-  return taskId;
+  return defaultBackgroundTasks.startCommand(command, cwd, timeout);
 }
 
-export function listBackgroundTasks(): Omit<BackgroundTaskRecord, "processRef" | "cancel">[] {
-  return Array.from(backgroundTasks.values()).map(({ processRef, cancel, ...rest }) => rest);
+export function listBackgroundTasks(): BackgroundTaskView[] {
+  return defaultBackgroundTasks.list();
 }
 
-export function getBackgroundTask(id: string): Omit<BackgroundTaskRecord, "processRef" | "cancel"> | undefined {
-  const task = backgroundTasks.get(id);
-  if (!task) return undefined;
-  const { processRef, cancel, ...rest } = task;
-  return rest;
+export function getBackgroundTask(id: string): BackgroundTaskView | undefined {
+  return defaultBackgroundTasks.get(id);
 }
 
-/**
- * Ends every running task, for a front end that is closing: `process.exit` would otherwise
- * leave the commands running as orphans. Resolves when their process trees are gone.
- */
-export async function killAllBackgroundTasks(): Promise<void> {
-  const kills: Promise<void>[] = [];
-  for (const task of backgroundTasks.values()) {
-    if (task.status !== "running") continue;
-    if (task.processRef) kills.push(killProcessTree(task.processRef));
-    try {
-      task.cancel?.();
-    } catch {
-      // Best effort cancellation
-    }
-    task.status = "killed";
-    task.completedAt = new Date().toISOString();
-    task.result = "(Processo em background interrompido ao fechar o aplicativo)";
-  }
-  notifyChange();
-  await Promise.allSettled(kills);
+export function killAllBackgroundTasks(): Promise<void> {
+  return defaultBackgroundTasks.killAll();
 }
 
 export function killBackgroundTask(id: string): { success: boolean; message: string } {
-  const task = backgroundTasks.get(id);
-  if (!task) {
-    return { success: false, message: `Tarefa com ID '${id}' não encontrada.` };
-  }
-
-  if (task.status !== "running") {
-    return { success: false, message: `A tarefa '${id}' já foi concluída/encerrada com status '${task.status}'.` };
-  }
-
-  if (task.processRef) {
-    // killProcessTree runs `taskkill /T` before killing the parent, so child processes
-    // started by the command are not orphaned.
-    killProcessTree(task.processRef);
-  }
-  try {
-    task.cancel?.();
-  } catch {
-    // Best effort cancellation
-  }
-
-  task.status = "killed";
-  task.completedAt = new Date().toISOString();
-  const partial = task.type === "command" && task.result ? `\n${task.result}` : "";
-  task.result = `(Processo em background interrompido pelo usuário)${partial}`;
-  pruneFinishedTasks();
-  notifyChange();
-
-  return { success: true, message: `Tarefa em background '${id}' foi encerrada com sucesso.` };
+  return defaultBackgroundTasks.kill(id);
 }

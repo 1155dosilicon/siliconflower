@@ -3,7 +3,6 @@ import { createInterface } from "node:readline/promises";
 import { renderLogo } from "../ascii.js";
 import { getWorkspaceDataDir } from "../fs-util.js";
 import { log } from "../logger.js";
-import { killAllBackgroundTasks } from "../services/background-tasks.js";
 import { ConversationStore } from "../services/conversations.js";
 import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
 import type { AppConfig } from "../types.js";
@@ -124,7 +123,7 @@ export async function startCli(
     if (shuttingDown) return;
     shuttingDown = true;
     await Promise.race([
-      Promise.allSettled([session.close(), killAllBackgroundTasks()]),
+      Promise.allSettled([session.close(), session.killAllBackgroundTasks()]),
       new Promise((done) => setTimeout(done, 5_000)),
     ]);
   };
@@ -144,11 +143,18 @@ export async function startCli(
         getStatusBar: () => formatStatusBar(session.getState(), session.config.baseURL, s),
         onCycleMode: () => session.cycleMode(),
         onCycleReasoning: () => session.cycleReasoning(),
+        subscribeWakeup: (emit) => session.onWakeup(emit),
       });
 
       if (ev.type === "eof") break;
       if (ev.type === "clear") {
         clearScreen();
+        continue;
+      }
+      if (ev.type === "wakeup") {
+        out.write(`${s.bold(s.magenta("🔔"))} ${s.gray(oneLine(ev.text, 240))}\n`);
+        await runInteractiveTurn(session, ev.text, s);
+        out.write("\n");
         continue;
       }
 
@@ -207,10 +213,14 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
   };
 
   // Allow Esc or Ctrl+C to cancel the running turn cleanly without killing the process.
+  // Typing while the turn runs queues a steering message for the next step.
   const detachCancelKey = attachCancelListener(input, () => answeringQuestion, () => {
     if (session.cancel()) {
       out.write(`\n${s.yellow("[cancelando...]")}\n`);
     }
+  }, (text) => {
+    if (!session.steer(text)) return;
+    out.write(`${s.bold(s.cyan("voce>"))} ${s.gray("[ajuste]")} ${text}\n`);
   });
 
   const stopStream = session.onStreamEvent((ev) => {
@@ -280,7 +290,8 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
 function attachCancelListener(
   input: NodeJS.ReadStream,
   isPaused: () => boolean,
-  onCancel: () => void
+  onCancel: () => void,
+  onSubmit?: (text: string) => void
 ): { pause: () => void; resume: () => void; stop: () => void } {
   if (!input.isTTY || typeof input.setRawMode !== "function") {
     const onSigint = () => onCancel();
@@ -293,10 +304,34 @@ function attachCancelListener(
   }
 
   let active = true;
+  let buffer = "";
   const onData = (buf: Buffer) => {
     if (!active || isPaused()) return;
     const str = buf.toString("utf8");
-    if (str === "\x03" || str === "\x1b") onCancel();
+    if (str === "\x03" || str === "\x1b") {
+      onCancel();
+      return;
+    }
+    if (!onSubmit) return;
+    // Ignore arrow keys and other CSI sequences while capturing the steering text.
+    const data = str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+    for (const ch of data) {
+      if (ch === "\r" || ch === "\n") {
+        const text = buffer.trim();
+        buffer = "";
+        if (!text) continue;
+        process.stdout.write("\n");
+        onSubmit(text);
+      } else if (ch === "\x7f" || ch === "\x08") {
+        if (buffer.length) {
+          buffer = [...buffer].slice(0, -1).join("");
+          process.stdout.write("\b \b");
+        }
+      } else if (ch >= " ") {
+        buffer += ch;
+        process.stdout.write(ch);
+      }
+    }
   };
 
   const enable = () => {

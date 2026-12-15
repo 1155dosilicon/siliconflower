@@ -32,14 +32,14 @@ O merge (`gh pr merge --squash --delete-branch`) só depois do CI verde e com o 
 ## Mapa do código
 
 - `src/index.tsx`: CLI (commander). Sem subcomando abre a CLI interativa (`src/cli/`); inclui `run`, `mcp`, `config`, `show`, `init`, `ensure`, `skills`, `sync`, `logs` e `doctor`. `config.ts`/`wizard.ts`: configuração.
-- `src/session.ts`: `AgentSession`, a conversa sem interface: histórico da API, despacho de ferramentas, cancelamento e `ask_question`.
+- `src/session.ts`: `AgentSession`, a conversa sem interface: histórico da API, despacho de ferramentas, cancelamento, `ask_question`, steering (`steer`), wakeup de background (`onWakeup`) e `/compact`. Cada sessão tem um `SessionContext` (`session-context.ts`: `cwd`, todos, tarefas em background e sessões de subagente próprios).
 - `src/cli/`: interface de terminal em ANSI puro (sem Ink/React), fluxo contínuo com scroll nativo (`index.ts`, `prompt.ts`, `commands.ts`, `markdown.ts`, `ansi.ts`). `src/ascii.ts`: banner `SILICONFLOWER` responsivo.
-- `src/llm.ts`: loop de streaming e ferramentas (sem teto fixo de passos: termina na resposta sem ferramentas, em erro, no cancelamento ou num limite), compactação por passo, fallbacks de parâmetros e o resumo final de um turno parado (`wrapUp`). `turn-limits.ts`: orçamentos de passos, tokens e tempo (`TurnBudget`) e o detector de loop (`LoopGuard`). `context.ts`: compactação e truncamento de saídas.
+- `src/llm.ts`: loop de streaming e ferramentas (sem teto fixo de passos: termina na resposta sem ferramentas, em erro, no cancelamento ou num limite), compactação semântica por LLM com fallback determinístico, execução paralela de ferramentas somente leitura (`concurrencySafe`/`readOnlyHint`, pool de 6), fallbacks de parâmetros e o resumo final de um turno parado (`wrapUp`). `turn-limits.ts`: orçamentos de passos, tokens e tempo (`TurnBudget`) e o detector de loop (`LoopGuard`). `context.ts`: compactação, truncamento de saídas e seleção do que resumir.
 - `src/doctor.ts`: verificações de diagnóstico (`siliconflower doctor` e `/doctor` na CLI) e correções seguras (`--fix`). `provider-check.ts`: pedido mínimo ao provedor.
 - `src/tools.ts`: ferramentas nativas (schema + `run`). `read_skill` fica em `skills.ts`. `tool-policy.ts`: allowlist do modo `plano`.
 - `src/shell.ts`: toda execução de shell (`$SHELL -c`, `detached: true` em grupo de processos próprio para `killProcessTree`). `platform.ts`: detecção de Linux e shell padrão. `project.ts`: detecção de projeto (`SILICONFLOWER.md`/`AGENTS.md`).
 - `src/services/`: memória, mídia, subagentes, tarefas em background, conversas salvas, web, artefatos, worktrees, repomap, smart-edit.
-- `src/core/hooks.ts`: hooks. `mcp.ts`: cliente MCP. `mcp-server.ts`: servidor MCP (`siliconflower mcp`).
+- `src/core/hooks.ts`: hooks. `mcp.ts`: cliente MCP. `mcp-server.ts`: servidor MCP (`siliconflower mcp`, `ask` em processo com MCP quente). `workspace-runtime.ts`: runtime quente por workspace (`McpManager` reutilizado entre sessões).
 
 ## Regras (cada uma já causou bug)
 

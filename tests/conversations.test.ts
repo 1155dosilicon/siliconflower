@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { completeHistory, conversationTitle, ConversationStore, type ConversationBody } from "../src/services/conversations.js";
 import { AgentSession } from "../src/session.js";
-import { getTodos, setTodos } from "../src/todo.js";
 import type { AppConfig, ChatMessage, StreamEvent } from "../src/types.js";
 
 const dirs: string[] = [];
@@ -141,11 +140,12 @@ describe("session with saved conversations", () => {
     expect(readdirSync(dir)).toEqual([]);
 
     await session.send("oi");
-    setTodos([{ id: "1", content: "t", status: "pending", priority: "low" }]);
+    // The todo list belongs to the session context, not to the process.
+    session.context.todos.set([{ id: "1", content: "t", status: "pending", priority: "low" }]);
     session.newConversation();
     expect(session.getState().messages).toEqual([]);
     expect(session.getState().conversationId).toBeNull();
-    expect(getTodos()).toEqual([]);
+    expect(session.context.todos.get()).toEqual([]);
     expect(session.getState().conversations).toHaveLength(1);
   });
 

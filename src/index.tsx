@@ -90,7 +90,6 @@ program
     await log("info", "=== siliconflower iniciado por run ===");
     const { AgentSession } = await import("./session.js");
     const { ConversationStore } = await import("./services/conversations.js");
-    const { killAllBackgroundTasks } = await import("./services/background-tasks.js");
     const store = new ConversationStore(join(getWorkspaceDataDir(process.cwd()), "sessions"));
     const session = new AgentSession(resolved.config, resolved.overrides, {
       store,
@@ -113,7 +112,7 @@ program
     const onTerminate = () => {
       session.cancel();
       void Promise.race([
-        Promise.allSettled([killAllBackgroundTasks(), session.close()]),
+        Promise.allSettled([session.killAllBackgroundTasks(), session.close()]),
         new Promise((done) => setTimeout(done, TERMINATE_TIMEOUT_MS)),
       ]).then(() => process.exit(143));
     };
@@ -140,7 +139,7 @@ program
       process.off("SIGINT", onSigint);
       for (const signal of terminationSignals) process.off(signal, onTerminate);
       await Promise.race([
-        Promise.allSettled([session.close(), killAllBackgroundTasks()]),
+        Promise.allSettled([session.close(), session.killAllBackgroundTasks()]),
         new Promise((done) => setTimeout(done, 5_000)),
       ]);
     }

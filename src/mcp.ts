@@ -227,6 +227,8 @@ function mapSdkTool(serverName: string, t: { name: string; description?: string;
     description: t.description,
     inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
     ...(annotations ? { annotations } : {}),
+    // Read-only MCP tools (e.g. LSP queries) can run in parallel with each other.
+    concurrencySafe: annotations?.readOnlyHint === true && annotations?.destructiveHint !== true,
   };
 }
 
@@ -243,15 +245,17 @@ export function filterServerTools(tools: McpTool[], cfg: Pick<McpServerConfig, "
   return out;
 }
 
-function rootsFor(cfg: McpServerConfig): { uri: string; name: string }[] {
-  const paths = cfg.roots?.length ? cfg.roots : [resolveWorkspaceRoot(process.cwd())];
+function rootsFor(cfg: McpServerConfig, cwd: string = process.cwd()): { uri: string; name: string }[] {
+  const paths = cfg.roots?.length ? cfg.roots : [resolveWorkspaceRoot(cwd)];
   return paths.map((p) => {
-    const abs = resolve(process.cwd(), p);
+    const abs = resolve(cwd, p);
     return { uri: pathToFileURL(abs).href, name: basename(abs) || abs };
   });
 }
 
 export class McpManager {
+  /** Working directory of the workspace this manager belongs to (roots and stdio servers). */
+  readonly cwd: string;
   private servers = new Map<string, ConnectedServer>();
   private failures: McpConnectFailure[] = [];
   private configured: string[] = [];
@@ -265,6 +269,10 @@ export class McpManager {
   /** Bumped on every state change; memoizes lazy selection for the hot path (estimateTokens). */
   private revision = 0;
   private toolCache: { revision: number; lazy: boolean; offered: McpTool[]; deferred: McpTool[] } | undefined;
+
+  constructor(cwd: string = process.cwd()) {
+    this.cwd = resolve(cwd);
+  }
 
   /** Called whenever the offered tools or server state change (list_changed, activation, reconnect). */
   onChange(listener: () => void): () => void {
@@ -291,6 +299,18 @@ export class McpManager {
   async connectAll(config: Record<string, McpServerConfig> | undefined): Promise<McpTool[]> {
     this.failures = [];
     this.configured = Object.keys(config ?? {});
+    // A reconnect with a new config must not leave the previous server processes alive.
+    if (this.servers.size) {
+      const previous = [...this.servers.values()];
+      this.servers.clear();
+      await Promise.allSettled(previous.map(async (s) => {
+        try {
+          await s.transport.close();
+        } catch {
+          /* ignore */
+        }
+      }));
+    }
     this.configs.clear();
     for (const [name, cfg] of Object.entries(config ?? {})) this.configs.set(name, cfg ?? {});
     this.disabledServers.clear();
@@ -432,7 +452,7 @@ export class McpManager {
       command: resolvedCommand,
       args: cfg.args ?? [],
       env: cleanEnv,
-      ...(typeof cfg.cwd === "string" && cfg.cwd.trim() ? { cwd: cfg.cwd.trim() } : {}),
+      cwd: typeof cfg.cwd === "string" && cfg.cwd.trim() ? resolve(this.cwd, cfg.cwd.trim()) : this.cwd,
       stderr: "pipe",
     });
   }
@@ -543,7 +563,7 @@ export class McpManager {
       { name: "siliconflower", version: APP_VERSION },
       { capabilities: { roots: { listChanged: true } } }
     );
-    const roots = rootsFor(cfg);
+    const roots = rootsFor(cfg, this.cwd);
     client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots }));
     try {
       await withTimeout(client.connect(transport), MCP_CONNECT_TIMEOUT_MS, name);

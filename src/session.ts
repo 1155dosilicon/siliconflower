@@ -1,4 +1,4 @@
-import { buildOpenAITools, streamChat } from "./llm.js";
+import { buildOpenAITools, streamChat, summarizeHistory } from "./llm.js";
 import {
   McpManager,
   formatMcpToolIndex,
@@ -14,7 +14,9 @@ import { builtinToolsAsMcp, isBuiltin, runBuiltin } from "./tools.js";
 import { loadSkills, readSkillContent, SKILL_TOOL, type Skill } from "./skills.js";
 import { buildSystemPrompt, nextMode, type Mode } from "./modes.js";
 import { buildMemorySystemPrompt } from "./services/memory.js";
-import { getTodos, onTodosChange, setTodos } from "./todo.js";
+import { SessionContext } from "./session-context.js";
+import { WorkspaceRuntime } from "./workspace-runtime.js";
+import type { BackgroundTaskView } from "./services/background-tasks.js";
 import { basename, join } from "node:path";
 import { writeFile } from "node:fs/promises";
 import {
@@ -27,9 +29,18 @@ import {
   type ToolActivity,
 } from "./services/conversations.js";
 import { isToolMediaMessage, loadMedia, pruneMedia, stripMediaData, MAX_MEDIA_BYTES } from "./services/media.js";
-import { killBackgroundTask, listBackgroundTasks, onBackgroundTasksChange } from "./services/background-tasks.js";
 import { ensureDir, getWorkspaceDataDir } from "./fs-util.js";
-import { estimateTokens, estimateMessagesTokens, formatTokenCount } from "./context.js";
+import {
+  buildSummaryMessage,
+  compressHistory,
+  estimateMessagesTokens,
+  estimateTokens,
+  formatTokenCount,
+  historyBudgetTokens,
+  needsSemanticCompaction,
+  splitHistoryForCompaction,
+} from "./context.js";
+import { knownSecrets, redactKnownSecrets } from "./config.js";
 import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
 import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
@@ -116,6 +127,14 @@ export interface SessionDeps {
   interactive?: boolean;
   /** Explicit approval of the project `.mcp.json`; without it an untrusted file is skipped. */
   confirmProjectMcp?: (proposal: ProjectMcpProposal) => Promise<boolean> | boolean;
+  /** Working directory of the session (default: process.cwd()). */
+  cwd?: string;
+  /** Session-scoped state; created around `cwd` when absent. */
+  context?: SessionContext;
+  /** Shared runtime with warm MCP connections (see WorkspaceRuntime). */
+  runtime?: WorkspaceRuntime;
+  /** Replaceable in tests, so semantic compaction and `/compact` run without a provider. */
+  summarize?: typeof summarizeHistory;
 }
 
 /** The question at a turn limit: what ran out, in the user's terms. */
@@ -132,6 +151,17 @@ export function continueQuestion(hit: LimitHit): string {
   }
 }
 
+export interface SessionCompactResult {
+  compacted: boolean;
+  method: "semantic" | "deterministic" | "none";
+  messagesBefore: number;
+  messagesAfter: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  /** Why nothing was compacted (or that the deterministic fallback was used). */
+  detail?: string;
+}
+
 const STATUS_FLASH_MS = 1200;
 const MAX_TOOL_ACTIVITIES = 300;
 const MAX_TOOL_TEXT_CHARS = 50_000;
@@ -146,7 +176,14 @@ function clip(text: string, max: number): string {
  */
 export class AgentSession {
   readonly config: AppConfig;
+  /** Working directory of this session and of all its tools. */
+  readonly cwd: string;
+  /** Session-scoped state (todos, background tasks, subagent sessions). */
+  readonly context: SessionContext;
   private readonly stream: typeof streamChat;
+  private readonly summarize: typeof summarizeHistory;
+  private readonly runtime: WorkspaceRuntime;
+  private readonly ownsRuntime: boolean;
   private state: SessionState;
   private readonly stateListeners = new Set<(state: SessionState) => void>();
   private readonly streamListeners = new Set<(event: StreamEvent) => void>();
@@ -177,6 +214,11 @@ export class AgentSession {
   private statusTimer: ReturnType<typeof setTimeout> | undefined;
   private unsubscribeTodos: (() => void) | undefined;
   private unsubscribeTasks: (() => void) | undefined;
+  private unsubscribeSettled: (() => void) | undefined;
+  /** Messages sent while a turn is running, injected at the next step (steering). */
+  private steering: string[] = [];
+  private readonly wakeupListeners = new Set<(text: string) => void>();
+  private pendingWakeups: string[] = [];
   /** Stamp (`rev`) this session last saw in each conversation file: see ConversationStore.save. */
   private readonly stamps = new Map<string, string>();
   private started = false;
@@ -186,6 +228,11 @@ export class AgentSession {
   constructor(config: AppConfig, overrides: SessionOverrides = {}, deps: SessionDeps = {}) {
     this.config = config;
     this.stream = deps.stream ?? streamChat;
+    this.summarize = deps.summarize ?? summarizeHistory;
+    this.context = deps.context ?? new SessionContext(deps.cwd ?? process.cwd());
+    this.cwd = this.context.cwd;
+    this.ownsRuntime = !deps.runtime;
+    this.runtime = deps.runtime ?? new WorkspaceRuntime(this.cwd);
     this.store = deps.store;
     this.interactive = deps.interactive ?? true;
     this.confirmProjectMcp = deps.confirmProjectMcp;
@@ -201,7 +248,7 @@ export class AgentSession {
       error: null,
       question: null,
       todos: [],
-      project: findProject(process.cwd()),
+      project: findProject(this.cwd),
       skillCount: 0,
       toolCount: builtinToolsAsMcp().length + 1,
       apiTokens: 0,
@@ -313,11 +360,17 @@ export class AgentSession {
 
   /** Ends a background command or subagent from the interface. */
   killBackgroundTask(id: string): boolean {
-    return killBackgroundTask(id).success;
+    return this.context.backgroundTasks.kill(id).success;
+  }
+
+  /** Ends every running background task of this session (used when the process exits). */
+  async killAllBackgroundTasks(): Promise<void> {
+    await this.context.backgroundTasks.killAll();
   }
 
   private runningTasks(): SessionBackgroundTask[] {
-    return listBackgroundTasks()
+    return this.context.backgroundTasks
+      .list()
       .filter((task) => task.status === "running")
       .map(({ id, type, description, startedAt }) => ({ id, type, description, startedAt }));
   }
@@ -327,7 +380,7 @@ export class AgentSession {
     this.history = body.history;
     this.activities = body.activities;
     this.nextActivityKey = Math.max(0, ...body.activities.map((a) => a.key)) + 1;
-    setTodos(body.todos); // global: another conversation's tasks must not stay on screen
+    this.context.todos.set(body.todos); // another conversation's tasks must not stay on screen
     this.patch({
       conversationId: id,
       messages: body.messages,
@@ -407,9 +460,10 @@ export class AgentSession {
   async start(): Promise<void> {
     if (this.started || this.closed) return;
     this.started = true;
-    this.unsubscribeTodos = onTodosChange((updated) => this.patch({ todos: [...updated] }));
-    this.unsubscribeTasks = onBackgroundTasksChange(() => { if (!this.closed) this.patch({ backgroundTasks: this.runningTasks() }); });
-    const mcp = new McpManager();
+    this.unsubscribeTodos = this.context.todos.onChange((updated) => this.patch({ todos: [...updated] }));
+    this.unsubscribeTasks = this.context.backgroundTasks.onChange(() => { if (!this.closed) this.patch({ backgroundTasks: this.runningTasks() }); });
+    this.unsubscribeSettled = this.context.backgroundTasks.onSettled((task) => { void this.handleBackgroundSettled(task); });
+    const mcp = this.runtime.mcp;
     this.mcp = mcp;
     this.unsubscribeMcp = mcp.onChange(() => {
       if (this.closed) return;
@@ -421,19 +475,19 @@ export class AgentSession {
     if (this.closed) return;
     this.skills = loaded;
     this.patch({ skillCount: loaded.length });
-    this.memoryPrompt = await buildMemorySystemPrompt(process.cwd()).catch(() => "");
+    this.memoryPrompt = await buildMemorySystemPrompt(this.cwd).catch(() => "");
     this.patch({});
-    await log("info", `siliconflower iniciado - model=${this.state.model}`);
+    await log("info", `siliconflower iniciado - model=${this.state.model} cwd=${this.cwd}`);
     // config.json first, then hooks.json of the workspace or the global one.
-    const hooks = await resolveHooks(this.config.hooks);
-    if (hooks) await runHook("onSessionStart", hooks, { cwd: process.cwd() });
+    const hooks = await resolveHooks(this.config.hooks, this.cwd);
+    if (hooks) await runHook("onSessionStart", hooks, { cwd: this.cwd });
     this.patch({ status: "conectando MCP..." });
     // Project `.mcp.json`: merged only when its content hash was already trusted or the user
     // approves it now (explicit hash saved in the workspace data dir; editing it asks again).
     let servers: Record<string, McpServerConfig> = { ...(this.config.mcpServers ?? {}) };
     try {
       const project = await resolveProjectMcpServers(
-        process.cwd(),
+        this.cwd,
         this.confirmProjectMcp ? { confirm: this.confirmProjectMcp } : {}
       );
       for (const warning of project.warnings) await log("warn", `[MCP projeto] ${warning}`);
@@ -459,12 +513,12 @@ export class AgentSession {
     }
     this.effectiveMcpServers = servers;
     try {
-      const tools = await mcp.connectAll(servers);
+      const res = await this.runtime.ensureMcp(servers);
       this.mcpReady = true;
       if (this.closed) return;
       this.patch({ toolCount: this.allTools().length });
-      await log("ok", `MCP conectado: ${mcp.serverCount()} servidores, ${tools.length} ferramentas`);
-      const failures = mcp.connectFailures();
+      await log("ok", `MCP conectado: ${mcp.serverCount()} servidores, ${res.tools} ferramentas${res.connected ? "" : " (runtime quente reutilizado)"}`);
+      const failures = res.failures;
       if (failures.length) {
         this.patch({
           error: `MCP: falha ao conectar ${failures.map((f) => f.server).join(", ")} (detalhes em siliconflower logs)`,
@@ -531,12 +585,16 @@ export class AgentSession {
     this.clearStatusTimer();
     this.unsubscribeTodos?.();
     this.unsubscribeTasks?.();
+    this.unsubscribeSettled?.();
     this.unsubscribeMcp?.();
     this.abort?.abort();
+    this.steering = [];
     const pendingWork: Promise<unknown>[] = [];
     if (this.turn) pendingWork.push(this.turn); // what the aborted turn did must still be saved
-    pendingWork.push(resolveHooks(this.config.hooks).then((hooks) => (hooks ? runHook("onSessionEnd", hooks, { cwd: process.cwd() }) : undefined)));
-    if (this.mcp) pendingWork.push(this.mcp.close());
+    pendingWork.push(resolveHooks(this.config.hooks, this.cwd).then((hooks) => (hooks ? runHook("onSessionEnd", hooks, { cwd: this.cwd }) : undefined)));
+    // A shared runtime belongs to whoever created it (e.g. `siliconflower mcp`): only a
+    // session that created its own runtime closes the MCP connections.
+    if (this.ownsRuntime) pendingWork.push(this.runtime.close());
     await Promise.allSettled(pendingWork);
   }
 
@@ -546,6 +604,193 @@ export class AgentSession {
     this.abort?.abort();
     this.patch({ status: "cancelado" });
     return true;
+  }
+
+  /**
+   * While a turn is running: queues an adjustment that enters the model history at the next
+   * step (steering). Returns false when no turn is running (use send()).
+   */
+  steer(text: string): boolean {
+    if (!(this.state.streaming || this.sending) || this.closed) return false;
+    const cleanText = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").trim();
+    if (!cleanText) return false;
+    this.steering.push(cleanText);
+    this.patch({ messages: [...this.state.messages, { role: "user", content: cleanText }] });
+    return true;
+  }
+
+  /** Queued steering messages, drained by llm.ts at the next step. */
+  private takeSteering(): string[] {
+    return this.steering.splice(0);
+  }
+
+  /**
+   * Background task wakeups: the listener receives a notification when a command or subagent
+   * finishes on its own while the session is idle. The CLI turns the text into a new turn; with
+   * no listener the notification waits for the next turn or listener.
+   */
+  onWakeup(listener: (text: string) => void): () => void {
+    this.wakeupListeners.add(listener);
+    if (this.pendingWakeups.length) {
+      const queued = this.pendingWakeups.splice(0);
+      queueMicrotask(() => {
+        for (const text of queued) {
+          if (this.closed) return;
+          if (this.wakeupListeners.has(listener)) listener(text);
+          else this.pendingWakeups.push(text);
+        }
+      });
+    }
+    return () => this.wakeupListeners.delete(listener);
+  }
+
+  private async handleBackgroundSettled(task: BackgroundTaskView): Promise<void> {
+    if (this.closed) return;
+    const label = task.status === "failed" ? "falhou" : "concluída";
+    let output = task.result ?? "(sem saída)";
+    try {
+      output = redactKnownSecrets(output, await knownSecrets(this.config));
+    } catch {
+      /* redaction is best effort */
+    }
+    if (this.closed) return;
+    const text =
+      `[tarefa em background ${label}] ${task.id} — ${task.description}\n` +
+      `status: ${task.status}\n` +
+      `resultado:\n${clip(output, 8000)}`;
+    await log("info", `Wakeup de tarefa em background: ${task.id} (${task.status})`);
+    if (this.state.streaming || this.sending) {
+      this.steering.push(text);
+      return;
+    }
+    if (this.wakeupListeners.size) {
+      for (const listener of [...this.wakeupListeners]) listener(text);
+      return;
+    }
+    this.pendingWakeups.push(text);
+  }
+
+  /** Budget of history tokens for the current system prompt and tool schemas. */
+  private effectiveHistoryBudget(systemPrompt?: string): number {
+    const prompt =
+      systemPrompt ??
+      buildSystemPrompt(
+        this.state.mode,
+        this.config.system,
+        this.skills,
+        this.memoryPrompt,
+        this.mcp?.serverInstructions(),
+        this.mcpToolIndex(this.state.mode),
+        this.cwd
+      );
+    return historyBudgetTokens(this.config.contextTokens, this.state.model, estimateTokens(prompt), this.toolSchemaTokens());
+  }
+
+  /**
+   * Summarizes the older turns with the LLM and keeps the recent ones. Returns the summary and
+   * how many messages were replaced, or undefined when there is nothing to summarize or the
+   * provider failed (the caller falls back to the deterministic compaction).
+   */
+  private async semanticCompact(budget: number): Promise<{ summary: string; dropped: number } | undefined> {
+    const split = splitHistoryForCompaction(this.history, budget);
+    if (!split) return undefined;
+    const summary = await this.summarize({
+      config: this.runtimeConfig(),
+      messages: split.oldMessages,
+      plan: this.context.todos.get(),
+      inputBudget: Math.min(budget, 60_000),
+    });
+    if (!summary) return undefined;
+    const replacement = buildSummaryMessage(summary, split.oldMessages.length, this.context.todos.get());
+    this.history = pruneMedia([replacement, ...split.recentMessages]);
+    await log("info", `Compactação semântica: ${split.oldMessages.length} mensagens resumidas; histórico agora com ${this.history.length}`);
+    return { summary, dropped: split.oldMessages.length };
+  }
+
+  /**
+   * `/compact`: compacts the history now. Tries the LLM structured summary first and falls back
+   * to the deterministic compressHistory when the provider is unavailable or fails.
+   */
+  async compact(): Promise<SessionCompactResult> {
+    const messagesBefore = this.history.length;
+    const tokensBefore = estimateMessagesTokens(this.history);
+    if (this.state.streaming || this.sending || this.closed) {
+      return {
+        compacted: false,
+        method: "none",
+        messagesBefore,
+        messagesAfter: messagesBefore,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        detail: "Há um turno em andamento; espere terminar ou cancele.",
+      };
+    }
+    if (!this.history.length) {
+      return {
+        compacted: false,
+        method: "none",
+        messagesBefore,
+        messagesAfter: messagesBefore,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        detail: "Nada para compactar.",
+      };
+    }
+    const budget = this.effectiveHistoryBudget();
+    const semantic = await this.semanticCompact(budget);
+    if (semantic) {
+      const tokensAfter = estimateMessagesTokens(this.history);
+      this.patch({});
+      await this.saveConversation();
+      return {
+        compacted: true,
+        method: "semantic",
+        messagesBefore,
+        messagesAfter: this.history.length,
+        tokensBefore,
+        tokensAfter,
+        detail: `Resumo por LLM de ${semantic.dropped} mensagens.`,
+      };
+    }
+    const split = splitHistoryForCompaction(this.history, budget);
+    if (!split) {
+      return {
+        compacted: false,
+        method: "none",
+        messagesBefore,
+        messagesAfter: messagesBefore,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        detail: "Não há turnos antigos suficientes para resumir (o turno atual é preservado).",
+      };
+    }
+    const target = Math.max(500, Math.floor(budget * 0.5));
+    const compressed = compressHistory(this.history, target, { plan: this.context.todos.get() });
+    const tokensAfter = estimateMessagesTokens(compressed);
+    if (tokensAfter >= tokensBefore) {
+      return {
+        compacted: false,
+        method: "none",
+        messagesBefore,
+        messagesAfter: messagesBefore,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        detail: "Não foi possível compactar: resumo por LLM indisponível e a compactação determinística não reduziu o histórico.",
+      };
+    }
+    this.history = compressed;
+    await log("info", `Compactação determinística: ${tokensBefore} -> ${tokensAfter} tokens`);
+    this.patch({});
+    await this.saveConversation();
+    return {
+      compacted: true,
+      method: "deterministic",
+      messagesBefore,
+      messagesAfter: this.history.length,
+      tokensBefore,
+      tokensAfter,
+      detail: "Resumo por LLM indisponível; compactação determinística aplicada.",
+    };
   }
 
   setMode(mode: Mode): void {
@@ -638,7 +883,7 @@ export class AgentSession {
    */
   private async storeUploads(uploads: SessionUpload[]): Promise<MediaAttachment[]> {
     if (uploads.length > MAX_UPLOADS) throw new Error(`no máximo ${MAX_UPLOADS} arquivos por mensagem`);
-    const dir = join(getWorkspaceDataDir(process.cwd()), "uploads");
+    const dir = join(getWorkspaceDataDir(this.cwd), "uploads");
     await ensureDir(dir);
     const media: MediaAttachment[] = [];
     for (const [index, upload] of uploads.entries()) {
@@ -684,10 +929,13 @@ export class AgentSession {
       turnSteps: 0,
     });
 
+    // Wakeup notifications that arrived while nobody was listening are shown to the model
+    // at the start of this turn.
+    if (this.pendingWakeups.length) this.steering.push(...this.pendingWakeups.splice(0));
+
     // Pass the full API history (including tool calls/results from earlier turns) so the
     // model keeps that context; compressHistory in llm.ts applies the token budget.
     const userMsg: ChatMessage = { role: "user", content: cleanText, ...(media.length ? { media } : {}) };
-    const messages: ChatMessage[] = [...this.history, userMsg];
     const controller = new AbortController();
     this.abort = controller;
 
@@ -713,17 +961,26 @@ export class AgentSession {
     };
 
     try {
-      this.memoryPrompt = await buildMemorySystemPrompt(process.cwd());
+      this.memoryPrompt = await buildMemorySystemPrompt(this.cwd);
       // The marker file may have been created mid-session (e.g. by the agent itself).
-      this.patch({ project: findProject(process.cwd()) });
+      this.patch({ project: findProject(this.cwd) });
       const systemPrompt = buildSystemPrompt(
         this.state.mode,
         this.config.system,
         this.skills,
         this.memoryPrompt,
         this.mcp?.serverInstructions(),
-        this.mcpToolIndex(this.state.mode)
+        this.mcpToolIndex(this.state.mode),
+        this.cwd
       );
+      const historyBudget = this.effectiveHistoryBudget(systemPrompt);
+      // Around 80% of the effective budget: summarize the older turns with the LLM before
+      // calling the provider; compressHistory stays as the deterministic fallback in llm.ts.
+      if (needsSemanticCompaction(this.history, historyBudget)) {
+        await this.semanticCompact(historyBudget);
+        this.patch({});
+      }
+      const messages: ChatMessage[] = [...this.history, userMsg];
       const gen = this.stream({
         config: this.runtimeConfig(systemPrompt),
         messages,
@@ -732,8 +989,9 @@ export class AgentSession {
         reasoning: this.state.reasoning,
         signal: controller.signal,
         // Read at turn start: the plan is what survives a compaction, so it must be current.
-        plan: getTodos(),
+        plan: this.context.todos.get(),
         executeTool: (name, args) => this.executeTool(name, args),
+        takeSteering: () => this.takeSteering(),
         confirmContinue: !this.interactive ? undefined : async (hit) => {
           const answer = await this.askUser(
             continueQuestion(hit),
@@ -813,8 +1071,13 @@ export class AgentSession {
             }
             assistantMsgAdded = true;
             const turnMessages = ev.messages ?? (final ? [{ role: "assistant" as const, content: final }] : []);
-            // The history keeps user and assistant alternating.
-            commitTurn(silent ? [{ role: "assistant", content: EMPTY_RESPONSE_NOTE }] : turnMessages);
+            // The history keeps user and assistant alternating. When llm.ts compacted the
+            // history semantically during the turn, it hands back the full new history.
+            if (ev.history) {
+              this.history = pruneMedia(silent ? [...ev.history, { role: "assistant", content: EMPTY_RESPONSE_NOTE }] : [...ev.history]);
+            } else {
+              commitTurn(silent ? [{ role: "assistant", content: EMPTY_RESPONSE_NOTE }] : turnMessages);
+            }
             break;
           }
         }
@@ -845,6 +1108,7 @@ export class AgentSession {
       this.pending?.reject(new Error("operação encerrada"));
       this.pending = null;
       this.abort = null;
+      if (controller.signal.aborted) this.steering = [];
       this.patch({ question: null, streaming: false, liveText: "" });
     }
     await this.saveConversation();
@@ -905,6 +1169,10 @@ export class AgentSession {
         reasoning,
         mcp: this.mcp,
         signal: this.abort?.signal,
+        cwd: this.cwd,
+        todos: this.context.todos,
+        backgroundTasks: this.context.backgroundTasks,
+        subagents: this.context.subagents,
         ...(this.interactive ? { askUser: (q: string, options: string[] | undefined, signal?: AbortSignal) => this.askUser(q, options, signal) } : {}),
       });
     }
@@ -918,8 +1186,8 @@ export class AgentSession {
       }
       // The same preTool/postTool hooks as the native tools (runBuiltin runs those).
       const signal = this.abort?.signal;
-      const hooks = mode !== "plano" ? await resolveHooks(this.config.hooks) : undefined;
-      const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd: process.cwd() };
+      const hooks = mode !== "plano" ? await resolveHooks(this.config.hooks, this.cwd) : undefined;
+      const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd: this.cwd };
       if (hooks) {
         await runHook("preTool", hooks, hookCtx, signal);
         if (signal?.aborted) return { result: `Execução de ${mcpTool.name} cancelada pelo usuário.`, isError: true };
@@ -997,7 +1265,8 @@ export class AgentSession {
           this.skills,
           this.memoryPrompt,
           this.mcp?.serverInstructions(),
-          this.mcpToolIndex(state.mode)
+          this.mcpToolIndex(state.mode),
+          this.cwd
         )
       ) +
       this.toolSchemaTokens() +

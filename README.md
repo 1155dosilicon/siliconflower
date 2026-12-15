@@ -23,6 +23,7 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 ## ✨ Recursos
 
 - 💻 **CLI interativa limpa**: fluxo contínuo de terminal (scroll nativo preservado, funciona em tmux e SSH), Markdown colorido, `thinking:` discreto, barra de status ao vivo e comandos `/`.
+- ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
 - 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, com controle de raciocínio (`none` a `ultra`).
 - 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
 - 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo.
@@ -67,10 +68,11 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 | Ação | Como |
 | :--- | :--- |
 | Enviar / quebrar linha | `Enter` / `Alt+Enter` (ou colar multi-linha) |
+| Ajustar o rumo durante a resposta | digite e tecle `Enter` |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning` |
-| Conversas salvas | `/conversations`, `/resume <n|id>`, `/new` |
+| Conversas salvas | `/conversations`, `/resume <n|id>`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 

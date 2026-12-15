@@ -54,3 +54,37 @@ export function isToolAllowedInMode(
   if (name === "artifact") return args.action === "read" || args.action === "list";
   return PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyMcpTool(tool);
 }
+
+/** Native read-only tools that can safely run at the same time as each other. */
+const BUILTIN_CONCURRENCY_SAFE = new Set([
+  "read_file",
+  "read_media",
+  "grep_content",
+  "repo_map",
+  "find_symbol",
+  "list_worktrees",
+  "read_logs",
+  "list_directory",
+  "file_info",
+  "search_files",
+  "web_fetch",
+  "web_search",
+  "show_hooks",
+  "mcp_list_resources",
+  "mcp_read_resource",
+  "mcp_describe_tool",
+]);
+
+/**
+ * Whether a tool call may run concurrently with other read-only calls of the same step.
+ * MCP tools follow `annotations.readOnlyHint` (and never `destructiveHint`); native tools
+ * carry the flag explicitly, with the read-only list above as a fallback.
+ */
+export function isConcurrencySafeTool(
+  tool: Pick<McpTool, "server" | "name" | "annotations"> & { concurrencySafe?: boolean }
+): boolean {
+  if (tool.concurrencySafe !== undefined) return tool.concurrencySafe;
+  if (tool.server === "builtin") return BUILTIN_CONCURRENCY_SAFE.has(tool.name);
+  if (tool.server === "skill") return true;
+  return isReadOnlyMcpTool(tool);
+}

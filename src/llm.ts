@@ -1,9 +1,21 @@
 import OpenAI from "openai";
 import { log } from "./logger.js";
 import { askAfterMinutes, askAfterSteps, askAfterTokens, knownSecrets, redactKnownSecrets } from "./config.js";
-import { compressHistory, contextBudget, estimateTokens, processToolOutput } from "./context.js";
+import {
+  MIN_HISTORY_TOKENS,
+  buildCompactionTranscript,
+  buildSummaryMessage,
+  compressHistory,
+  contextBudget,
+  estimateTokens,
+  needsSemanticCompaction,
+  processToolOutput,
+  splitHistoryForCompaction,
+} from "./context.js";
 import { LoopGuard, TurnBudget, describeLimit, limitHeader, wrapUpPrompt, type LimitHit } from "./turn-limits.js";
 import type { AppConfig, ChatMessage, MediaAttachment, McpTool, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
+import { isConcurrencySafeTool } from "./tool-policy.js";
+import { resolveMcpToolName } from "./mcp.js";
 import {
   DEFAULT_REASONING,
   hasNativeThinking,
@@ -34,6 +46,11 @@ export interface ChatOptions {
    * nobody could answer: the turn ends there with a summary written without tools.
    */
   confirmContinue?: (hit: LimitHit) => Promise<boolean>;
+  /**
+   * Messages typed by the user while this turn is running (steering). Drained at the next
+   * step, so the model adjusts course without the turn having to end.
+   */
+  takeSteering?: () => string[];
 }
 
 export async function* streamChat(opts: ChatOptions): AsyncGenerator<StreamEvent> {
@@ -235,7 +252,79 @@ export function keepsToolCallReasoning(baseURL: string, model = ""): boolean {
   return isXiaomiMimoEndpoint(baseURL) || isDeepSeekEndpoint(baseURL) || isDeepSeekModel(model);
 }
 // Keeps room for the conversation even when many MCP tools fill most of the context budget.
-const MIN_HISTORY_TOKENS = 20_000;
+// (MIN_HISTORY_TOKENS lives in context.ts so the session can compute the same budget.)
+/** How many read-only tool calls of one step run at the same time. */
+export const PARALLEL_TOOL_LIMIT = 6;
+/** How many semantic compactions one turn may trigger (protects against a runaway loop). */
+const MAX_SEMANTIC_COMPACTIONS_PER_TURN = 8;
+
+/**
+ * Summarizes older messages into the structured report used by semantic compaction
+ * (objetivo, decisões, arquivos modificados, testes, pendências). Returns undefined when the
+ * provider refuses the request: the caller falls back to the deterministic compaction.
+ */
+export interface SummarizeHistoryOptions {
+  config: AppConfig;
+  messages: ChatMessage[];
+  plan?: TodoItem[];
+  /** Token budget for the transcript sent to the summarizing call. */
+  inputBudget?: number;
+  signal?: AbortSignal;
+}
+
+const SUMMARY_SYSTEM_PROMPT = `Você resume conversas entre um usuário e um agente de programação. Escreva em português do Brasil, de forma técnica e concisa (no máximo ~700 palavras). Não invente nada que não esteja na conversa: o resumo substitui as mensagens antigas no contexto do agente.`;
+const SUMMARY_INSTRUCTION = `Resuma a conversa abaixo como contexto para o agente continuar o trabalho. Use exatamente estas seções, omitindo uma seção apenas se não houver nada para ela:
+
+## Objetivo
+## Decisões
+## Arquivos modificados
+## Testes
+## Pendências
+
+Liste caminhos de arquivo e comandos quando aparecerem na conversa. Destaque o que ainda falta fazer.`;
+
+export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<string | undefined> {
+  const { config, messages, signal } = opts;
+  if (!messages.length) return undefined;
+  try {
+    const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
+    const context = contextBudget(config.contextTokens, config.model);
+    const summaryTokens = Math.min(4096, Math.max(512, Math.floor(context * 0.2)));
+    // Leave room for the instruction, the summary output and a safety margin.
+    const inputBudget = Math.max(1000, Math.min(opts.inputBudget ?? 60_000, context - summaryTokens - 1500));
+    const bounded = compressHistory(messages, inputBudget, { plan: opts.plan });
+    const transcript = buildCompactionTranscript(bounded);
+    const tokenParam: "max_tokens" | "max_completion_tokens" = isOfficialOpenAIEndpoint(config.baseURL)
+      ? "max_completion_tokens"
+      : "max_tokens";
+    const res = await client.chat.completions.create(
+      {
+        model: config.model,
+        messages: [
+          { role: "system", content: SUMMARY_SYSTEM_PROMPT },
+          { role: "user", content: `${SUMMARY_INSTRUCTION}\n\n--- INÍCIO DA CONVERSA ---\n${transcript}\n--- FIM DA CONVERSA ---` },
+        ],
+        stream: false,
+        [tokenParam]: summaryTokens,
+        // DeepSeek and MiMo think by default; a summary does not need it.
+        ...(hasNativeThinking(config.baseURL, config.model) || isXiaomiMimoEndpoint(config.baseURL)
+          ? { thinking: { type: "disabled" } }
+          : {}),
+      } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+      { signal }
+    );
+    const text = res.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      void log("warn", "Compactação semântica: o modelo não escreveu resumo; usando a compactação determinística");
+      return undefined;
+    }
+    return text;
+  } catch (err) {
+    if (signal?.aborted || isCancellation(err, signal)) return undefined;
+    void log("warn", `Compactação semântica falhou; usando a compactação determinística: ${describeApiError(err)}`);
+    return undefined;
+  }
+}
 
 /**
  * The share of the input the provider served from its prompt cache. OpenAI reports it in
@@ -418,7 +507,7 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
-  const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan, getTools } = opts;
+  const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan, getTools, takeSteering } = opts;
   // Retries are ours (`isTransientFailure`): the SDK's own would multiply them and ignore the
   // `Retry-After` the provider sends.
   const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
@@ -463,6 +552,18 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   const turn: ChatMessage[] = [];
   let finalContent = "";
   let finalThinking = "";
+  // Semantic compaction (LLM summary) replaces older turns when the history nears the budget.
+  // A failed summary falls back to the deterministic compressHistory for the rest of the turn.
+  let semanticFailed = false;
+  let semanticCompacted = false;
+  let semanticAttempts = 0;
+  const doneEvent = (content: string, reasoningText: string): StreamEvent => ({
+    type: "done",
+    content,
+    reasoning: reasoningText,
+    messages: turn,
+    ...(semanticCompacted ? { history } : {}),
+  });
   const budget = new TurnBudget(
     {
       steps: askAfterSteps(config.askAfterSteps),
@@ -579,9 +680,10 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       yield { type: "text", text: note };
     }
     turn.push({ role: "assistant", content: `${header}\n\n${summary.trim()}` });
+    history.push({ role: "assistant", content: `${header}\n\n${summary.trim()}` });
     const { reason, steps, tokens, elapsedMs, detail } = { ...hit, tokens: budget.tokens };
     yield { type: "limit", reason, steps, tokens, elapsedMs, ...(detail ? { detail } : {}) };
-    yield { type: "done", content: finalContent, reasoning: finalThinking, messages: turn };
+    yield doneEvent(finalContent, finalThinking);
   }
 
   // No hard step cap: a long task ends when the model answers without tools, on an error or
@@ -590,6 +692,45 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   // on; with nobody to ask, the turn ends with a summary (wrapUp).
   for (let step = 0; ; step++) {
     throwIfAborted(signal);
+    // Steering: messages typed while the turn runs enter the history before the next step.
+    if (takeSteering) {
+      for (const raw of takeSteering()) {
+        const text = raw.trim();
+        if (!text) continue;
+        const steerMsg: ChatMessage = { role: "user", content: text };
+        history.push(steerMsg);
+        turn.push(steerMsg);
+        void log("info", `LLM step ${step}: ajuste do usuario injetado no turno: ${text.slice(0, 120)}`);
+      }
+    }
+    // Semantic compaction: near 80% of the effective budget, let the model summarize the older
+    // turns (goal, decisions, modified files, tests, pending work) and keep the recent ones.
+    // A failure falls back to the deterministic compressHistory for the rest of the turn.
+    if (
+      !semanticFailed &&
+      semanticAttempts < MAX_SEMANTIC_COMPACTIONS_PER_TURN &&
+      needsSemanticCompaction(history, historyBudget)
+    ) {
+      const split = splitHistoryForCompaction(history, historyBudget);
+      if (split) {
+        const summary = await summarizeHistory({
+          config,
+          messages: split.oldMessages,
+          plan,
+          inputBudget: Math.min(historyBudget, 60_000),
+          signal,
+        });
+        throwIfAborted(signal);
+        if (summary) {
+          history.splice(0, split.cutIndex, buildSummaryMessage(summary, split.oldMessages.length, plan));
+          semanticCompacted = true;
+          semanticAttempts++;
+          void log("info", `LLM step ${step}: compactacao semantica (${split.oldMessages.length} mensagens resumidas)`);
+        } else {
+          semanticFailed = true;
+        }
+      }
+    }
     if (getTools) {
       const nextTools = buildOpenAITools(getTools());
       if (JSON.stringify(nextTools) !== JSON.stringify(apiTools)) {
@@ -621,8 +762,9 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         const notice = `[Turno pausado a pedido do usuário depois de ${step} passos. Envie uma mensagem para continuar ou mudar o rumo.]`;
         yield* appendText(notice);
         turn.push({ role: "assistant", content: notice });
+        history.push({ role: "assistant", content: notice });
         yield { type: "limit", reason: hit.reason, steps: hit.steps, tokens: hit.tokens, elapsedMs: hit.elapsedMs, ...(hit.detail ? { detail: hit.detail } : {}) };
-        yield { type: "done", content: finalContent, reasoning: finalThinking, messages: turn };
+        yield doneEvent(finalContent, finalThinking);
         return;
       }
     }
@@ -882,6 +1024,25 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     void log("info", `LLM step ${step}: pendingCalls=${pendingCalls.length}, content=${content.length}chars`);
 
     if (pendingCalls.length === 0) {
+      // Steering arrived while the answer was streaming: keep what the model already wrote and
+      // continue from the new user message instead of ending the turn.
+      if (takeSteering) {
+        const pendingSteer = takeSteering().map((t) => t.trim()).filter(Boolean);
+        if (pendingSteer.length) {
+          if (content || thinking) {
+            const said: ChatMessage = { role: "assistant", content, ...(thinking ? { reasoning: thinking } : {}) };
+            turn.push(said);
+            history.push(said);
+          }
+          for (const text of pendingSteer) {
+            const steerMsg: ChatMessage = { role: "user", content: text };
+            history.push(steerMsg);
+            turn.push(steerMsg);
+            void log("info", `LLM step ${step}: ajuste do usuario injetado no turno: ${text.slice(0, 120)}`);
+          }
+          continue;
+        }
+      }
       if (finishReason === "tool_calls") {
         // O modelo sinalizou tool_calls mas nenhum foi parseado — log para diagnóstico
         void log("warn", `LLM step ${step}: finish_reason=tool_calls mas 0 calls parseados. argBuffers raw: ${JSON.stringify(Object.fromEntries(argBuffers))}`);
@@ -892,11 +1053,14 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
         turn.push({ role: "assistant", content: notice });
-        yield { type: "done", content: finalContent, reasoning: finalThinking, messages: turn };
+        history.push({ role: "assistant", content: notice });
+        yield doneEvent(finalContent, finalThinking);
         return;
       }
       if (content || thinking) {
-        turn.push({ role: "assistant", content, ...(thinking ? { reasoning: thinking } : {}) });
+        const finalMsg: ChatMessage = { role: "assistant", content, ...(thinking ? { reasoning: thinking } : {}) };
+        turn.push(finalMsg);
+        history.push(finalMsg);
       }
       if (finishReason === "length") {
         const notice = `[Resposta cortada: atingiu o limite de ${outputLimit} tokens de saída. Envie "continue" para prosseguir.]`;
@@ -916,7 +1080,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
       }
-      yield { type: "done", content: finalContent, reasoning: finalThinking, messages: turn };
+      yield doneEvent(finalContent, finalThinking);
       return;
     }
 
@@ -948,43 +1112,109 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     const landing = confirmContinue ? "" : budget.landingNotice();
 
     const stepMedia: MediaAttachment[] = [];
-    for (const [index, call] of pendingCalls.entries()) {
+    const availableTools = getTools ? getTools() : tools;
+    const isSafeCall = (name: string): boolean => {
+      const tool = resolveMcpToolName(name, availableTools);
+      return Boolean(tool && isConcurrencySafeTool(tool));
+    };
+    type CallOutcome = {
+      parsed: Record<string, unknown> | null;
+      result: string;
+      isError: boolean;
+      media: MediaAttachment[];
+      notRun?: boolean;
+    };
+    const executeOne = async (call: { id: string; name: string; args: string }): Promise<CallOutcome> => {
+      const parsed = parseToolArgs(call.args);
+      if (!parsed) {
+        return { parsed: null, result: invalidArgsMessage(call.name, finishReason, outputLimit), isError: true, media: [] };
+      }
+      try {
+        const r = await executeTool(call.name, parsed);
+        // Here and not in each tool: MCP servers and subagents can return megabytes too.
+        // Secrets go first, before truncation could cut one in half.
+        return {
+          parsed,
+          result: await processToolOutput(redactKnownSecrets(String(r.result ?? ""), secrets)),
+          isError: r.isError,
+          media: r.media ?? [],
+        };
+      } catch (err) {
+        return { parsed, result: redactKnownSecrets(String(err), secrets), isError: true, media: [] };
+      }
+    };
+    /** Applies the LoopGuard, the landing notice and logging; returns the final result text. */
+    const finalize = (call: { id: string; name: string; args: string }, outcome: CallOutcome, index: number): string => {
+      let result = outcome.result;
+      if (outcome.parsed) {
+        const verdict = loops.observe(call.name, outcome.parsed, result, outcome.isError);
+        result += verdict.notice;
+        if (verdict.stop) loopStop ??= verdict.stop;
+      }
+      if (landing && index === pendingCalls.length - 1) result += landing;
+      void log(outcome.isError ? "warn" : "info", `LLM step ${step}: <- ${call.name} isError=${outcome.isError} result=${result.slice(0, 200)}`);
+      return result;
+    };
+
+    // Read-only tool calls (native tools marked concurrencySafe and MCP tools with readOnlyHint)
+    // run concurrently in batches of up to PARALLEL_TOOL_LIMIT; results are recorded in the
+    // exact order of the calls so the assistant(tool_calls) -> tool(results) pairing holds.
+    let cursor = 0;
+    while (cursor < pendingCalls.length) {
       if (signal?.aborted) {
         // What already ran must not be forgotten: close the step so the turn can keep it.
-        for (const skipped of pendingCalls.slice(index)) {
+        for (const skipped of pendingCalls.slice(cursor)) {
           record({ role: "tool", toolCallId: skipped.id, toolName: skipped.name, content: NOT_RUN_AFTER_CANCEL });
         }
         yield { type: "step", messages: stepMessages };
         throwIfAborted(signal);
       }
-      void log("info", `LLM step ${step}: ->${call.name}(${call.args.slice(0, 200)})`);
-      yield { type: "tool_call", id: call.id, name: call.name, args: call.args };
-      const parsed = parseToolArgs(call.args);
-      let result = "";
-      let isError = false;
-      if (!parsed) {
-        result = invalidArgsMessage(call.name, finishReason, outputLimit);
-        isError = true;
-      } else {
-        try {
-          const r = await executeTool(call.name, parsed);
-          // Here and not in each tool: MCP servers and subagents can return megabytes too.
-          // Secrets go first, before truncation could cut one in half.
-          result = await processToolOutput(redactKnownSecrets(String(r.result ?? ""), secrets));
-          isError = r.isError;
-          if (r.media) stepMedia.push(...r.media);
-        } catch (err) {
-          result = redactKnownSecrets(String(err), secrets);
-          isError = true;
+      const first = pendingCalls[cursor]!;
+      let end = cursor + 1;
+      if (isSafeCall(first.name) && parseToolArgs(first.args)) {
+        while (end < pendingCalls.length) {
+          const nextCall = pendingCalls[end]!;
+          if (!isSafeCall(nextCall.name) || !parseToolArgs(nextCall.args)) break;
+          end++;
         }
-        const verdict = loops.observe(call.name, parsed, result, isError);
-        result += verdict.notice;
-        if (verdict.stop) loopStop ??= verdict.stop;
       }
-      if (landing && index === pendingCalls.length - 1) result += landing;
-      void log(isError ? "warn" : "info", `LLM step ${step}: <- ${call.name} isError=${isError} result=${result.slice(0, 200)}`);
-      yield { type: "tool_result", id: call.id, name: call.name, result, isError };
-      record({ role: "tool", toolCallId: call.id, toolName: call.name, content: result });
+      const batch = pendingCalls.slice(cursor, end);
+      for (const call of batch) {
+        void log("info", `LLM step ${step}: ->${call.name}(${call.args.slice(0, 200)})`);
+        yield { type: "tool_call", id: call.id, name: call.name, args: call.args };
+      }
+      const outcomes: (CallOutcome | undefined)[] = new Array(batch.length);
+      if (batch.length === 1) {
+        outcomes[0] = await executeOne(batch[0]!);
+      } else {
+        let next = 0;
+        const workers = Array.from({ length: Math.min(PARALLEL_TOOL_LIMIT, batch.length) }, async () => {
+          for (;;) {
+            const i = next++;
+            if (i >= batch.length) return;
+            if (signal?.aborted) {
+              const call = batch[i]!;
+              outcomes[i] = { parsed: parseToolArgs(call.args), result: NOT_RUN_AFTER_CANCEL, isError: true, media: [], notRun: true };
+              continue;
+            }
+            outcomes[i] = await executeOne(batch[i]!);
+          }
+        });
+        await Promise.all(workers);
+      }
+      for (let j = 0; j < batch.length; j++) {
+        const call = batch[j]!;
+        const outcome = outcomes[j] ?? { parsed: null, result: NOT_RUN_AFTER_CANCEL, isError: true, media: [], notRun: true };
+        if (outcome.notRun) {
+          record({ role: "tool", toolCallId: call.id, toolName: call.name, content: outcome.result });
+          continue;
+        }
+        const result = finalize(call, outcome, cursor + j);
+        if (outcome.media.length) stepMedia.push(...outcome.media);
+        yield { type: "tool_result", id: call.id, name: call.name, result, isError: outcome.isError };
+        record({ role: "tool", toolCallId: call.id, toolName: call.name, content: result });
+      }
+      cursor = end;
     }
     // After every result of the step: the API requires them right after the tool calls.
     if (stepMedia.length) {

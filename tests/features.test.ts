@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { ConversationStore, cleanTitle, type ConversationBody } from "../src/services/conversations.js";
 import { AgentSession } from "../src/session.js";
 import { McpManager } from "../src/mcp.js";
-import { killAllBackgroundTasks, startBackgroundCommand } from "../src/services/background-tasks.js";
 import type { ChatOptions } from "../src/llm.js";
 import type { AppConfig, ChatMessage, StreamEvent } from "../src/types.js";
 
@@ -136,15 +135,15 @@ describe("background tasks in the interface", () => {
     const session = new AgentSession(CONFIG, {}, { stream: echo });
     await session.start();
     try {
-      const id = startBackgroundCommand("sleep 30", process.cwd(), 60_000);
-      // The task list belongs to the process: other tests may have left theirs there.
+      // Background tasks belong to the session context, not to the process.
+      const id = session.context.backgroundTasks.startCommand("sleep 30", process.cwd(), 60_000);
       const mine = () => session.getState().backgroundTasks.find((t) => t.id === id);
       expect(mine()).toMatchObject({ type: "command", description: "Comando: sleep 30" });
       expect(session.killBackgroundTask(id)).toBe(true);
       expect(mine()).toBeUndefined();
       expect(session.killBackgroundTask(id)).toBe(false);
     } finally {
-      await killAllBackgroundTasks();
+      await session.killAllBackgroundTasks();
       await session.close();
     }
   });

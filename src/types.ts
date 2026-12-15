@@ -140,8 +140,10 @@ export type StreamEvent =
    * before `done`; `done.content` then holds the summary written without tools.
    */
   | { type: "limit"; reason: LimitReason; steps: number; tokens: number; elapsedMs: number; detail?: string }
-  /** `messages` holds the messages produced in this turn (tool calls, tool results, final answer). */
-  | { type: "done"; content: string; reasoning: string; messages?: ChatMessage[] };
+  /** `messages` holds the messages produced in this turn (tool calls, tool results, final answer).
+   * `history`, when present, is the full API history after the turn (used when semantic compaction
+   * replaced the older turns during the turn). */
+  | { type: "done"; content: string; reasoning: string; messages?: ChatMessage[]; history?: ChatMessage[] };
 
 export interface McpToolAnnotations {
   title?: string;
@@ -158,6 +160,8 @@ export interface McpTool {
   description?: string;
   inputSchema: Record<string, unknown>;
   annotations?: McpToolAnnotations;
+  /** Safe to run at the same time as other read-only calls (native tools or MCP `readOnlyHint`). */
+  concurrencySafe?: boolean;
 }
 
 export const REASONING_LEVELS: ReasoningLevel[] = ["none", "low", "medium", "high", "max", "ultra"];

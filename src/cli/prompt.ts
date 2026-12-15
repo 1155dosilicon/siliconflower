@@ -4,7 +4,9 @@ import { createStyler, divider, type Styler } from "./ansi.js";
 export type PromptEvent =
   | { type: "submit"; text: string }
   | { type: "eof" }
-  | { type: "clear" };
+  | { type: "clear" }
+  /** A background task finished while waiting for input: the text starts a new turn. */
+  | { type: "wakeup"; text: string };
 
 export interface PromptOptions {
   input?: NodeJS.ReadStream;
@@ -15,6 +17,8 @@ export interface PromptOptions {
   getStatusBar: () => string;
   onCycleMode: () => void;
   onCycleReasoning: () => void;
+  /** Registers the wakeup source; `emit` resolves the idle prompt with `{ type: "wakeup" }`. */
+  subscribeWakeup?: (emit: (text: string) => void) => () => void;
 }
 
 const PASTE_START = "\x1b[200~";
@@ -51,6 +55,8 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     let ctrlCCount = 0;
     let renderedLines = 0;
     let cursorRowOffset = 0;
+    let unsubscribeWakeup: (() => void) | undefined;
+    let finished = false;
 
     const cols = () => Math.max(40, output.columns || 80);
 
@@ -89,6 +95,8 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       output.write("\x1b[?2004l"); // disable bracketed paste
       input.off("data", onData);
       output.off("resize", onResize);
+      unsubscribeWakeup?.();
+      unsubscribeWakeup = undefined;
       try {
         input.setRawMode(false);
       } catch {
@@ -98,6 +106,8 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     };
 
     const finish = (ev: PromptEvent) => {
+      if (finished) return;
+      finished = true;
       clearBox();
       cleanup();
       resolve(ev);
@@ -291,5 +301,8 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     input.on("data", onData);
     output.on("resize", onResize);
     draw();
+    if (opts.subscribeWakeup) {
+      unsubscribeWakeup = opts.subscribeWakeup((text) => finish({ type: "wakeup", text }));
+    }
   });
 }

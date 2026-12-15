@@ -11,13 +11,20 @@ import { log } from "./logger.js";
 import { APP_VERSION } from "./version.js";
 import { MODES } from "./modes.js";
 import { REASONING_LEVELS } from "./types.js";
-import type { RunResult, RunStop } from "./run.js";
+import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
+import { readUploads, runTurn, type RunResult, type RunStop } from "./run.js";
+import { askAfterMinutes, askAfterSteps, askAfterTokens, isValid, loadStoredConfig } from "./config.js";
+import { AgentSession, type SessionOverrides, type SessionUpload } from "./session.js";
+import { WorkspaceRuntime } from "./workspace-runtime.js";
+import type { streamChat } from "./llm.js";
 
 /**
  * `siliconflower mcp`: the agent as an MCP server (stdio), for Claude Code and other clients.
- * Each `ask` runs `siliconflower run --json` in its own process, with the project folder as cwd:
- * the session, the tools and the global state (todos, background tasks) assume one folder per
- * process, and a separate process can be cancelled by killing its tree.
+ * With a warm WorkspaceRuntime, each `ask` creates an AgentSession that attaches to the same
+ * MCP manager for that folder — the servers are spawned once, not on every ask — and runs the
+ * turn in-process, honouring cancellation through an AbortSignal. A `command` passed in the
+ * options keeps the older child-process path (`siliconflower run --json`), kept for tests and
+ * embedders that want the run isolated in its own process tree.
  * stdout is the MCP protocol here: nothing else may be written to it (use log()).
  */
 
@@ -346,17 +353,150 @@ async function readConversation(args: Record<string, unknown>, base: string): Pr
 export interface McpServerOptions {
   /** Folder used when a call has no `cwd`. */
   cwd?: string;
-  /** How to start `siliconflower run`. */
+  /**
+   * How to start `siliconflower run` for `ask`. When absent, `ask` runs in-process on a warm
+   * WorkspaceRuntime (MCP connections reused across asks).
+   */
   command?: string[];
   /** Environment of each run (the CLI overrides travel as SILICONFLOWER_* variables). */
   env?: NodeJS.ProcessEnv;
   /** From the command line of `siliconflower mcp`: used when a call does not choose. */
   defaults?: { mode?: string; reasoning?: string };
+  /** Fixed config for the in-process ask (tests); when absent, config.json + env are read. */
+  config?: AppConfig;
+  /** Replaceable model stream for the in-process ask (tests). */
+  stream?: typeof streamChat;
+}
+
+/** Maximum warm WorkspaceRuntimes kept by the server (least recently used are closed). */
+const MAX_WORKSPACES = 8;
+
+/** Reads config.json with the SILICONFLOWER_* variables of `env` applied on top. */
+async function configFromEnv(env: NodeJS.ProcessEnv | undefined): Promise<AppConfig | null> {
+  let stored: AppConfig | null;
+  try {
+    stored = await loadStoredConfig();
+  } catch {
+    return null;
+  }
+  if (!stored) return null;
+  const value = (name: string) => env?.[name]?.trim() || process.env[name]?.trim() || "";
+  const config: AppConfig = {
+    ...stored,
+    apiKey: value("SILICONFLOWER_API_KEY") || stored.apiKey,
+    baseURL: value("SILICONFLOWER_BASE_URL") || stored.baseURL,
+    model: value("SILICONFLOWER_MODEL") || stored.model,
+  };
+  return isValid(config) ? config : null;
+}
+
+const CONFIG_REQUIRED = "Falta configurar o provedor de IA. Rode `siliconflower config` num terminal.";
+
+interface InProcessDeps {
+  env?: NodeJS.ProcessEnv;
+  config?: AppConfig;
+  stream?: typeof streamChat;
+  signal?: AbortSignal;
+  onProgress?: (line: string) => void;
+  runtimeFor: (cwd: string) => WorkspaceRuntime;
+}
+
+/**
+ * One `ask` in the server process, sharing the warm WorkspaceRuntime (MCP servers connected
+ * once per folder) with the other asks of the same project.
+ */
+async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<AskOutcome> {
+  if (deps.signal?.aborted) return { result: null, cancelled: true };
+  let config = deps.config ? { ...deps.config } : await configFromEnv(deps.env);
+  if (!config) return { result: null, failure: CONFIG_REQUIRED };
+  if (req.maxSteps !== undefined) config = { ...config, askAfterSteps: askAfterSteps(req.maxSteps) };
+  if (req.maxTokens !== undefined) config = { ...config, askAfterTokens: askAfterTokens(req.maxTokens) };
+  if (req.maxMinutes !== undefined) config = { ...config, askAfterMinutes: askAfterMinutes(req.maxMinutes) };
+  const overrides: SessionOverrides = {};
+  if (req.mode) overrides.mode = req.mode as Mode;
+  if (req.model) overrides.model = req.model;
+  if (req.reasoning) overrides.reasoning = req.reasoning as ReasoningLevel;
+
+  let uploads: SessionUpload[] = [];
+  try {
+    uploads = req.attachments?.length ? await readUploads(req.attachments) : [];
+  } catch (e) {
+    return { result: null, failure: e instanceof Error ? e.message : String(e) };
+  }
+
+  const store = new ConversationStore(join(getWorkspaceDataDir(req.cwd), "sessions"));
+  const session = new AgentSession(config, overrides, {
+    store,
+    interactive: false,
+    cwd: req.cwd,
+    runtime: deps.runtimeFor(req.cwd),
+    ...(deps.stream ? { stream: deps.stream } : {}),
+  });
+  const stopProgress = session.onStreamEvent((ev) => {
+    if (ev.type !== "tool_call") return;
+    const args = ev.args.length > 200 ? `${ev.args.slice(0, 199)}…` : ev.args;
+    deps.onProgress?.(`${ev.name} ${args}`);
+  });
+  // Cancelling the MCP call (or closing the server) aborts the running turn in-process.
+  const onAbort = () => session.cancel();
+  deps.signal?.addEventListener("abort", onAbort, { once: true });
+  let result: RunResult | null = null;
+  let failure: string | undefined;
+  try {
+    await session.loadConversations({ resumeLatest: Boolean(req.continueLatest) && !req.conversationId });
+    if (req.conversationId) {
+      if (!(await session.resumeConversation(req.conversationId))) {
+        failure = `não achei a conversa ${req.conversationId} neste projeto.`;
+      }
+    }
+    if (!failure && !deps.signal?.aborted) {
+      await session.start();
+      if (deps.signal?.aborted) {
+        return { result: null, cancelled: true };
+      }
+      result = await runTurn(
+        session,
+        { prompt: req.message, uploads, quiet: true },
+        { out: () => {}, err: () => {} }
+      );
+    }
+  } catch (e) {
+    failure = e instanceof Error ? e.message : String(e);
+  } finally {
+    deps.signal?.removeEventListener("abort", onAbort);
+    stopProgress();
+    await Promise.allSettled([session.close(), session.killAllBackgroundTasks()]);
+  }
+  if (deps.signal?.aborted || result?.cancelled) return { result: null, cancelled: true };
+  return { result, failure };
 }
 
 export function createMcpServer(options: McpServerOptions = {}): Server & { stopRuns?: () => Promise<void> } {
   const base = options.cwd ?? process.cwd();
   const command = options.command ?? selfCommand();
+  const inProcess = !options.command;
+  // Warm runtimes: one per workspace folder, so MCP servers are spawned once across asks.
+  const runtimes = new Map<string, WorkspaceRuntime>();
+  const runtimeFor = (cwd: string): WorkspaceRuntime => {
+    const key = resolve(cwd);
+    const existing = runtimes.get(key);
+    if (existing) {
+      // Refresh LRU order.
+      runtimes.delete(key);
+      runtimes.set(key, existing);
+      return existing;
+    }
+    const runtime = new WorkspaceRuntime(key);
+    runtimes.set(key, runtime);
+    while (runtimes.size > MAX_WORKSPACES) {
+      const oldestKey = runtimes.keys().next().value as string | undefined;
+      if (!oldestKey || oldestKey === key) break;
+      const oldest = runtimes.get(oldestKey);
+      runtimes.delete(oldestKey);
+      void oldest?.close().catch(() => {});
+    }
+    return runtime;
+  };
   // Aborted when the client goes away: runs still going must not outlive the server.
   const shutdown = new AbortController();
   const running = new Set<Promise<AskOutcome>>();
@@ -374,21 +514,31 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
           req.reasoning ??= options.defaults?.reasoning;
           const progressToken = request.params._meta?.progressToken;
           let step = 0;
-          await log("info", `MCP server: ask (cwd=${req.cwd}, ${req.message.length} chars)`);
-          const run = runAsk(req, {
-            command,
-            env: options.env,
-            signal: AbortSignal.any([extra.signal, shutdown.signal]),
-            onProgress: progressToken === undefined
-              ? undefined
-              : (line) => {
-                  step++;
-                  void extra.sendNotification({
-                    method: "notifications/progress",
-                    params: { progressToken, progress: step, message: line.slice(0, 200) },
-                  }).catch(() => {});
-                },
-          });
+          await log("info", `MCP server: ask (cwd=${req.cwd}, ${req.message.length} chars, ${inProcess ? "in-process" : "child"})`);
+          const onProgress = progressToken === undefined
+            ? undefined
+            : (line: string) => {
+                step++;
+                void extra.sendNotification({
+                  method: "notifications/progress",
+                  params: { progressToken, progress: step, message: line.slice(0, 200) },
+                }).catch(() => {});
+              };
+          const run = inProcess
+            ? runAskInProcess(req, {
+                env: options.env,
+                config: options.config,
+                stream: options.stream,
+                signal: AbortSignal.any([extra.signal, shutdown.signal]),
+                onProgress,
+                runtimeFor,
+              })
+            : runAsk(req, {
+                command,
+                env: options.env,
+                signal: AbortSignal.any([extra.signal, shutdown.signal]),
+                onProgress,
+              });
           running.add(run);
           const outcome = await run.finally(() => running.delete(run));
           if (outcome.failure) await log("warn", `MCP server: ask falhou: ${outcome.failure}`);
@@ -410,6 +560,9 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
   server.stopRuns = async () => {
     shutdown.abort();
     await Promise.allSettled([...running]);
+    const all = [...runtimes.values()];
+    runtimes.clear();
+    await Promise.allSettled(all.map((runtime) => runtime.close()));
   };
   return server;
 }

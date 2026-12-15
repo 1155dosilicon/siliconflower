@@ -62,6 +62,28 @@ export const MAX_CONTEXT_TOKENS = 2_000_000;
  * and the 800K would only be discovered as a refused request.
  */
 export const DEEPSEEK_CONTEXT_TOKEN_BUDGET = 800_000;
+/** Room kept for the conversation even when many MCP tools fill most of the context budget. */
+export const MIN_HISTORY_TOKENS = 20_000;
+
+/** Share of the effective history budget at which semantic compaction is triggered. */
+export const SEMANTIC_COMPACTION_THRESHOLD = 0.8;
+/** Share of the effective history budget kept as recent turns after a semantic compaction. */
+export const SEMANTIC_KEEP_RECENT_SHARE = 0.4;
+
+/** Effective history budget: context budget minus system prompt and tool schemas. */
+export function historyBudgetTokens(
+  contextTokens: number | undefined,
+  model: string,
+  systemTokens: number,
+  toolSchemaTokens: number
+): number {
+  return Math.max(MIN_HISTORY_TOKENS, contextBudget(contextTokens, model) - systemTokens - toolSchemaTokens);
+}
+
+/** Whether the history is at the point where the old turns should be summarized by the LLM. */
+export function needsSemanticCompaction(messages: ChatMessage[], historyBudget: number): boolean {
+  return historyBudget > 0 && estimateMessagesTokens(messages) >= historyBudget * SEMANTIC_COMPACTION_THRESHOLD;
+}
 
 /** `contextTokens` of config.json, bounded; the default when absent or not a number. */
 export function contextBudget(value: unknown, model = ""): number {
@@ -461,3 +483,88 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
 
   return result;
 }
+
+/* ------------------------------ Semantic compaction ------------------------------ */
+
+export interface CompactionSplit {
+  /** Index of the first message kept intact; everything before it is summarized. */
+  cutIndex: number;
+  oldMessages: ChatMessage[];
+  recentMessages: ChatMessage[];
+}
+
+/**
+ * Finds a safe turn boundary for a semantic compaction: the earliest real user message whose
+ * tail (including it) fits in `keepRecentTokens`. Cutting there keeps the recent turns intact
+ * and never splits an assistant(tool_calls) -> tool(results) pair. Returns undefined when there
+ * is nothing meaningfully older than the current turn to summarize.
+ */
+export function splitHistoryForCompaction(messages: ChatMessage[], budgetTokens: number): CompactionSplit | undefined {
+  const keepRecentTokens = Math.max(500, Math.floor(budgetTokens * SEMANTIC_KEEP_RECENT_SHARE));
+  const candidates: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role === "user" && !isToolMediaMessage(m)) candidates.push(i);
+  }
+  if (candidates.length < 2) return undefined;
+  let cut = -1;
+  for (const i of candidates) {
+    if (i === 0) continue;
+    if (estimateMessagesTokens(messages.slice(i)) <= keepRecentTokens) {
+      cut = i;
+      break;
+    }
+  }
+  // The current turn alone exceeds the recent share: keep only it and summarize everything before.
+  if (cut === -1) cut = candidates[candidates.length - 1]!;
+  if (cut <= 0) return undefined;
+  const oldMessages = messages.slice(0, cut);
+  if (oldMessages.length < 2) return undefined;
+  return { cutIndex: cut, oldMessages, recentMessages: messages.slice(cut) };
+}
+
+function clipTranscript(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n... [${text.length - maxChars} caracteres omitidos]` : text;
+}
+
+/** Plain-text transcript of the messages to summarize, bounded per message. */
+export function buildCompactionTranscript(messages: ChatMessage[]): string {
+  const parts: string[] = [];
+  for (const m of messages) {
+    if (m.role === "user") {
+      if (m.content.trim()) parts.push(`## usuário\n${clipTranscript(m.content, 4000)}`);
+    } else if (m.role === "assistant") {
+      const bits: string[] = [];
+      if (m.content.trim()) bits.push(clipTranscript(m.content, 4000));
+      for (const call of m.toolCalls ?? []) {
+        bits.push(`[chamada ${call.function.name}] ${clipTranscript(shrinkToolArguments(call.function.arguments), 1000)}`);
+      }
+      if (bits.length) parts.push(`## assistente\n${bits.join("\n")}`);
+    } else if (m.role === "tool") {
+      const name = m.toolName ? ` ${m.toolName}` : "";
+      parts.push(`## ferramenta${name}\n${clipTranscript(m.content, 2000)}`);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+/** The structured summary message that replaces the older turns of a history. */
+export function buildSummaryMessage(summary: string, droppedMessages: number, plan: TodoItem[] = []): ChatMessage {
+  const open = plan.filter((item) => item.status !== "completed" && item.status !== "cancelled");
+  const planText = open.length
+    ? `\nPlano em andamento (lista de tarefas da sessão):\n${open
+        .slice(0, MAX_PLAN_LINES_IN_NOTE)
+        .map((item) => `- [${item.status === "in_progress" ? "em andamento" : "pendente"}] ${item.content.slice(0, 160)}`)
+        .join("\n")}${open.length > MAX_PLAN_LINES_IN_NOTE ? `\n- ... e mais ${open.length - MAX_PLAN_LINES_IN_NOTE}` : ""}\n`
+    : "";
+  return {
+    role: "user",
+    content:
+      `[compactação semântica] O começo desta conversa (${droppedMessages} mensagens) foi resumido para caber no contexto. ` +
+      "Use o resumo abaixo como contexto do que já foi feito: não refaça o que está pronto e, se precisar de um detalhe " +
+      "descartado, leia o arquivo ou rode o comando de novo em vez de supor.\n\n" +
+      summary.trim() +
+      planText,
+  };
+}
+

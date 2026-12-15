@@ -7,7 +7,7 @@ import { resolveHooks, runHook } from "../core/hooks.js";
 import { reasoningOptions } from "../reasoning.js";
 import { formatMcpToolIndex, type McpManager, type McpServerInstructions } from "../mcp.js";
 import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../types.js";
-import { registerBackgroundTask, settleBackgroundTask } from "./background-tasks.js";
+import { defaultBackgroundTasks, type BackgroundTasks } from "./background-tasks.js";
 import { buildMemorySystemPrompt } from "./memory.js";
 import { log } from "../logger.js";
 
@@ -23,6 +23,12 @@ export interface SubagentOptions {
   mcp?: McpManager | null;
   reasoning?: ReasoningLevel;
   signal?: AbortSignal;
+  /** Working directory of the subagent (e.g. a Git worktree). Default: process.cwd(). */
+  cwd?: string;
+  /** Registry of the parent session, so background wakeups and status reach the same front end. */
+  backgroundTasks?: BackgroundTasks;
+  /** Registry of the parent session, so send_subagent_message finds the subagent. */
+  subagents?: SubagentRegistry;
 }
 
 export interface SubagentSession {
@@ -34,6 +40,8 @@ export interface SubagentSession {
   customPrompt?: string;
   mcp?: McpManager | null;
   reasoning?: ReasoningLevel;
+  /** Working directory the subagent was started in (inherited by follow-up messages). */
+  cwd?: string;
   /** A run in progress: a second one at the same time would mix up the history. */
   running?: boolean;
 }
@@ -44,20 +52,35 @@ export interface SubagentSession {
  */
 const MAIN_AGENT_ONLY = new Set(["run_task", "send_subagent_message", "todowrite"]);
 
-const activeSubagentSessions = new Map<string, SubagentSession>();
-
 // Sessions (with their full message history) are never removed otherwise, so a long-lived
 // session spawning many subagents would grow this map's memory usage without bound.
 const MAX_SUBAGENT_SESSIONS = 200;
 
-function pruneOldSessions(): void {
-  const excess = activeSubagentSessions.size - MAX_SUBAGENT_SESSIONS;
-  if (excess <= 0) return;
-  // Map preserves insertion order, so the oldest sessions are evicted first.
-  for (const id of [...activeSubagentSessions.keys()].slice(0, excess)) {
-    activeSubagentSessions.delete(id);
+/** Subagent sessions of one session (see SessionContext). */
+export class SubagentRegistry {
+  private readonly sessions = new Map<string, SubagentSession>();
+
+  get(id: string): SubagentSession | undefined {
+    return this.sessions.get(id);
+  }
+
+  set(session: SubagentSession): void {
+    this.sessions.set(session.id, session);
+    this.pruneOldSessions();
+  }
+
+  private pruneOldSessions(): void {
+    const excess = this.sessions.size - MAX_SUBAGENT_SESSIONS;
+    if (excess <= 0) return;
+    // Map preserves insertion order, so the oldest sessions are evicted first.
+    for (const id of [...this.sessions.keys()].slice(0, excess)) {
+      this.sessions.delete(id);
+    }
   }
 }
+
+/** Registry used when no session context is given (tests and legacy call sites). */
+export const defaultSubagents = new SubagentRegistry();
 
 /** These roles only investigate: they get the same read-only policy as the "plano" mode. */
 const READ_ONLY_ROLES = new Set<SubagentRole>(["research", "plan"]);
@@ -115,13 +138,22 @@ export async function buildSubagentSystemPrompt(
   customPrompt: string | undefined,
   userSystem: string | undefined,
   mcpInstructions?: McpServerInstructions[],
-  mcpToolIndex?: string
+  mcpToolIndex?: string,
+  cwd: string = process.cwd()
 ): Promise<string> {
   const [skills, memoryPrompt] = await Promise.all([
     loadSkills().catch(() => []),
-    buildMemorySystemPrompt(process.cwd()).catch(() => ""),
+    buildMemorySystemPrompt(cwd).catch(() => ""),
   ]);
-  return buildSubagentPrompt(getRolePrompt(role, description, customPrompt), userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex);
+  return buildSubagentPrompt(
+    getRolePrompt(role, description, customPrompt),
+    userSystem,
+    skills,
+    memoryPrompt,
+    mcpInstructions,
+    mcpToolIndex,
+    cwd
+  );
 }
 
 export function isSubagentToolAllowed(
@@ -162,13 +194,17 @@ export function subagentMcpToolIndex(role: SubagentRole, mcp?: McpManager | null
  */
 export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
   const role = opts.role || "general";
+  const cwd = opts.cwd ?? process.cwd();
+  const subagents = opts.subagents ?? defaultSubagents;
+  const backgroundTasks = opts.backgroundTasks ?? defaultBackgroundTasks;
   const systemPrompt = await buildSubagentSystemPrompt(
     role,
     opts.description,
     opts.customPrompt,
     opts.config.system,
     opts.mcp?.serverInstructions(),
-    subagentMcpToolIndex(role, opts.mcp)
+    subagentMcpToolIndex(role, opts.mcp),
+    cwd
   );
   const sessionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -181,16 +217,16 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     customPrompt: opts.customPrompt,
     mcp: opts.mcp,
     reasoning: opts.reasoning,
+    cwd,
   };
 
-  activeSubagentSessions.set(sessionId, session);
-  pruneOldSessions();
+  subagents.set(session);
 
   if (opts.runInBackground) {
     const controller = new AbortController();
     const onParentAbort = () => controller.abort();
     opts.signal?.addEventListener("abort", onParentAbort, { once: true });
-    registerBackgroundTask({
+    backgroundTasks.register({
       id: sessionId,
       type: "subagent",
       description: opts.description,
@@ -201,19 +237,23 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     });
 
     // Execute asynchronously without blocking caller
-    runSubagentExecution({ ...opts, signal: controller.signal }, systemPrompt, session)
+    runSubagentExecution(
+      { ...opts, cwd, backgroundTasks, subagents, signal: controller.signal },
+      systemPrompt,
+      session
+    )
       .then((res) => {
-        settleBackgroundTask(sessionId, "completed", res);
+        backgroundTasks.settle(sessionId, "completed", res);
       })
       .catch((err) => {
-        settleBackgroundTask(sessionId, "failed", `Erro: ${err.message || String(err)}`);
+        backgroundTasks.settle(sessionId, "failed", `Erro: ${err.message || String(err)}`);
       })
       .finally(() => opts.signal?.removeEventListener("abort", onParentAbort));
 
     return `Subagente iniciado em background! [ID do Subagente: ${sessionId}] — Descrição: ${opts.description}`;
   }
 
-  return runSubagentExecution(opts, systemPrompt, session);
+  return runSubagentExecution({ ...opts, cwd, backgroundTasks, subagents }, systemPrompt, session);
 }
 
 /**
@@ -224,9 +264,17 @@ export async function sendSubagentMessage(
   message: string,
   config: AppConfig,
   signal?: AbortSignal,
-  extra?: { mcp?: McpManager | null; reasoning?: ReasoningLevel }
+  extra?: {
+    mcp?: McpManager | null;
+    reasoning?: ReasoningLevel;
+    cwd?: string;
+    backgroundTasks?: BackgroundTasks;
+    subagents?: SubagentRegistry;
+  }
 ): Promise<{ result: string; isError: boolean }> {
-  const session = activeSubagentSessions.get(sessionId);
+  const subagents = extra?.subagents ?? defaultSubagents;
+  const backgroundTasks = extra?.backgroundTasks ?? defaultBackgroundTasks;
+  const session = subagents.get(sessionId);
   if (!session) {
     return { result: `Sessão de subagente '${sessionId}' não encontrada.`, isError: true };
   }
@@ -240,6 +288,7 @@ export async function sendSubagentMessage(
   session.history.push({ role: "user", content: message });
   const mcp = extra?.mcp ?? session.mcp;
   const reasoning = extra?.reasoning ?? session.reasoning;
+  const cwd = extra?.cwd ?? session.cwd ?? process.cwd();
 
   try {
     const systemPrompt = await buildSubagentSystemPrompt(
@@ -248,7 +297,8 @@ export async function sendSubagentMessage(
       session.customPrompt,
       config.system,
       mcp?.serverInstructions(),
-      subagentMcpToolIndex(session.role, mcp)
+      subagentMcpToolIndex(session.role, mcp),
+      cwd
     );
     const res = await runSubagentExecution(
       {
@@ -260,6 +310,9 @@ export async function sendSubagentMessage(
         mcp,
         reasoning,
         signal,
+        cwd,
+        backgroundTasks,
+        subagents,
       },
       systemPrompt,
       session
@@ -273,6 +326,9 @@ export async function sendSubagentMessage(
 async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string, session: SubagentSession): Promise<string> {
   const role = session.role;
   const mcp = opts.mcp ?? session.mcp;
+  const cwd = opts.cwd ?? session.cwd ?? process.cwd();
+  const backgroundTasks = opts.backgroundTasks ?? defaultBackgroundTasks;
+  const subagents = opts.subagents ?? defaultSubagents;
   const tools = subagentTools(role, mcp);
   // Models sometimes call a tool they were not offered (e.g. one named in a prompt). Re-read:
   // mcp_activate_tool turns a deferred MCP tool into an offered one for the next step.
@@ -283,6 +339,8 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
   // Text of the step being received: dropped if the step is requested again ("retry").
   let stepTextLength = 0;
   let turnMessages: ChatMessage[] = [];
+  // Full history handed back by llm.ts when semantic compaction rewrote it during this run.
+  let doneHistory: ChatMessage[] | undefined;
   // Finished tool steps: kept if the run fails, so a follow-up knows what already happened.
   const steps: ChatMessage[] = [];
   session.running = true;
@@ -321,6 +379,9 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
             reasoning,
             mcp,
             signal: opts.signal,
+            cwd,
+            backgroundTasks,
+            subagents,
           });
         }
 
@@ -338,8 +399,8 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
           if (!isSubagentToolAllowed(role, mcpTool.name, args, mcpTool)) {
             return { result: `Subagente "${role}" é somente leitura: ${mcpTool.name} bloqueada.`, isError: true };
           }
-          const hooks = !READ_ONLY_ROLES.has(role) ? await resolveHooks(opts.config.hooks) : undefined;
-          const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd: process.cwd() };
+          const hooks = !READ_ONLY_ROLES.has(role) ? await resolveHooks(opts.config.hooks, cwd) : undefined;
+          const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd };
           if (hooks) {
             await runHook("preTool", hooks, hookCtx, opts.signal);
             if (opts.signal?.aborted) return { result: `Execução de ${mcpTool.name} cancelada pelo usuário.`, isError: true };
@@ -370,6 +431,7 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
       } else if (ev.type === "done") {
         if (ev.content) accumulatedContent = ev.content;
         turnMessages = ev.messages ?? [];
+        doneHistory = ev.history;
       } else if (ev.type === "error") {
         throw new Error(ev.message);
       }
@@ -377,7 +439,11 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
 
     // Keep the tool calls/results so follow-ups via send_subagent_message have full context,
     // and always close the turn with an assistant message (no two consecutive user messages).
-    session.history.push(...turnMessages);
+    if (doneHistory) {
+      session.history = doneHistory;
+    } else {
+      session.history.push(...turnMessages);
+    }
     const last = session.history[session.history.length - 1];
     if (!last || last.role !== "assistant" || last.toolCalls?.length) {
       session.history.push({ role: "assistant", content: accumulatedContent || "(sem saída de texto)" });
@@ -395,6 +461,6 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
   }
 }
 
-export function getSubagentSession(id: string): SubagentSession | undefined {
-  return activeSubagentSessions.get(id);
+export function getSubagentSession(id: string, registry: SubagentRegistry = defaultSubagents): SubagentSession | undefined {
+  return registry.get(id);
 }

@@ -7,9 +7,9 @@ import { ensureDir, isPathBlocked } from "./fs-util.js";
 import { runShell, describeFailure } from "./shell.js";
 import { search } from "./glob-util.js";
 import { GREP_MAX_MATCHES, searchContent } from "./grep.js";
-import { setTodos } from "./todo.js";
-import { runSubagentTask, sendSubagentMessage } from "./services/subagent.js";
-import { startBackgroundCommand, listBackgroundTasks, getBackgroundTask, killBackgroundTask } from "./services/background-tasks.js";
+import { defaultTodos } from "./todo.js";
+import { runSubagentTask, sendSubagentMessage, type SubagentRegistry } from "./services/subagent.js";
+import { defaultBackgroundTasks, type BackgroundTasks } from "./services/background-tasks.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
 import { smartEditFile } from "./services/smart-edit.js";
@@ -44,6 +44,12 @@ export interface ToolContext {
   signal?: AbortSignal;
   /** Interactive prompt provided by the interface; absent in subagents and tests. */
   askUser?: (question: string, options: string[] | undefined, signal?: AbortSignal) => Promise<string>;
+  /** Working directory of the session/subagent (default: process.cwd()). */
+  cwd?: string;
+  /** Session-scoped state: todos, background tasks and subagent sessions. */
+  todos?: import("./todo.js").TodoStore;
+  backgroundTasks?: BackgroundTasks;
+  subagents?: SubagentRegistry;
 }
 
 export interface BuiltinTool {
@@ -51,7 +57,19 @@ export interface BuiltinTool {
   description: string;
   inputSchema: Record<string, unknown>;
   destructive?: boolean;
+  /** Safe to run at the same time as other read-only tool calls (llm.ts batches them). */
+  concurrencySafe?: boolean;
   run: (args: Record<string, unknown>, ctx?: ToolContext) => Promise<ToolResult>;
+}
+
+/** Working directory of the tool call (session cwd, subagent cwd or process cwd). */
+function cwdOf(ctx?: ToolContext): string {
+  return ctx?.cwd ?? process.cwd();
+}
+
+/** Todos store of the call: the session's own, or the default one when there is no context. */
+function todoStoreOf(ctx?: ToolContext) {
+  return ctx?.todos ?? defaultTodos;
 }
 
 /** Result of a tool stopped by the turn's cancel: the turn is ending, nothing more to say. */
@@ -64,8 +82,8 @@ function missingFields(args: Record<string, unknown>, fields: string[]): string 
   return fields.filter((field) => args[field] === undefined || args[field] === null || args[field] === "").join(", ");
 }
 
-function toAbs(p: string): string {
-  return isAbsolute(p) ? resolve(p) : resolve(process.cwd(), p);
+function toAbs(p: string, cwd: string = process.cwd()): string {
+  return isAbsolute(p) ? resolve(p) : resolve(cwd, p);
 }
 
 async function isPathBlockedSafe(p: string): Promise<boolean> {
@@ -82,11 +100,11 @@ async function isPathBlockedSafe(p: string): Promise<boolean> {
   }
 }
 
-function isDangerousDeleteTarget(path: string): boolean {
+function isDangerousDeleteTarget(path: string, cwd: string = process.cwd()): boolean {
   const target = resolve(path);
   const root = parse(target).root;
   if (target.toLowerCase() === root.toLowerCase()) return true;
-  const protectedDirs = [resolve(homedir()), resolve(process.cwd())];
+  const protectedDirs = [resolve(homedir()), resolve(process.cwd()), resolve(cwd)];
   return protectedDirs.some((protectedDir) => {
     const rel = relative(target, protectedDir);
     return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
@@ -133,6 +151,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "read_file",
     description:
       "Lê um arquivo de texto. Retorna as linhas no formato 'N: texto'; o número e os dois-pontos não fazem parte do arquivo. Devolve até cerca de 28 mil caracteres por chamada e diz em que linha continuar com offset.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -142,8 +161,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["path"],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path));
+    run: async (a, ctx) => {
+      const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         const rawOffset = Number(a.offset);
@@ -162,6 +181,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "read_media",
     description:
       "Envia um arquivo local de imagem, áudio ou vídeo para você ver ou ouvir, como um print de erro ou uma gravação. Imagem: JPEG, PNG, GIF, WebP, BMP. Áudio: MP3, WAV, FLAC, M4A, OGG. Vídeo: MP4, MOV, AVI, WMV. Até 37 MB. Áudio e vídeo só funcionam na API Xiaomi MiMo. Para arquivos de texto, use read_file.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -172,7 +192,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       required: ["path"],
     },
     run: async (a, ctx) => {
-      const path = toAbs(String(a.path));
+      const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         const attachment = await loadMedia(path, {
@@ -191,6 +211,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "grep_content",
     description:
       `Busca recursiva por regex no conteúdo dos arquivos de um diretório, sem distinguir maiúsculas. Retorna arquivo, número da linha e a linha (até 300 caracteres). Para em ${GREP_MAX_MATCHES} ocorrências e avisa. Ignora pastas ocultas e de dependências, binários e arquivos acima de 2 MB.`,
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -201,7 +222,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       required: ["pattern"],
     },
     run: async (a, ctx) => {
-      const basePath = toAbs(String(a.path ?? "."));
+      const basePath = toAbs(String(a.path ?? "."), cwdOf(ctx));
       const pattern = String(a.pattern);
       const include = a.include ? String(a.include) : undefined;
 
@@ -235,12 +256,12 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["path", "content"],
     },
-    run: async (a) => {
+    run: async (a, ctx) => {
       // Otherwise a missing path becomes a file named "undefined" and missing content empties the file.
       if (typeof a.path !== "string" || !a.path || typeof a.content !== "string") {
         return { result: "Nada foi escrito: write_file exige path e content como texto.", isError: true };
       }
-      const path = toAbs(a.path);
+      const path = toAbs(a.path, cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         await ensureDir(dirname(path));
@@ -267,8 +288,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["path", "oldText", "newText"],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path));
+    run: async (a, ctx) => {
+      const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       const res = await smartEditFile({
         path,
@@ -301,8 +322,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["path", "changes"],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path));
+    run: async (a, ctx) => {
+      const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       const changes = (a.changes as { oldText: string; newText: string }[]) ?? [];
       if (!Array.isArray(changes) || changes.length === 0) {
@@ -358,7 +379,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["todos"],
     },
-    run: async (a) => {
+    run: async (a, ctx) => {
       const rawTodos = (a.todos as { content: string; status: any; priority: any }[]) ?? [];
       const formatted: TodoItem[] = rawTodos.map((t, i) => {
         let status: TodoItem["status"] = "pending";
@@ -379,7 +400,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           priority,
         };
       });
-      setTodos(formatted);
+      todoStoreOf(ctx).set(formatted);
       return { result: `Lista de To-Dos atualizada (${formatted.length} itens).`, isError: false };
     },
   },
@@ -399,6 +420,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         },
         customPrompt: { type: "string", description: "Instrução de persona personalizada quando role='custom'" },
         runInBackground: { type: "boolean", description: "Executar em background sem bloquear o agente principal" },
+        cwd: { type: "string", description: "Diretório de trabalho do subagente (ex.: o caminho de um worktree criado com enter_worktree). Padrão: o diretório da sessão" },
       },
       required: ["description", "prompt"],
     },
@@ -411,6 +433,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const role = (a.role as any) || "general";
       const customPrompt = a.customPrompt ? String(a.customPrompt) : undefined;
       const runInBackground = Boolean(a.runInBackground);
+      const baseCwd = cwdOf(ctx);
+      const subCwd = a.cwd ? toAbs(String(a.cwd), baseCwd) : baseCwd;
+      if (a.cwd && (await isPathBlockedSafe(subCwd))) {
+        return { result: `Acesso bloqueado: ${subCwd}`, isError: true };
+      }
       try {
         const result = await runSubagentTask({
           config: ctx.config,
@@ -422,6 +449,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           mcp: ctx.mcp,
           reasoning: ctx.reasoning,
           signal: ctx.signal,
+          cwd: subCwd,
+          backgroundTasks: ctx.backgroundTasks,
+          subagents: ctx.subagents,
         });
         return { result, isError: false };
       } catch (e) {
@@ -444,7 +474,13 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (!ctx?.config) return { result: "Configuração indisponível.", isError: true };
       const sessionId = String(a.sessionId);
       const message = String(a.message);
-      const res = await sendSubagentMessage(sessionId, message, ctx.config, ctx.signal, { mcp: ctx.mcp, reasoning: ctx.reasoning });
+      const res = await sendSubagentMessage(sessionId, message, ctx.config, ctx.signal, {
+        mcp: ctx.mcp,
+        reasoning: ctx.reasoning,
+        cwd: ctx.cwd,
+        backgroundTasks: ctx.backgroundTasks,
+        subagents: ctx.subagents,
+      });
       return { result: res.result, isError: res.isError };
     },
   },
@@ -463,15 +499,16 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["action"],
     },
-    run: async (a) => {
+    run: async (a, ctx) => {
       const action = String(a.action);
       const taskId = a.taskId ? String(a.taskId) : undefined;
+      const tasks = ctx?.backgroundTasks ?? defaultBackgroundTasks;
 
       if (action === "list") {
-        const tasks = listBackgroundTasks();
-        if (tasks.length === 0) return { result: "Nenhuma tarefa em background registrada.", isError: false };
+        const list = tasks.list();
+        if (list.length === 0) return { result: "Nenhuma tarefa em background registrada.", isError: false };
         // Only the start of each output: one task with megabytes would hide all the others.
-        const summary = tasks.map((task) => ({
+        const summary = list.map((task) => ({
           ...task,
           ...(task.result && task.result.length > LIST_RESULT_PREVIEW_CHARS
             ? { result: `${task.result.slice(0, LIST_RESULT_PREVIEW_CHARS)}... [saída completa com action='status']` }
@@ -482,7 +519,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
 
       if (action === "status") {
         if (!taskId) return { result: "Parâmetro 'taskId' obrigatório para ação 'status'.", isError: true };
-        const task = getBackgroundTask(taskId);
+        const task = tasks.get(taskId);
         if (!task) return { result: `Tarefa em background '${taskId}' não encontrada.`, isError: true };
         // While it runs, `result` is what the command has printed so far (its newest part).
         // The elapsed time makes each check differ: waiting on a silent build is not a loop.
@@ -498,7 +535,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
 
       if (action === "kill") {
         if (!taskId) return { result: "Parâmetro 'taskId' obrigatório para ação 'kill'.", isError: true };
-        const res = killBackgroundTask(taskId);
+        const res = tasks.kill(taskId);
         return { result: res.message, isError: !res.success };
       }
 
@@ -509,6 +546,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "repo_map",
     description:
       "Gera um mapa estrutural do repositório exibindo arquivos relevantes e suas assinaturas de funções, classes e tipos.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -519,7 +557,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const focusPath = a.focusPath ? String(a.focusPath) : undefined;
       const maxFiles = a.maxFiles ? Number(a.maxFiles) : 50;
-      const res = await generateRepoMap(process.cwd(), { focusPath, maxFiles, signal: ctx?.signal });
+      const res = await generateRepoMap(cwdOf(ctx), { focusPath, maxFiles, signal: ctx?.signal });
       if (ctx?.signal?.aborted) return cancelled("Geração do mapa");
       return { result: res.mapText, isError: false };
     },
@@ -527,6 +565,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "find_symbol",
     description: "Busca um símbolo (função, classe, interface ou variável) através de todo o código do repositório.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -538,7 +577,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const name = typeof a.symbolName === "string" ? a.symbolName.trim() : "";
       // An empty name matches every symbol of the repository.
       if (!name) return { result: "find_symbol exige symbolName com pelo menos um caractere.", isError: true };
-      const matches = await findSymbolInRepo(name, process.cwd(), ctx?.signal);
+      const matches = await findSymbolInRepo(name, cwdOf(ctx), ctx?.signal);
       if (ctx?.signal?.aborted) return cancelled("Busca de símbolo");
       if (matches.length === 0) {
         return { result: `Nenhum símbolo encontrado para '${name}'.`, isError: false };
@@ -572,7 +611,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["action"],
     },
-    run: async (a) => {
+    run: async (a, ctx) => {
+      const cwd = cwdOf(ctx);
       if (a.action === "save") {
         const missing = missingFields(a, ["name", "type", "description", "content"]);
         if (missing) return { result: `memory save exige: ${missing}`, isError: true };
@@ -583,7 +623,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
             description: String(a.description),
             content: String(a.content),
             scope: a.scope === "global" ? "global" : "project",
-          });
+          }, cwd);
           return { result: res.message, isError: false };
         } catch (e) {
           return { result: `Erro ao salvar memória: ${e instanceof Error ? e.message : String(e)}`, isError: true };
@@ -591,7 +631,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       }
       if (a.action === "recall") {
         const query = a.query ? String(a.query) : undefined;
-        const mems = await recallMemories(query, process.cwd());
+        const mems = await recallMemories(query, cwd);
         if (mems.length === 0) return { result: "Nenhuma memória encontrada.", isError: false };
         return { result: JSON.stringify(mems, null, 2), isError: false };
       }
@@ -599,7 +639,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const missing = missingFields(a, ["name"]);
         if (missing) return { result: `memory forget exige: ${missing}`, isError: true };
         const scope = a.scope === "global" || a.scope === "all" ? a.scope : "project";
-        const res = await forgetMemory(String(a.name), process.cwd(), scope);
+        const res = await forgetMemory(String(a.name), cwd, scope);
         return { result: res.message, isError: res.isError };
       }
       return { result: "action inválida. Use: save, recall ou forget.", isError: true };
@@ -616,8 +656,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["branchName"],
     },
-    run: async (a) => {
-      const res = await enterWorktree(String(a.branchName), process.cwd());
+    run: async (a, ctx) => {
+      const res = await enterWorktree(String(a.branchName), cwdOf(ctx));
       return { result: res.result, isError: res.isError };
     },
   },
@@ -637,20 +677,21 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["worktreePath"],
     },
-    run: async (a) => {
-      const res = await exitWorktree(String(a.worktreePath), Boolean(a.force), process.cwd(), Boolean(a.deleteBranch));
+    run: async (a, ctx) => {
+      const res = await exitWorktree(String(a.worktreePath), Boolean(a.force), cwdOf(ctx), Boolean(a.deleteBranch));
       return { result: res.result, isError: res.isError };
     },
   },
   {
     name: "list_worktrees",
     description: "Lista todos os Git Worktrees ativos no repositório.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {},
     },
-    run: async () => {
-      const trees = await listWorktrees(process.cwd());
+    run: async (_a, ctx) => {
+      const trees = await listWorktrees(cwdOf(ctx));
       if (trees.length === 0) {
         return { result: "Nenhum worktree ativo encontrado.", isError: false };
       }
@@ -696,6 +737,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "read_logs",
     description:
       "Lê as últimas linhas do log do agente. Permite filtrar por nível de log ('error', 'warn', 'info', 'tool') ou termo de busca para diagnosticar problemas rapidamente.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -717,13 +759,14 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "list_directory",
     description: "Lista arquivos e pastas de um diretório.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: { path: { type: "string", description: "Diretório (padrão: cwd)" } },
       required: [],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path ?? "."));
+    run: async (a, ctx) => {
+      const path = toAbs(String(a.path ?? "."), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         const entries = await readdir(path, { withFileTypes: true });
@@ -742,8 +785,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       properties: { path: { type: "string" } },
       required: ["path"],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path));
+    run: async (a, ctx) => {
+      const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         await ensureDir(path);
@@ -761,9 +804,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       properties: { source: { type: "string" }, destination: { type: "string" } },
       required: ["source", "destination"],
     },
-    run: async (a) => {
-      const src = toAbs(String(a.source));
-      const dst = toAbs(String(a.destination));
+    run: async (a, ctx) => {
+      const cwd = cwdOf(ctx);
+      const src = toAbs(String(a.source), cwd);
+      const dst = toAbs(String(a.destination), cwd);
       if (await isPathBlockedSafe(src) || await isPathBlockedSafe(dst)) return { result: `Acesso bloqueado`, isError: true };
       try {
         await ensureDir(dirname(dst));
@@ -778,13 +822,14 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "file_info",
     description: "Retorna metadados de um arquivo/diretório (tamanho, datas, tipo).",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: { path: { type: "string" } },
       required: ["path"],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path));
+    run: async (a, ctx) => {
+      const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         const s = await stat(path);
@@ -810,6 +855,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "search_files",
     description: "Busca arquivos por padrão glob (ex: '**/*.ts', '**/*.{ts,tsx}'). Retorna caminhos absolutos.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -820,7 +866,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       required: ["path", "pattern"],
     },
     run: async (a, ctx) => {
-      const path = toAbs(String(a.path));
+      const path = toAbs(String(a.path), cwdOf(ctx));
       const includeHidden = Boolean(a.includeHidden);
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
@@ -851,10 +897,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["path"],
     },
-    run: async (a) => {
-      const path = toAbs(String(a.path));
+    run: async (a, ctx) => {
+      const cwd = cwdOf(ctx);
+      const path = toAbs(String(a.path), cwd);
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
-      if (isDangerousDeleteTarget(path)) {
+      if (isDangerousDeleteTarget(path, cwd)) {
         return { result: `Exclusão bloqueada para caminho crítico: ${path}`, isError: true };
       }
       const recursive = Boolean(a.recursive);
@@ -883,6 +930,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "web_fetch",
     description:
       "Busca o conteúdo de uma página web via HTTP/HTTPS e o converte automaticamente em Markdown limpo e legível. Não requer servidores MCP externos.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -904,6 +952,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "web_search",
     description: "Pesquisa na web por um termo ou dúvida e retorna uma lista de resultados com títulos, URLs e trechos (snippets).",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -954,7 +1003,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       },
       required: ["action"],
     },
-    run: async (a) => {
+    run: async (a, ctx) => {
+      const cwd = cwdOf(ctx);
       if (a.action === "create") {
         const missing = missingFields(a, ["id", "title", "type", "content", "summary"]);
         if (missing) return { result: `artifact create exige: ${missing}`, isError: true };
@@ -966,6 +1016,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
             content: String(a.content),
             summary: String(a.summary ?? ""),
             scope: a.scope === "global" ? "global" : "project",
+            cwd,
           });
           return { result: res.message, isError: false };
         } catch (e) {
@@ -975,12 +1026,12 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (a.action === "read") {
         const missing = missingFields(a, ["id"]);
         if (missing) return { result: `artifact read exige: ${missing}`, isError: true };
-        const res = await readArtifact(String(a.id));
+        const res = await readArtifact(String(a.id), cwd);
         if (!res) return { result: `Artefato '${a.id}' não encontrado.`, isError: true };
         return { result: await processToolOutput(res.content), isError: false };
       }
       if (a.action === "list") {
-        const list = await listArtifacts();
+        const list = await listArtifacts(cwd);
         if (list.length === 0) return { result: "Nenhum artefato encontrado.", isError: false };
         return { result: JSON.stringify(list, null, 2), isError: false };
       }
@@ -988,7 +1039,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const missing = missingFields(a, ["id"]);
         if (missing) return { result: `artifact delete exige: ${missing}`, isError: true };
         const scope = a.scope === "global" || a.scope === "all" ? a.scope : "project";
-        const res = await deleteArtifact(String(a.id), process.cwd(), scope);
+        const res = await deleteArtifact(String(a.id), cwd, scope);
         return { result: res.message, isError: !res.success };
       }
       return { result: "action inválida. Use: create, read, list ou delete.", isError: true };
@@ -997,15 +1048,17 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "show_hooks",
     description: "Exibe a configuração atual de hooks ativados no workspace ou no ambiente global.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {},
     },
     run: async (_, ctx) => {
-      const cfg = await resolveHooks(ctx?.config?.hooks);
-      const ignored = await ignoredRepoHooksFile();
+      const cwd = cwdOf(ctx);
+      const cfg = await resolveHooks(ctx?.config?.hooks, cwd);
+      const ignored = await ignoredRepoHooksFile(cwd);
       const note = ignored
-        ? `\n\nAviso: ${ignored} fica dentro do repositório e não roda (um projeto clonado poderia executar comandos assim). Para usar esses hooks, mova o arquivo para ${workspaceHooksFile()}.`
+        ? `\n\nAviso: ${ignored} fica dentro do repositório e não roda (um projeto clonado poderia executar comandos assim). Para usar esses hooks, mova o arquivo para ${workspaceHooksFile(cwd)}.`
         : "";
       if (!cfg || Object.keys(cfg).length === 0) {
         return { result: `Nenhum hook configurado em ~/.siliconflower/workspaces/<workspace-id>/hooks.json ou ~/.siliconflower/hooks.json.${note}`, isError: false };
@@ -1017,6 +1070,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "mcp_list_resources",
     description:
       "Lista os recursos MCP (resources) dos servidores conectados, como `anvil://skills/*`. Somente leitura. Use mcp_read_resource para ler um deles.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -1048,6 +1102,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "mcp_read_resource",
     description:
       "Lê um recurso MCP pelo URI (ex.: `anvil://skills/rust`) e retorna o texto ou anexa imagens. Informe `server` quando o URI existir em mais de um servidor.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -1072,6 +1127,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     name: "mcp_describe_tool",
     description:
       "Mostra a descrição e o schema completo de uma ferramenta MCP adiada (carregamento sob demanda). Chame antes de usar uma ferramenta que aparece só no índice compacto do prompt; para ativá-la, use mcp_activate_tool.",
+    concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
@@ -1157,17 +1213,19 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const cmd = String(a.command ?? "").trim();
       if (!cmd) return { result: "Nenhum comando fornecido.", isError: true };
-      const workDir = a.cwd ? toAbs(String(a.cwd)) : process.cwd();
+      const baseCwd = cwdOf(ctx);
+      const workDir = a.cwd ? toAbs(String(a.cwd), baseCwd) : baseCwd;
+      if (await isPathBlockedSafe(workDir)) return { result: `Acesso bloqueado: ${workDir}`, isError: true };
 
       // config.json first, then hooks.json (workspace -> global; never one inside the
       // repository, see core/hooks.ts).
-      const hooks = await resolveHooks(ctx?.config?.hooks);
+      const hooks = await resolveHooks(ctx?.config?.hooks, baseCwd);
       if (hooks) await runHook("onCommand", hooks, { command: cmd, cwd: workDir }, ctx?.signal);
       // Cancelled while the hook ran: a background command would otherwise still start.
       if (ctx?.signal?.aborted) return cancelled("Execução do comando");
 
       if (a.runInBackground) {
-        const taskId = startBackgroundCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000);
+        const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000);
         return {
           result: `Comando iniciado em background! [Task ID: ${taskId}]\nComando: ${cmd}\nUse 'manage_background_task' com action='status' e taskId='${taskId}' para verificar resultados.`,
           isError: false,
@@ -1202,6 +1260,7 @@ export function builtinToolsAsMcp(): McpTool[] {
     name: t.name,
     description: t.description,
     inputSchema: t.inputSchema,
+    ...(t.concurrencySafe ? { concurrencySafe: true } : {}),
   }));
 }
 
@@ -1217,14 +1276,15 @@ export async function runBuiltin(
   const tool = BUILTIN_TOOLS.find((t) => t.name === name);
   if (!tool) return { result: `ferramenta nativa desconhecida: ${name}`, isError: true };
 
+  const cwd = cwdOf(ctx);
   const filePath = typeof args.path === "string"
-    ? toAbs(args.path)
+    ? toAbs(args.path, cwd)
     : typeof args.destination === "string"
-      ? toAbs(args.destination)
+      ? toAbs(args.destination, cwd)
       : undefined;
-  const hookCtx = { toolName: name, toolArgs: args, cwd: process.cwd(), filePath };
+  const hookCtx = { toolName: name, toolArgs: args, cwd, filePath };
   // Tool hooks are off in the "plano" mode. Without a config (tests, internal calls) there are none.
-  const hooks = ctx?.config && ctx.mode !== "plano" ? await resolveHooks(ctx.config.hooks) : undefined;
+  const hooks = ctx?.config && ctx.mode !== "plano" ? await resolveHooks(ctx.config.hooks, cwd) : undefined;
   // Hooks get the turn's signal: cancelling stops a hook that is still running.
   const turnSignal = ctx?.signal;
 
