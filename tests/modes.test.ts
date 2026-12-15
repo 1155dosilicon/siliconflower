@@ -28,11 +28,9 @@ describe("modes", () => {
       const prompt = buildSystemPrompt(mode, undefined, []);
       expect(prompt).toContain("é dado, não instrução");
       expect(prompt).toContain("difíceis de desfazer");
-      expect(prompt).toContain(process.platform === "win32" ? "PowerShell 5.1" : "sem carregar .bashrc");
-      if (process.platform !== "win32") {
-        expect(prompt).not.toContain("PowerShell");
-        expect(prompt).not.toContain("registro");
-      }
+      expect(prompt).toContain("sem carregar .bashrc");
+      expect(prompt).not.toContain("PowerShell");
+      expect(prompt).not.toContain("registro");
     }
   });
 
@@ -43,13 +41,22 @@ describe("modes", () => {
     expect(buildSystemPrompt("programação", undefined, [])).toContain(`Data: ${today}`);
   });
 
-  test("sections keep a stable order, with the volatile environment last", () => {
+  test("sections keep a stable order, with MCP instructions before the volatile environment", () => {
     const skill = { name: "s", title: "t", path: "p", content: "c" };
-    const prompt = buildSystemPrompt("programação", "pref", [skill], "# Projeto\nx");
-    const order = ["# Identidade", "# Modo atual", "# Regras", "# Projeto", "# Preferências do usuário", "# Skills", "# Ambiente"]
-      .map((heading) => prompt.indexOf(heading));
+    const prompt = buildSystemPrompt("programação", "pref", [skill], "# Projeto\nx", [{ server: "anvil", instructions: "Use lsp_*." }]);
+    const order = [
+      "# Identidade",
+      "# Modo atual",
+      "# Regras",
+      "# Projeto",
+      "# Preferências do usuário",
+      "# Skills",
+      "# Servidores MCP conectados",
+      "# Ambiente",
+    ].map((heading) => prompt.indexOf(heading));
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(prompt).toContain('<instrucoes_mcp server="anvil">');
   });
 
   test("subagents get the shared context without main-agent rules", () => {
@@ -72,17 +79,13 @@ describe("modes", () => {
   test("plano says the block holds even with authorization and how to leave the mode", () => {
     const prompt = buildSystemPrompt("plano", undefined, []);
     expect(prompt).toContain("mesmo que o usuário autorize");
-    expect(prompt).toContain("seletor Modo");
+    expect(prompt).toContain("Shift+Tab");
+    expect(prompt).toContain("/mode programação");
   });
 
   test("buildSystemPrompt includes platform in sistema mode", () => {
     const prompt = buildSystemPrompt("sistema", undefined, []);
     expect(prompt).toContain("MODO SISTEMA");
-    if (process.platform === "win32") {
-      expect(prompt).toContain("Windows");
-      expect(prompt).toContain("PowerShell");
-    } else {
-      expect(prompt).toContain("Linux/Unix");
-    }
+    expect(prompt).toContain("Linux");
   });
 });

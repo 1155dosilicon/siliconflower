@@ -1,35 +1,29 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, readdirSync, renameSync, statSync, cpSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, readdirSync, renameSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * Build script: produces a standalone siliconflower binary via `bun build --compile`.
+ * Build script: produces a standalone Linux x86_64 siliconflower binary via `bun build --compile`.
  *
  * Usage:
- *   bun run build                # -> dist/siliconflower[.exe] for the current platform
- *
- * Notes:
- *  - `bun build --compile` embeds the Bun runtime + all JS into a single binary.
+ *   bun run build                # -> dist/siliconflower
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = here;
 const outDir = join(root, "dist");
 
-/** Only Windows and Linux on x86_64 are supported: anything else stops here with the reason. */
-function resolveBunTarget(): { target: string; binName: string; binExt: string } {
+/** Only Linux on x86_64 is supported. */
+function resolveBunTarget(): { target: "bun-linux-x64"; finalBin: string } {
   const { platform, arch } = process;
-  if (arch !== "x64" || (platform !== "win32" && platform !== "linux")) {
-    console.error(`[erro] O Siliconflower só é compilado para Windows e Linux em x86_64 (esta máquina: ${platform} ${arch}).`);
+  if (arch !== "x64" || platform !== "linux") {
+    console.error(`[erro] O Siliconflower só é compilado para Linux em x86_64 (esta máquina: ${platform} ${arch}).`);
     process.exit(1);
   }
-  return platform === "win32"
-    ? { target: "bun-windows-x64", binName: "siliconflower", binExt: ".exe" }
-    : { target: "bun-linux-x64", binName: "siliconflower", binExt: "" };
+  return { target: "bun-linux-x64", finalBin: "siliconflower" };
 }
 
-const { target: bunTarget, binName, binExt } = resolveBunTarget();
-const finalBin = `${binName}${binExt}`;
+const { target: bunTarget, finalBin } = resolveBunTarget();
 
 const STAINLESS_SHIMS = `
 export const auto = false;
@@ -101,40 +95,14 @@ const shimPlugin = {
   },
 };
 
-// Clean previous output
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
-
-// Skills are embedded in the binary via EMBEDDED_SKILLS in skills.ts
-// No need to copy skills/ directory to dist/
-
-const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string };
-const rawVersion = (pkg.version ?? "0.0.0").split("-")[0] ?? "0.0.0";
-const verParts = rawVersion.split(".").map((n) => Number.parseInt(n, 10) || 0);
-while (verParts.length < 4) verParts.push(0);
-const winVersion = verParts.slice(0, 4).join(".");
-const winIcon = join(root, "desktop", "resources", "icon.ico");
-
-const compileOption: Bun.BuildConfig["compile"] =
-  process.platform === "win32"
-    ? {
-        target: "bun-windows-x64",
-        windows: {
-          ...(existsSync(winIcon) ? { icon: winIcon } : {}),
-          title: "Siliconflower",
-          publisher: "1155dosilicon",
-          version: winVersion,
-          description: "Siliconflower - Agente de IA para Windows e Linux",
-          copyright: "Copyright (c) 1155dosilicon",
-        },
-      }
-    : true;
 
 const result = await Bun.build({
   entrypoints: [join(root, "src", "index.tsx")],
   outdir: outDir,
-  compile: compileOption,
-  target: bunTarget as "bun-windows-x64",
+  compile: true,
+  target: bunTarget,
   minify: {
     whitespace: true,
     syntax: true,
@@ -150,10 +118,8 @@ if (!result.success) {
   process.exit(1);
 }
 
-// `bun build --compile` names the binary after the entrypoint (e.g. `src.exe`
-// for `src/index.tsx`). We rename it to the canonical `siliconflower[.exe]`.
 const produced = readdirSync(outDir)
-  .filter((f) => (binExt ? f.endsWith(binExt) : !f.includes(".")) || f === finalBin)
+  .filter((f) => !f.includes(".") || f === finalBin)
   .map((f) => {
     const p = join(outDir, f);
     return { f, p, size: statSync(p).size };

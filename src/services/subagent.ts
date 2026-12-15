@@ -3,7 +3,10 @@ import { buildSubagentPrompt } from "../modes.js";
 import { builtinToolsAsMcp, runBuiltin, isBuiltin } from "../tools.js";
 import { SKILL_TOOL, loadSkills, readSkillContent } from "../skills.js";
 import { hasReadOnlyUse, isToolAllowedInMode } from "../tool-policy.js";
-import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../types.js";
+import { resolveHooks, runHook } from "../core/hooks.js";
+import { reasoningOptions } from "../reasoning.js";
+import type { McpManager, McpServerInstructions } from "../mcp.js";
+import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../types.js";
 import { registerBackgroundTask, settleBackgroundTask } from "./background-tasks.js";
 import { buildMemorySystemPrompt } from "./memory.js";
 import { log } from "../logger.js";
@@ -17,6 +20,8 @@ export interface SubagentOptions {
   role?: SubagentRole;
   customPrompt?: string;
   runInBackground?: boolean;
+  mcp?: McpManager | null;
+  reasoning?: ReasoningLevel;
   signal?: AbortSignal;
 }
 
@@ -27,6 +32,8 @@ export interface SubagentSession {
   history: ChatMessage[];
   createdAt: string;
   customPrompt?: string;
+  mcp?: McpManager | null;
+  reasoning?: ReasoningLevel;
   /** A run in progress: a second one at the same time would mix up the history. */
   running?: boolean;
 }
@@ -89,26 +96,44 @@ Resposta final: resumo completo dos resultados obtidos.`;
   }
 }
 
+/** Picks a sensible reasoning level for a subagent instead of forcing "none". */
+export function resolveSubagentReasoning(
+  role: SubagentRole,
+  baseURL: string,
+  inherited: ReasoningLevel
+): ReasoningLevel {
+  const available = reasoningOptions(baseURL);
+  if (inherited === "none") return "none";
+  if (role === "research" && available.includes("low")) return "low";
+  return available.includes(inherited) ? inherited : available[available.length - 1] ?? "none";
+}
+
 /** Rebuilt on every run, so a follow-up message sees the current instructions and memories. */
 export async function buildSubagentSystemPrompt(
   role: SubagentRole,
   description: string,
   customPrompt: string | undefined,
-  userSystem: string | undefined
+  userSystem: string | undefined,
+  mcpInstructions?: McpServerInstructions[]
 ): Promise<string> {
   const [skills, memoryPrompt] = await Promise.all([
     loadSkills().catch(() => []),
     buildMemorySystemPrompt(process.cwd()).catch(() => ""),
   ]);
-  return buildSubagentPrompt(getRolePrompt(role, description, customPrompt), userSystem, skills, memoryPrompt);
+  return buildSubagentPrompt(getRolePrompt(role, description, customPrompt), userSystem, skills, memoryPrompt, mcpInstructions);
 }
 
-export function isSubagentToolAllowed(role: SubagentRole, name: string, args: Record<string, unknown> = {}): boolean {
-  return !READ_ONLY_ROLES.has(role) || isToolAllowedInMode("plano", name, args);
+export function isSubagentToolAllowed(
+  role: SubagentRole,
+  name: string,
+  args: Record<string, unknown> = {},
+  tool?: Pick<McpTool, "server" | "annotations">
+): boolean {
+  return !READ_ONLY_ROLES.has(role) || isToolAllowedInMode("plano", name, args, tool);
 }
 
-/** Tools offered to a subagent: never MAIN_AGENT_ONLY, and read-only roles lose the rest. */
-export function subagentTools(role: SubagentRole): McpTool[] {
+/** Tools offered to a subagent: never MAIN_AGENT_ONLY, inherits MCP, and read-only roles lose write tools. */
+export function subagentTools(role: SubagentRole, mcp?: McpManager | null): McpTool[] {
   const tools: McpTool[] = [
     ...builtinToolsAsMcp().filter((t) => !MAIN_AGENT_ONLY.has(t.name)),
     {
@@ -117,8 +142,9 @@ export function subagentTools(role: SubagentRole): McpTool[] {
       description: SKILL_TOOL.description,
       inputSchema: SKILL_TOOL.inputSchema,
     },
+    ...(mcp ? mcp.allTools() : []),
   ];
-  return READ_ONLY_ROLES.has(role) ? tools.filter((t) => hasReadOnlyUse(t.name)) : tools;
+  return READ_ONLY_ROLES.has(role) ? tools.filter((t) => hasReadOnlyUse(t.name, t)) : tools;
 }
 
 /**
@@ -126,7 +152,13 @@ export function subagentTools(role: SubagentRole): McpTool[] {
  */
 export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
   const role = opts.role || "general";
-  const systemPrompt = await buildSubagentSystemPrompt(role, opts.description, opts.customPrompt, opts.config.system);
+  const systemPrompt = await buildSubagentSystemPrompt(
+    role,
+    opts.description,
+    opts.customPrompt,
+    opts.config.system,
+    opts.mcp?.serverInstructions()
+  );
   const sessionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
   const session: SubagentSession = {
@@ -136,6 +168,8 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     history: [{ role: "user", content: opts.prompt }],
     createdAt: new Date().toISOString(),
     customPrompt: opts.customPrompt,
+    mcp: opts.mcp,
+    reasoning: opts.reasoning,
   };
 
   activeSubagentSessions.set(sessionId, session);
@@ -178,7 +212,8 @@ export async function sendSubagentMessage(
   sessionId: string,
   message: string,
   config: AppConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extra?: { mcp?: McpManager | null; reasoning?: ReasoningLevel }
 ): Promise<{ result: string; isError: boolean }> {
   const session = activeSubagentSessions.get(sessionId);
   if (!session) {
@@ -192,9 +227,17 @@ export async function sendSubagentMessage(
   }
 
   session.history.push({ role: "user", content: message });
+  const mcp = extra?.mcp ?? session.mcp;
+  const reasoning = extra?.reasoning ?? session.reasoning;
 
   try {
-    const systemPrompt = await buildSubagentSystemPrompt(session.role, session.description, session.customPrompt, config.system);
+    const systemPrompt = await buildSubagentSystemPrompt(
+      session.role,
+      session.description,
+      session.customPrompt,
+      config.system,
+      mcp?.serverInstructions()
+    );
     const res = await runSubagentExecution(
       {
         config,
@@ -202,6 +245,8 @@ export async function sendSubagentMessage(
         prompt: message,
         role: session.role,
         customPrompt: session.customPrompt,
+        mcp,
+        reasoning,
         signal,
       },
       systemPrompt,
@@ -215,9 +260,11 @@ export async function sendSubagentMessage(
 
 async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string, session: SubagentSession): Promise<string> {
   const role = session.role;
-  const tools = subagentTools(role);
+  const mcp = opts.mcp ?? session.mcp;
+  const tools = subagentTools(role, mcp);
   // Models sometimes call a tool they were not offered (e.g. one named in a prompt).
   const offered = new Set(tools.map((t) => t.name));
+  const reasoning = resolveSubagentReasoning(role, opts.config.baseURL, opts.reasoning ?? opts.config.reasoning);
 
   let accumulatedContent = "";
   // Text of the step being received: dropped if the step is requested again ("retry").
@@ -228,23 +275,16 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
   session.running = true;
 
   try {
-    await log("info", `[Subagente iniciado] [${opts.role || "general"}] ${opts.description}`);
+    await log("info", `[Subagente iniciado] [${opts.role || "general"}] ${opts.description} (reasoning=${reasoning}, tools=${tools.length})`);
 
     const gen = streamChat({
       config: { ...opts.config, system: systemPrompt },
       messages: session.history,
       tools,
-      reasoning: "none",
+      reasoning,
       signal: opts.signal,
       executeTool: async (name, args) => {
-        if (!offered.has(name)) {
-          return { result: `Ferramenta ${name} não disponível no subagente`, isError: true };
-        }
-        // Actions such as memory "save" stay in the schema list, so the check is needed here too.
-        if (!isSubagentToolAllowed(role, name, args)) {
-          return { result: `Subagente "${role}" é somente leitura: ${name} bloqueada com esses argumentos.`, isError: true };
-        }
-        if (name === SKILL_TOOL.name) {
+        if (name === SKILL_TOOL.name && offered.has(name)) {
           try {
             const content = await readSkillContent(String(args.name ?? ""));
             return { result: content, isError: false };
@@ -253,9 +293,43 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
           }
         }
         if (isBuiltin(name)) {
+          if (!offered.has(name)) {
+            return { result: `Ferramenta ${name} não disponível no subagente`, isError: true };
+          }
+          // Actions such as memory "save" stay in the schema list, so the check is needed here too.
+          if (!isSubagentToolAllowed(role, name, args)) {
+            return { result: `Subagente "${role}" é somente leitura: ${name} bloqueada com esses argumentos.`, isError: true };
+          }
           // Propagate cancellation so Ctrl+C / kill also stops the subagent's commands.
-          return runBuiltin(name, args, { config: opts.config, signal: opts.signal });
+          return runBuiltin(name, args, {
+            config: opts.config,
+            mode: READ_ONLY_ROLES.has(role) ? "plano" : "programação",
+            reasoning,
+            mcp,
+            signal: opts.signal,
+          });
         }
+
+        const mcpTool = mcp?.resolveTool(name);
+        if (mcp && mcpTool) {
+          if (!offered.has(mcpTool.name) || !isSubagentToolAllowed(role, mcpTool.name, args, mcpTool)) {
+            return { result: `Subagente "${role}" é somente leitura: ${mcpTool.name} bloqueada.`, isError: true };
+          }
+          const hooks = !READ_ONLY_ROLES.has(role) ? await resolveHooks(opts.config.hooks) : undefined;
+          const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd: process.cwd() };
+          if (hooks) {
+            await runHook("preTool", hooks, hookCtx, opts.signal);
+            if (opts.signal?.aborted) return { result: `Execução de ${mcpTool.name} cancelada pelo usuário.`, isError: true };
+          }
+          try {
+            return await mcp.callTool(mcpTool.name, args, { signal: opts.signal });
+          } catch (e) {
+            return { result: String(e), isError: true };
+          } finally {
+            if (hooks) await runHook("postTool", hooks, hookCtx, opts.signal);
+          }
+        }
+
         return { result: `Ferramenta ${name} não disponível no subagente`, isError: true };
       },
     });

@@ -66,6 +66,6 @@ describe("changelog check", () => {
     expect(checkChanges(["src/llm.ts", "CHANGELOG.md"], false).ok).toBe(true);
     expect(checkChanges(["src/llm.ts"], true).ok).toBe(true);
     expect(checkChanges(["tests/llm.test.ts", "README.md"], false).ok).toBe(true);
-    expect(checkChanges(["desktop/src/main.ts"], false).ok).toBe(false);
+    expect(checkChanges(["scripts/release.ts"], false).ok).toBe(false);
   });
 });

@@ -1,50 +1,5 @@
-import { spawn, execFile, type ChildProcess } from "node:child_process";
-import { getDefaultShell, isWindows } from "./platform.js";
-
-/**
- * Prefix that forces PowerShell 5.1 to emit UTF-8 (the console default is the OEM
- * codepage, e.g. CP850, which corrupts accented characters when decoded as UTF-8).
- */
-const UTF8_PREFIX =
-  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n";
-
-// -EncodedCommand avoids every quoting pitfall of the Windows command line, but the
-// whole command line is limited to 32767 chars; fall back to -Command for huge scripts.
-const MAX_ENCODED_COMMAND_CHARS = 30_000;
-
-export function powershellArgs(command: string): string[] {
-  const script = UTF8_PREFIX + command;
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
-  const base = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"];
-  return encoded.length <= MAX_ENCODED_COMMAND_CHARS
-    ? [...base, "-EncodedCommand", encoded]
-    : [...base, "-Command", script];
-}
-
-/**
- * PowerShell 5.1 serializes stderr as CLIXML when started with -EncodedCommand and
- * redirected streams. Converts it back to plain text (error records only; progress dropped).
- */
-export function decodeClixml(stderr: string): string {
-  const marker = "#< CLIXML";
-  const idx = stderr.indexOf(marker);
-  if (idx === -1) return stderr;
-  const before = stderr.slice(0, idx);
-  const xml = stderr.slice(idx + marker.length);
-  const parts: string[] = [];
-  for (const m of xml.matchAll(/<S S="(?:Error|Warning|Verbose|Debug|Information)">([\s\S]*?)<\/S>/g)) {
-    parts.push(
-      m[1]
-        .replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'")
-        .replace(/&amp;/g, "&")
-    );
-  }
-  return (before + parts.join("")).trim();
-}
+import { spawn, type ChildProcess } from "node:child_process";
+import { getDefaultShell } from "./platform.js";
 
 const KILL_GRACE_MS = 2000;
 const KILL_POLL_MS = 50;
@@ -59,26 +14,13 @@ function processGroupAlive(pid: number): boolean {
 }
 
 /**
- * Kills a process and all of its descendants. The tree must be killed before the parent
- * dies, otherwise the children are orphaned and keep running. Resolves when the tree is
- * gone: await it if this process is about to exit.
- * - Windows: `taskkill /T /F`.
- * - Unix: the shell is spawned as a process-group leader (`detached`), so signalling the
- *   negative PID reaches every descendant; SIGKILL follows if the group outlives SIGTERM.
- *   The shell having exited says nothing about the group: `sleep 99 &` outlives it.
+ * Kills a process and all of its descendants. The shell is spawned as a process-group leader
+ * (`detached: true`), so signalling the negative PID reaches every descendant; SIGKILL follows
+ * if the group outlives SIGTERM. Resolves when the group is gone.
  */
 export function killProcessTree(child: ChildProcess): Promise<void> {
   const pid = child.pid;
   if (!pid) return Promise.resolve();
-  if (isWindows()) {
-    if (child.exitCode !== null) return Promise.resolve();
-    return new Promise((resolve) => {
-      execFile("taskkill.exe", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {
-        try { child.kill(); } catch { /* already gone */ }
-        resolve();
-      });
-    });
-  }
   const signalGroup = (sig: NodeJS.Signals) => {
     try {
       process.kill(-pid, sig);
@@ -106,14 +48,13 @@ export const SECRET_ENV_NAMES = ["SILICONFLOWER_API_KEY"] as const;
 
 /**
  * Copy of `env` without siliconflower's own secrets, so a command run by the model (or a hook,
- * or an MCP server) cannot print the API key with `echo $SILICONFLOWER_API_KEY`. Case-insensitive
- * because Windows environment names are.
+ * or an MCP server) cannot print the API key with `echo $SILICONFLOWER_API_KEY`.
  */
 export function withoutSecrets(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const secret = new Set<string>(SECRET_ENV_NAMES.map((n) => n.toUpperCase()));
+  const secret = new Set<string>(SECRET_ENV_NAMES);
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
-    if (!secret.has(k.toUpperCase())) out[k] = v;
+    if (!secret.has(k)) out[k] = v;
   }
   return out;
 }
@@ -136,39 +77,29 @@ export interface ShellResult {
 }
 
 /**
- * Arguments for the Unix shell. `-c` runs non-interactively and without a login, so
- * rc/profile files (`.bashrc`, `.zshrc`, `.profile`) are not loaded — the Unix
- * counterpart of PowerShell's `-NoProfile`.
+ * Arguments for the Linux shell. `-c` runs non-interactively and without a login, so
+ * rc/profile files (`.bashrc`, `.zshrc`, `.profile`) are not loaded.
  */
 export function unixShellArgs(command: string): string[] {
   return ["-c", command];
 }
 
 /**
- * Runs a command in the platform shell (PowerShell on Windows with UTF-8 output and no
- * profile; `$SHELL -c` on Unix) and kills the whole process tree on timeout/abort.
- * Returns the child for external control.
+ * Runs a command in `$SHELL -c` and kills the whole process tree on timeout/abort.
+ * Returns the child handle for external control.
  */
 export function startShell(
   command: string,
   opts: ShellOptions = {}
 ): { child: ChildProcess; done: Promise<ShellResult> } {
   const maxBuffer = opts.maxBuffer ?? 10 * 1024 * 1024;
-  const win = isWindows();
-  const child = win
-    ? spawn("powershell.exe", powershellArgs(command), {
-        cwd: opts.cwd,
-        env: withoutSecrets(opts.env ?? process.env),
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      })
-    : spawn(getDefaultShell(), unixShellArgs(command), {
-        cwd: opts.cwd,
-        env: withoutSecrets(opts.env ?? process.env),
-        // New process group so killProcessTree can signal every descendant.
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+  const child = spawn(getDefaultShell(), unixShellArgs(command), {
+    cwd: opts.cwd,
+    env: withoutSecrets(opts.env ?? process.env),
+    // New process group so killProcessTree can signal every descendant.
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 
   const done = new Promise<ShellResult>((resolve) => {
     const out: Buffer[] = [];
@@ -203,16 +134,9 @@ export function startShell(
       settled = true;
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      const rawErr = Buffer.concat(err).toString("utf8").replace(/^\uFEFF/, "");
       resolve({
         stdout: Buffer.concat(out).toString("utf8").replace(/^\uFEFF/, ""),
-        // PowerShell echoes the failing script in error records; hide our encoding prefix.
-        stderr: win
-          ? decodeClixml(rawErr)
-              .split(/\r?\n/)
-              .filter((line) => line !== UTF8_PREFIX.trim())
-              .join("\n")
-          : rawErr,
+        stderr: Buffer.concat(err).toString("utf8").replace(/^\uFEFF/, ""),
         exitCode,
         timedOut,
         aborted,

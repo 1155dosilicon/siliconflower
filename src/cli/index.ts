@@ -1,0 +1,306 @@
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { renderLogo } from "../ascii.js";
+import { getWorkspaceDataDir } from "../fs-util.js";
+import { log } from "../logger.js";
+import { killAllBackgroundTasks } from "../services/background-tasks.js";
+import { ConversationStore } from "../services/conversations.js";
+import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
+import type { AppConfig } from "../types.js";
+import { createStyler, divider, formatStatusBar } from "./ansi.js";
+import { handleSlashCommand } from "./commands.js";
+import { StreamingMarkdownRenderer } from "./markdown.js";
+import { readPrompt } from "./prompt.js";
+
+export interface StartCliOptions {
+  continueLatest?: boolean;
+  resumeId?: string;
+}
+
+const TOOL_ARGS_PREVIEW_CHARS = 120;
+const THINKING_PREVIEW_CHARS = 180;
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+async function askInlineQuestion(question: SessionQuestion, styler = createStyler()): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const abort = new AbortController();
+  rl.on("SIGINT", () => abort.abort());
+  try {
+    process.stdout.write(`\n${styler.bold(styler.yellow("?"))} ${question.question}\n`);
+    question.options?.forEach((option, i) => {
+      process.stdout.write(`  ${styler.cyan(`${i + 1}.`)} ${option}\n`);
+    });
+    for (;;) {
+      const answer = (await rl.question(`${styler.magenta(">")} `, { signal: abort.signal })).trim();
+      if (answer) return answer;
+    }
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Starts the interactive terminal CLI (Linux, pure ANSI, continuous scrollback).
+ */
+export async function startCli(
+  config: AppConfig,
+  overrides: SessionOverrides = {},
+  options: StartCliOptions = {}
+): Promise<void> {
+  const out = process.stdout;
+  const s = createStyler(Boolean(out.isTTY));
+  const store = new ConversationStore(join(getWorkspaceDataDir(process.cwd()), "sessions"));
+  const session = new AgentSession(config, overrides, { store, interactive: true });
+  const history: string[] = [];
+
+  const printBanner = () => {
+    const logo = renderLogo(out.columns ?? 120);
+    out.write(`${s.bold(s.brightMagenta(logo.art))}\n`);
+    out.write(`${divider(out.columns ?? 80, s)}\n`);
+  };
+
+  const clearScreen = () => {
+    out.write("\x1b[2J\x1b[H");
+    printBanner();
+  };
+
+  printBanner();
+
+  if (options.resumeId) {
+    await session.loadConversations();
+    if (!(await session.resumeConversation(options.resumeId))) {
+      out.write(s.red(`Conversa "${options.resumeId}" não encontrada neste projeto.\n`));
+    } else {
+      out.write(s.gray(`Conversa ${options.resumeId} retomada.\n`));
+    }
+  } else if (options.continueLatest) {
+    await session.loadConversations({ resumeLatest: true });
+    const id = session.getState().conversationId;
+    if (id) out.write(s.gray(`Conversa recente retomada (${id}).\n`));
+  } else {
+    await session.loadConversations();
+  }
+
+  out.write(s.gray("Conectando ferramentas e MCP...\r"));
+  await session.start();
+  out.write("\x1b[2K\r");
+
+  const startError = session.getState().error;
+  if (startError) {
+    out.write(`${s.yellow(`Aviso: ${startError}`)}\n`);
+  }
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await Promise.race([
+      Promise.allSettled([session.close(), killAllBackgroundTasks()]),
+      new Promise((done) => setTimeout(done, 5_000)),
+    ]);
+  };
+
+  const onTerminate = () => {
+    session.cancel();
+    void shutdown().finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", onTerminate);
+  process.once("SIGHUP", onTerminate);
+
+  try {
+    for (;;) {
+      const ev = await readPrompt({
+        history,
+        styler: s,
+        getStatusBar: () => formatStatusBar(session.getState(), session.config.baseURL, s),
+        onCycleMode: () => session.cycleMode(),
+        onCycleReasoning: () => session.cycleReasoning(),
+      });
+
+      if (ev.type === "eof") break;
+      if (ev.type === "clear") {
+        clearScreen();
+        continue;
+      }
+
+      const raw = ev.text.trim();
+      if (!raw) continue;
+      if (history[history.length - 1] !== raw) history.push(raw);
+
+      const slash = await handleSlashCommand(raw, {
+        session,
+        write: (t) => void out.write(t),
+        clearScreen,
+        styler: s,
+      });
+      if (slash === "exit") break;
+      if (slash === "handled") continue;
+
+      out.write(`${s.bold(s.cyan("voce>"))}\n${raw}\n\n`);
+      await runInteractiveTurn(session, raw, s);
+      out.write("\n");
+    }
+  } finally {
+    process.off("SIGTERM", onTerminate);
+    process.off("SIGHUP", onTerminate);
+    await shutdown();
+    await log("info", "=== siliconflower CLI encerrado ===");
+  }
+}
+
+async function runInteractiveTurn(session: AgentSession, prompt: string, s = createStyler()): Promise<void> {
+  const out = process.stdout;
+  const input = process.stdin;
+  const md = new StreamingMarkdownRenderer(s);
+  let printedHeader = false;
+  let thinkingBuf = "";
+  let thinkingShown = false;
+  let answeringQuestion = false;
+
+  const ensureHeader = () => {
+    if (!printedHeader) {
+      printedHeader = true;
+      out.write(`${s.bold(s.green("ia>"))}\n`);
+    }
+  };
+
+  const flushThinking = () => {
+    if (!thinkingBuf.trim() || thinkingShown) return;
+    thinkingShown = true;
+    out.write(`${s.italic(s.gray(`  thinking: ${oneLine(thinkingBuf, THINKING_PREVIEW_CHARS)}`))}\n`);
+  };
+
+  // Allow Esc or Ctrl+C to cancel the running turn cleanly without killing the process.
+  const detachCancelKey = attachCancelListener(input, () => answeringQuestion, () => {
+    if (session.cancel()) {
+      out.write(`\n${s.yellow("[cancelando...]")}\n`);
+    }
+  });
+
+  const stopStream = session.onStreamEvent((ev) => {
+    switch (ev.type) {
+      case "thinking":
+        thinkingBuf += ev.text;
+        break;
+      case "text":
+        ensureHeader();
+        out.write(md.push(ev.text));
+        break;
+      case "tool_call": {
+        const flushed = md.flush();
+        if (flushed) out.write(flushed);
+        out.write(`${s.gray(`  🔨 ${ev.name} ${oneLine(ev.args, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
+        break;
+      }
+      case "tool_result":
+        if (ev.isError) {
+          out.write(`${s.red(`     ✗ ${oneLine(ev.result, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
+        }
+        break;
+      case "retry":
+        out.write(`${s.yellow(`  [${ev.message}]`)}\n`);
+        break;
+      case "error":
+        out.write(`${s.red(`\n[Erro: ${ev.message}]`)}\n`);
+        break;
+      case "done": {
+        const flushed = md.flush();
+        if (flushed) out.write(flushed);
+        flushThinking();
+        break;
+      }
+    }
+  });
+
+  let asked: SessionQuestion | null = null;
+  const stopState = session.subscribe((state) => {
+    if (!state.question || state.question === asked) return;
+    asked = state.question;
+    const question = state.question;
+    answeringQuestion = true;
+    detachCancelKey.pause();
+    void askInlineQuestion(question, s)
+      .then(
+        (answer) => {
+          if (!session.answer(answer)) session.answer(question.options?.[0] ?? "ok");
+        },
+        () => session.cancel()
+      )
+      .finally(() => {
+        answeringQuestion = false;
+        detachCancelKey.resume();
+      });
+  });
+
+  try {
+    await session.send(prompt);
+  } finally {
+    stopStream();
+    stopState();
+    detachCancelKey.stop();
+  }
+}
+
+function attachCancelListener(
+  input: NodeJS.ReadStream,
+  isPaused: () => boolean,
+  onCancel: () => void
+): { pause: () => void; resume: () => void; stop: () => void } {
+  if (!input.isTTY || typeof input.setRawMode !== "function") {
+    const onSigint = () => onCancel();
+    process.on("SIGINT", onSigint);
+    return {
+      pause: () => {},
+      resume: () => {},
+      stop: () => process.off("SIGINT", onSigint),
+    };
+  }
+
+  let active = true;
+  const onData = (buf: Buffer) => {
+    if (!active || isPaused()) return;
+    const str = buf.toString("utf8");
+    if (str === "\x03" || str === "\x1b") onCancel();
+  };
+
+  const enable = () => {
+    try {
+      input.setRawMode(true);
+      input.resume();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const disable = () => {
+    try {
+      input.setRawMode(false);
+    } catch {
+      /* ignore */
+    }
+    input.pause();
+  };
+
+  input.on("data", onData);
+  enable();
+
+  return {
+    pause: () => {
+      active = false;
+      disable();
+    },
+    resume: () => {
+      active = true;
+      enable();
+    },
+    stop: () => {
+      active = false;
+      input.off("data", onData);
+      disable();
+    },
+  };
+}

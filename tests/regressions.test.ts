@@ -3,7 +3,7 @@ import { writeFile, readFile, rm, readdir, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { runShell, decodeClixml, withoutSecrets } from "../src/shell.js";
+import { runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
 import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, isOfficialOpenAIEndpoint, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
@@ -30,27 +30,25 @@ const isWin = process.platform === "win32";
 
 describe("shell runner", () => {
   test("returns UTF-8 output (accents are not corrupted)", async () => {
-    const res = await runShell(isWin ? `Write-Output 'ação ç "aspas"'` : `printf '%s\\n' 'ação ç "aspas"'`);
+    const res = await runShell(`printf '%s\\n' 'ação ç "aspas"'`);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('ação ç "aspas"');
   });
 
   test("returns stderr as plain text and the real exit code", async () => {
-    const res = await runShell(isWin ? `Write-Error 'falhou é'; exit 3` : `echo 'falhou é' >&2; exit 3`);
+    const res = await runShell(`echo 'falhou é' >&2; exit 3`);
     expect(res.exitCode).toBe(3);
     expect(res.stderr).toContain("falhou é");
-    expect(res.stderr).not.toContain("CLIXML");
-    expect(res.stderr).not.toContain("OutputEncoding");
   });
 
   test("timeout kills the command", async () => {
     const started = Date.now();
-    const res = await runShell(isWin ? "Start-Sleep -Seconds 20" : "sleep 20", { timeout: 1000 });
+    const res = await runShell("sleep 20", { timeout: 1000 });
     expect(res.timedOut).toBe(true);
     expect(Date.now() - started).toBeLessThan(15000);
   });
 
-  test.skipIf(isWin)("timeout kills child processes too (no orphans)", async () => {
+  test("timeout kills child processes too (no orphans)", async () => {
     const marker = `29.${Date.now() % 100000}`; // unique sleep argument to find the child in ps
     // The subshell keeps the pipes open, so the runner only returns once the whole group dies.
     const started = Date.now();
@@ -59,11 +57,6 @@ describe("shell runner", () => {
     expect(Date.now() - started).toBeLessThan(10000);
     const ps = await runShell(`ps -eo args | grep -v grep | grep -c "sleep ${marker}" || true`);
     expect(ps.stdout.trim()).toBe("0");
-  });
-
-  test("decodes CLIXML error records", () => {
-    const xml = `#< CLIXML\r\n<Objs><S S="Error">linha 1_x000D__x000A_</S><S S="Error">a &lt;b&gt; &amp; c</S></Objs>`;
-    expect(decodeClixml(xml)).toBe("linha 1\r\na <b> & c");
   });
 });
 
@@ -609,32 +602,6 @@ describe("repo map and grep", () => {
   });
 });
 
-// Windows: the Unix tests above count `sleep` with ps; here the tree is counted with CIM.
-describe.skipIf(!isWin)("closing the app (Windows)", () => {
-  test("background commands and what they started do not survive as orphans", async () => {
-    const marker = `sf-orphan-${process.pid}-${Date.now()}`;
-    const countSleepers = async () => {
-      const res = await runShell(
-        `@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match '${marker}' }).Count`
-      );
-      return Number(res.stdout.trim());
-    };
-    // The grandchild is another PowerShell: only killing the whole tree reaches it.
-    const id = startBackgroundCommand(
-      `powershell.exe -NoProfile -Command "Start-Sleep 60 # ${marker}"`,
-      process.cwd(),
-      120_000
-    );
-    for (let i = 0; i < 50 && (await countSleepers()) === 0; i++) await Bun.sleep(100);
-    expect(await countSleepers()).toBeGreaterThan(0);
-
-    await killAllBackgroundTasks();
-
-    expect(await countSleepers()).toBe(0);
-    expect(getBackgroundTask(id)?.status).toBe("killed");
-  }, 30_000);
-});
-
 /** Scripted OpenAI-compatible provider: `reply` decides each response from the request body. */
 type Reply = ({ text: string } | { tools: { name: string; args: Record<string, unknown> }[] } | { status: number; message: string }) & {
   /** A number counts as input only (as before); the object says both sides, for the weight. */
@@ -1149,11 +1116,10 @@ describe("edit_file keeps the line endings it does not touch", () => {
 });
 
 describe("memory and log details", () => {
-  test("Windows: a memory named 'memory' does not take the index file's name", async () => {
+  test("fileNameFor normalizes memory names safely", async () => {
     const { fileNameFor } = await import("../src/services/memory.js");
-    expect(fileNameFor("Memory", true)).toBe("memory_.md");
-    expect(fileNameFor("Memory", false)).toBe("memory.md");
-    expect(fileNameFor("outra coisa", true)).toBe("outra_coisa.md");
+    expect(fileNameFor("Memory")).toBe("memory.md");
+    expect(fileNameFor("outra coisa")).toBe("outra_coisa.md");
   });
 
   test("credentials are masked before reaching the log", async () => {
@@ -1902,16 +1868,13 @@ describe("API key out of the model's reach", () => {
 
   test("shell commands do not see SILICONFLOWER_API_KEY, but see the other variables", async () => {
     const env = { ...process.env, SILICONFLOWER_API_KEY: "sk-segredo-de-teste", SF_TESTE_VISIVEL: "visivel" };
-    const cmd = isWin
-      ? 'Write-Output "[$env:SILICONFLOWER_API_KEY][$env:SF_TESTE_VISIVEL]"'
-      : 'echo "[$SILICONFLOWER_API_KEY][$SF_TESTE_VISIVEL]"';
-    const res = await runShell(cmd, { env, timeout: 30_000 });
+    const res = await runShell('echo "[$SILICONFLOWER_API_KEY][$SF_TESTE_VISIVEL]"', { env, timeout: 30_000 });
     expect(res.stdout.trim()).toBe("[][visivel]");
   });
 
-  test("withoutSecrets ignores the case of the name (Windows)", () => {
-    const out = withoutSecrets({ siliconflower_api_key: "x", Path: "p", SILICONFLOWER_MODEL: "m" });
-    expect(out).toEqual({ Path: "p", SILICONFLOWER_MODEL: "m" });
+  test("withoutSecrets strips SILICONFLOWER_API_KEY and keeps other variables", () => {
+    const out = withoutSecrets({ SILICONFLOWER_API_KEY: "x", PATH: "/usr/bin", SILICONFLOWER_MODEL: "m" });
+    expect(out).toEqual({ PATH: "/usr/bin", SILICONFLOWER_MODEL: "m" });
   });
 });
 

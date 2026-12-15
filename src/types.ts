@@ -7,9 +7,15 @@ export interface McpServerConfig {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  /** Working directory for stdio servers (default: current process cwd). */
+  cwd?: string;
   /** Streamable HTTP endpoint, e.g. https://exemplo.com/mcp. */
   url?: string;
   headers?: Record<string, string>;
+  /** Per-call timeout in ms (default: 300_000; bounded to 5_000..1_800_000). */
+  timeoutMs?: number;
+  /** Disable a configured server without removing it from config.json. Default: true. */
+  enabled?: boolean;
 }
 
 export interface AppConfig {
@@ -110,12 +116,21 @@ export type StreamEvent =
   /** `messages` holds the messages produced in this turn (tool calls, tool results, final answer). */
   | { type: "done"; content: string; reasoning: string; messages?: ChatMessage[] };
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpTool {
   server: string;
   name: string;
   originalName?: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export const REASONING_LEVELS: ReasoningLevel[] = ["none", "low", "medium", "high", "max", "ultra"];

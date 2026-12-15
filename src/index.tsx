@@ -13,8 +13,6 @@ import { findProject, markerIn, resolveWorkspaceRoot, DEFAULT_MARKER, PROJECT_TE
 import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { APP_VERSION } from "./version.js";
-import { emitManagedEvent } from "./gui/managed.js";
-import { isWindows } from "./platform.js";
 import type { SessionQuestion } from "./session.js";
 
 const program = new Command();
@@ -28,49 +26,22 @@ program
   .option("--mode <mode>", `mode: ${MODES.join(", ")}`)
   .option("--base-url <url>", "override the API base URL")
   .option("--api-key <key>", "override the API key")
-  .action(() => {
-    // The terminal interface was removed in 0.8.0: the desktop app and `gui` are the interfaces.
-    program.outputHelp();
-    console.log("\nPara conversar com o agente, use o app de desktop ou rode `siliconflower gui`.");
-  });
-
-program
-  .command("gui")
-  .description("Open the web interface in the browser, with saved conversations (accepts the global options above)")
-  .option("--port <n>", "local port (default: a free port)")
-  .option("--no-open", "do not open the browser, only print the URL")
-  .option("--managed", "controlled by another program (desktop app): JSON events on stdout, exits when stdin closes")
-  .option("--resume-latest", "reopen the project's most recent conversation")
+  .option("-c, --continue", "continue the project's most recent conversation")
+  .option("--resume <id>", "continue the saved conversation with this id")
   .action(async (_opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
-    if (!process.versions.bun) {
-      throw new Error("siliconflower gui requer o Bun ou o executável compilado (siliconflower ou siliconflower.exe).");
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      program.outputHelp();
+      console.log('\nPara usar sem terminal interativo (scripts/pipes), rode `siliconflower run "mensagem"`.');
+      return;
     }
-    const port = opts.port === undefined ? 0 : Number(opts.port);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      throw new Error(`--port inválida: "${opts.port}". Use um número de 0 a 65535.`);
-    }
-    const managed = Boolean(opts.managed);
-    let resolved: Awaited<ReturnType<typeof resolveRun>>;
-    try {
-      // Without a terminal, the wizard would wait forever for an answer nobody can give.
-      resolved = await resolveRun(opts, { interactive: !managed && Boolean(process.stdin.isTTY) });
-    } catch (e) {
-      if (managed && e instanceof ConfigRequiredError) {
-        emitManagedEvent({ event: "error", code: "config_required" });
-        process.exitCode = 1;
-        return;
-      }
-      throw e;
-    }
-    await log("info", "=== siliconflower iniciado por GUI ===");
-    // Imported only here: it depends on Bun, and the other subcommands also run on Node + tsx.
-    const { startGui } = await import("./gui/index.js");
-    await startGui(resolved.config, resolved.overrides, {
-      port,
-      open: opts.open && !managed,
-      managed,
-      resumeLatest: Boolean(opts.resumeLatest),
+    if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
+    const resolved = await resolveRun(opts, { interactive: true });
+    await log("info", "=== siliconflower iniciado por CLI ===");
+    const { startCli } = await import("./cli/index.js");
+    await startCli(resolved.config, resolved.overrides, {
+      continueLatest: Boolean(opts.continue),
+      resumeId: opts.resume ? String(opts.resume) : undefined,
     });
   });
 
@@ -133,7 +104,7 @@ program
     // Killed from outside (the MCP server cancelling a call, a closed terminal). Background
     // commands run in their own process groups, so a kill of this one does not reach them:
     // end them before going, or they are orphaned.
-    const terminationSignals: NodeJS.Signals[] = isWindows() ? ["SIGTERM", "SIGBREAK"] : ["SIGTERM", "SIGHUP"];
+    const terminationSignals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
     const onTerminate = () => {
       session.cancel();
       void Promise.race([
@@ -237,7 +208,7 @@ program
   .action(async () => {
     const existing = await loadStoredConfig();
     await runSetup(existing);
-    console.log("Done. Open the desktop app or run `siliconflower gui` to start.");
+    console.log("Done. Run `siliconflower` to start.");
   });
 
 program
@@ -365,8 +336,8 @@ program
   .description("Check the setup (config, provider, MCP, shell, data folder) and say how to fix what is wrong (accepts the global options above)")
   .option("--fix", "apply the fixes that are safe to make without asking (nothing is deleted)")
   .option("--offline", "skip the checks that contact the provider and the MCP servers")
-  .option("--json", "print the report as one line of JSON (what the desktop app reads)")
-  .option("--projects [dirs...]", "check these folders in place of the current one (the desktop app passes its recent projects)")
+  .option("--json", "print the report as one line of JSON")
+  .option("--projects [dirs...]", "check these folders in place of the current one")
   .action(async (_opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
     const { runDoctor, formatDoctorReport, summarizeDoctorReport } = await import("./doctor.js");

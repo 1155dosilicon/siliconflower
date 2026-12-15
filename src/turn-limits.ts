@@ -181,6 +181,10 @@ export function limitHeader(hit: LimitHit): string {
 export const REPEAT_WARN_AT = 3;
 export const REPEAT_CORRECT_AT = 5;
 export const REPEAT_STOP_AT = 8;
+/** Higher tolerance for LSP/MCP calls returning `indexing: true` or `complete: false`. */
+export const ASYNC_REPEAT_WARN_AT = 6;
+export const ASYNC_REPEAT_CORRECT_AT = 10;
+export const ASYNC_REPEAT_STOP_AT = 15;
 /** Consecutive failures of one tool with the same error, whatever the arguments. */
 export const ERROR_WARN_AT = 3;
 export const ERROR_CORRECT_AT = 5;
@@ -203,6 +207,16 @@ export function canonicalJson(value: unknown): string {
 const NO_MATCH_COMMAND = /^Erro ao executar comando \(código de saída 1\)$/;
 /** "Nenhuma ocorrência encontrada.", "(nenhum arquivo encontrado)", "Nenhum resultado encontrado na web...". */
 const NOTHING_FOUND = /^\(?nenhu(m|ma)\b[^\n]{0,60}\bencontrad[oa]s?\b/i;
+
+/**
+ * Responses from an LSP/MCP server that is still indexing (e.g. rust-analyzer / clangd in
+ * anvil-unix returning `"indexing": true` or `"complete": false`). Polling them a few times
+ * is expected and should not trigger a false-positive loop warning on the 3rd call.
+ */
+export function isPendingAsyncResult(result: string, isError: boolean): boolean {
+  if (isError) return false;
+  return /"indexing"\s*:\s*true\b|"complete"\s*:\s*false\b|"status"\s*:\s*"indexing"/i.test(result);
+}
 
 /** A result that found nothing. Commands that succeed without output (mkdir, cp) are not this. */
 export function isEmptyResult(result: string, isError: boolean): boolean {
@@ -263,14 +277,28 @@ export class LoopGuard {
       this.errors.delete(name);
     }
 
+    const pendingAsync = isPendingAsyncResult(result, isError);
+    const repeatWarnAt = pendingAsync ? ASYNC_REPEAT_WARN_AT : REPEAT_WARN_AT;
+    const repeatCorrectAt = pendingAsync ? ASYNC_REPEAT_CORRECT_AT : REPEAT_CORRECT_AT;
+    const repeatStopAt = pendingAsync ? ASYNC_REPEAT_STOP_AT : REPEAT_STOP_AT;
+
     // One notice per result: the most serious one.
-    if (repeat >= REPEAT_STOP_AT) {
-      return { notice: repeatNotice(name, repeat, true), stop: `${name} chamada ${repeat} vezes com os mesmos argumentos e o mesmo resultado` };
+    if (repeat >= repeatStopAt) {
+      return {
+        notice: pendingAsync ? pendingAsyncNotice(name, repeat, true) : repeatNotice(name, repeat, true),
+        stop: `${name} chamada ${repeat} vezes com os mesmos argumentos e o mesmo resultado`,
+      };
     }
     if (sameError >= ERROR_STOP_AT) {
       return { notice: errorNotice(name, sameError, true), stop: `${name} falhou ${sameError} vezes seguidas com o mesmo erro` };
     }
-    if (repeat >= REPEAT_WARN_AT && repeat >= sameError) return { notice: repeatNotice(name, repeat, repeat >= REPEAT_CORRECT_AT) };
+    if (repeat >= repeatWarnAt && repeat >= sameError) {
+      return {
+        notice: pendingAsync
+          ? pendingAsyncNotice(name, repeat, repeat >= repeatCorrectAt)
+          : repeatNotice(name, repeat, repeat >= repeatCorrectAt),
+      };
+    }
     if (sameError >= ERROR_WARN_AT) return { notice: errorNotice(name, sameError, sameError >= ERROR_CORRECT_AT) };
     if (this.empties >= EMPTY_WARN_AT) return { notice: emptyNotice(this.empties, this.empties >= EMPTY_CORRECT_AT) };
     return { notice: "" };
@@ -296,6 +324,13 @@ function errorNotice(name: string, count: number, firm: boolean): string {
     return `\n\n[Aviso: ${count} chamadas seguidas de ${name} falharam com o mesmo erro, mesmo com argumentos diferentes. Leia o erro com atenção antes de tentar de novo: variar os detalhes dos argumentos não está resolvendo.]`;
   }
   return `\n\n[Atenção: ${count}ª falha seguida de ${name} com o mesmo erro. Pare de tentar variações: investigue a causa (leia o estado atual do arquivo, confira o caminho, rode um diagnóstico) ou use outra ferramenta. Se não houver saída, responda ao usuário explicando o bloqueio.]`;
+}
+
+function pendingAsyncNotice(name: string, count: number, firm: boolean): string {
+  if (!firm) {
+    return `\n\n[Aviso: ${name} ainda retornou estado incompleto/indexando (${count}ª tentativa). Se precisar aguardar o LSP terminar, faça outra leitura útil antes de consultar novamente.]`;
+  }
+  return `\n\n[Atenção: ${name} permaneceu em indexação/incompleto por ${count} chamadas seguidas. Pare de consultar em loop e avance com outra verificação (ex.: build/grep) ou relate a lentidão ao usuário.]`;
 }
 
 function emptyNotice(count: number, firm: boolean): string {

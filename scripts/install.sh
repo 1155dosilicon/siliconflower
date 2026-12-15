@@ -13,14 +13,9 @@ SOURCE="${REPO_ROOT}/dist/siliconflower"
 INSTALL_DIR="${SILICONFLOWER_INSTALL_DIR:-${HOME}/.local/bin}"
 
 if [[ ! -f "$SOURCE" ]]; then
-  # Fallback: binário sem extensão pode ter sido nomeado diferente
-  if [[ -f "${REPO_ROOT}/dist/siliconflower.exe" ]]; then
-    SOURCE="${REPO_ROOT}/dist/siliconflower.exe"
-  else
-    echo "Binário não encontrado em: $SOURCE" >&2
-    echo "Rode 'bun run build' primeiro." >&2
-    exit 1
-  fi
+  echo "Binário não encontrado em: $SOURCE" >&2
+  echo "Rode 'bun run build' primeiro." >&2
+  exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -42,5 +37,5 @@ esac
 echo ""
 echo "Pronto. Em um novo terminal rode:"
 echo "    siliconflower --version"
-echo "    siliconflower gui        # abre a interface no navegador (wizard na 1ª vez)"
+echo "    siliconflower            # abre a CLI interativa (wizard na 1ª vez)"
 echo "    siliconflower config     # reconfigurar"

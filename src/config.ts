@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import { chmod, readFile, realpath, rename, rm, stat, writeFile, access } from "node:fs/promises";
 import { ensureDir, getGlobalDataDir } from "./fs-util.js";
-import { isWindows } from "./platform.js";
 import { contextBudget } from "./context.js";
 import { DEFAULT_WEIGHTS, type TokenWeights } from "./turn-limits.js";
 import type { AppConfig, McpServerConfig, Mode } from "./types.js";
@@ -9,7 +8,7 @@ import { REASONING_LEVELS } from "./types.js";
 
 const CONFIG_DIR = getGlobalDataDir();
 const CONFIG_FILE = join(CONFIG_DIR, "config.json");
-// It holds the API key: only the owner may read it. Has no effect on Windows.
+// It holds the API key: only the owner may read it.
 const CONFIG_MODE = 0o600;
 
 export function configDir(): string {
@@ -88,7 +87,6 @@ async function readConfigFile(applyEnv: boolean): Promise<AppConfig | null> {
 
 /** Fixes files saved by older versions. May fail on a read-only target (Nix store): that is fine. */
 async function restrictConfigAccess(): Promise<void> {
-  if (isWindows()) return;
   try {
     if (((await stat(CONFIG_FILE)).mode & 0o077) !== 0) await chmod(CONFIG_FILE, CONFIG_MODE);
   } catch {

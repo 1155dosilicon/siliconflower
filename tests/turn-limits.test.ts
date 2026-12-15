@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  ASYNC_REPEAT_CORRECT_AT,
+  ASYNC_REPEAT_STOP_AT,
+  ASYNC_REPEAT_WARN_AT,
   EMPTY_CORRECT_AT,
   EMPTY_WARN_AT,
   ERROR_STOP_AT,
@@ -13,6 +16,7 @@ import {
   describeLimit,
   errorSignature,
   isEmptyResult,
+  isPendingAsyncResult,
   wrapUpPrompt,
   weightedCost,
 } from "../src/turn-limits.js";
@@ -241,5 +245,21 @@ describe("loop guard", () => {
   test("an error is the same whatever numbers and details follow it", () => {
     expect(errorSignature("oldText não encontrado em a.ts. Linhas semelhantes: 3, 9.")).toBe(errorSignature("oldText não encontrado em a.ts. Linhas semelhantes: 40."));
     expect(errorSignature("Erro (código de saída 2)\nstderr")).toBe("Erro (código de saída #)");
+  });
+
+  test("tolerates LSP indexing / incomplete responses before warning or stopping", () => {
+    const payload = JSON.stringify({ complete: false, indexing: true, diagnostics: [] });
+    expect(isPendingAsyncResult(payload, false)).toBe(true);
+    expect(isPendingAsyncResult(payload, true)).toBe(false);
+    expect(isPendingAsyncResult(JSON.stringify({ complete: true, diagnostics: [] }), false)).toBe(false);
+
+    const guard = new LoopGuard();
+    const verdicts = Array.from({ length: ASYNC_REPEAT_STOP_AT }, () => guard.observe("lsp_diagnostics", { file: "src/main.rs" }, payload, false));
+    // First 5 indexing polls stay silent (unlike normal tools which warn at 3).
+    expect(verdicts.slice(0, ASYNC_REPEAT_WARN_AT - 1).every((v) => v.notice === "")).toBe(true);
+    expect(verdicts[ASYNC_REPEAT_WARN_AT - 1]!.notice).toContain("indexando");
+    expect(verdicts[ASYNC_REPEAT_CORRECT_AT - 1]!.notice).toContain("permaneceu em indexação");
+    expect(verdicts.slice(0, -1).every((v) => !v.stop)).toBe(true);
+    expect(verdicts.at(-1)!.stop).toContain(`lsp_diagnostics chamada ${ASYNC_REPEAT_STOP_AT} vezes`);
   });
 });

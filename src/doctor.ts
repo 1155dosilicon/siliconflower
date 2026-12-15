@@ -6,7 +6,7 @@ import { ignoredRepoHooksFile, resolveHooks, workspaceHooksFile } from "./core/h
 import { ensureDir, getGlobalDataDir, getWorkspaceDataDir } from "./fs-util.js";
 import { logFile, redactSecrets } from "./logger.js";
 import { McpManager, type McpServerStatus } from "./mcp.js";
-import { getDefaultShell, isWindows } from "./platform.js";
+import { getDefaultShell } from "./platform.js";
 import { findProject } from "./project.js";
 import { checkProvider } from "./provider-check.js";
 import { ConversationStore } from "./services/conversations.js";
@@ -74,12 +74,9 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 function checkSystem(): DoctorCheck {
   const runtime = process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.versions.node}`;
   const check = { id: "system", title: "Sistema", detail: `siliconflower ${APP_VERSION} em ${process.platform}/${process.arch}, ${runtime}` };
-  const supported = (isWindows() || process.platform === "linux") && process.arch === "x64";
+  const supported = process.platform === "linux" && process.arch === "x64";
   if (!supported) {
-    return { ...check, status: "warn", hint: "Só Windows e Linux em x86_64 são suportados: nesta plataforma nada é testado." };
-  }
-  if (!process.versions.bun) {
-    return { ...check, status: "warn", hint: "`siliconflower gui` requer o Bun ou o executável compilado; os demais comandos rodam no Node." };
+    return { ...check, status: "warn", hint: "Só Linux em x86_64 é suportado: nesta plataforma nada é testado." };
   }
   return { ...check, status: "ok" };
 }
@@ -102,8 +99,6 @@ async function checkDataDir(fix: boolean): Promise<DoctorCheck> {
   } finally {
     await rm(probe, { force: true }).catch(() => {});
   }
-  if (isWindows()) return { ...check, status: "ok", detail: `${dir}${fromEnv}` };
-
   // Conversations are saved there in plain text and follow the umask (see SECURITY.md).
   const mode = (await stat(dir)).mode & 0o777;
   if ((mode & 0o077) === 0) return { ...check, status: "ok", detail: `${dir}${fromEnv}` };
@@ -125,7 +120,7 @@ async function checkDataDir(fix: boolean): Promise<DoctorCheck> {
   };
 }
 
-const CONFIG_HINT = `Abra Arquivo > Configurações no app, ou rode \`siliconflower config\`. As variáveis ${ENV_NAMES.join(", ")} valem no lugar dos campos do arquivo.`;
+const CONFIG_HINT = `Rode \`siliconflower config\` no terminal. As variáveis ${ENV_NAMES.join(", ")} valem no lugar dos campos do arquivo.`;
 
 /** The config the agent would run with, or null when there is no config.json that can be used. */
 async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<{ check: DoctorCheck; config: AppConfig | null; usable: boolean }> {
@@ -178,7 +173,7 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
 }
 
 function providerHint(status: number | undefined): string {
-  if (status === 401 || status === 403) return "Confira a chave de API (Arquivo > Configurações no app, ou `siliconflower config`) e a variável SILICONFLOWER_API_KEY, se estiver definida.";
+  if (status === 401 || status === 403) return "Confira a chave de API (`siliconflower config`) e a variável SILICONFLOWER_API_KEY, se estiver definida.";
   if (status === 404) return "Confira o endereço base (normalmente termina em /v1) e o nome exato do modelo.";
   if (status === 429) return "O provedor recusou por limite de uso ou falta de saldo: confira a sua conta nele.";
   if (status !== undefined && status >= 500) return "O problema está no provedor: tente de novo mais tarde.";
@@ -217,10 +212,15 @@ async function checkMcp(config: AppConfig | null, offline: boolean, known: Docto
 
   const statuses = known ?? (await probeMcpServers(servers));
   const items = statuses.map((s) =>
-    s.error !== undefined ? `${s.server}: não conectou (${redactSecrets(s.error)})` : `${s.server}: ${plural(s.tools, "ferramenta", "ferramentas")}`
+    s.disabled
+      ? `${s.server}: desativado (enabled: false)`
+      : s.error !== undefined
+        ? `${s.server}: não conectou (${redactSecrets(s.error)})`
+        : `${s.server}: ${plural(s.tools, "ferramenta", "ferramentas")}`
   );
-  const failed = statuses.filter((s) => s.error !== undefined).length;
-  if (!failed) return { ...check, status: "ok", detail: plural(statuses.length, "servidor conectou", "servidores conectaram"), items };
+  const active = statuses.filter((s) => !s.disabled);
+  const failed = active.filter((s) => s.error !== undefined).length;
+  if (!failed) return { ...check, status: "ok", detail: active.length ? plural(active.length, "servidor conectou", "servidores conectaram") : "todos desativados", items };
   return {
     ...check,
     // The native tools keep working without them: a warning, not a failure.
@@ -232,7 +232,7 @@ async function checkMcp(config: AppConfig | null, offline: boolean, known: Docto
 }
 
 async function checkShell(): Promise<DoctorCheck> {
-  const shell = isWindows() ? "powershell.exe" : getDefaultShell();
+  const shell = getDefaultShell();
   const check = { id: "shell", title: "Shell" };
   const res = await runShell(`echo ${SHELL_MARKER}-${SHELL_ACCENTS}`, { timeout: SHELL_TIMEOUT_MS });
   const failure = describeFailure(res, SHELL_TIMEOUT_MS);
@@ -241,9 +241,7 @@ async function checkShell(): Promise<DoctorCheck> {
       ...check,
       status: "fail",
       detail: `${shell} não executou um comando simples: ${failure ?? "saída inesperada"}${res.stderr.trim() ? ` (${res.stderr.trim().slice(0, 300)})` : ""}`,
-      hint: isWindows()
-        ? "O agente usa o Windows PowerShell 5.1: confira se powershell.exe existe e está no PATH."
-        : "O agente usa o shell da variável SHELL (ou /bin/bash): confira se ela aponta para um shell que aceita `-c`.",
+      hint: "O agente usa o shell da variável SHELL (ou /bin/bash): confira se ela aponta para um shell que aceita `-c`.",
     };
   }
   if (!res.stdout.includes(`${SHELL_MARKER}-${SHELL_ACCENTS}`)) {

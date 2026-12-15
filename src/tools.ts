@@ -21,8 +21,9 @@ import { enterWorktree, exitWorktree, listWorktrees } from "./services/worktree.
 import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile } from "./core/hooks.js";
 import { processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
-import { getShellLabel, isWindows } from "./platform.js";
-import type { AppConfig, McpTool, Mode, TodoItem, ToolResult } from "./types.js";
+import { getShellLabel } from "./platform.js";
+import type { McpManager } from "./mcp.js";
+import type { AppConfig, McpTool, Mode, ReasoningLevel, TodoItem, ToolResult } from "./types.js";
 import { log } from "./logger.js";
 
 // Builtins that honor the abort signal and are raced against TOOL_TIMEOUT_MS.
@@ -37,6 +38,8 @@ const LIST_RESULT_PREVIEW_CHARS = 300;
 export interface ToolContext {
   config?: AppConfig;
   mode?: Mode;
+  reasoning?: ReasoningLevel;
+  mcp?: McpManager | null;
   signal?: AbortSignal;
   /** Interactive prompt provided by the interface; absent in subagents and tests. */
   askUser?: (question: string, options: string[] | undefined, signal?: AbortSignal) => Promise<string>;
@@ -382,7 +385,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "run_task",
     description:
-      "Lança um subagente autônomo para pesquisa, implementação ou verificação. Ele não vê esta conversa, nem usa MCP. Sem runInBackground, o agente espera o fim, e chamadas da mesma resposta rodam uma após a outra. Para trabalho em paralelo, use runInBackground e acompanhe pelo ID com manage_background_task.",
+      "Lança um subagente autônomo para pesquisa, implementação ou verificação. Ele não vê esta conversa, mas herda os servidores MCP conectados (papéis research e plan acessam apenas ferramentas MCP somente leitura). Sem runInBackground, o agente espera o fim, e chamadas da mesma resposta rodam uma após a outra. Para trabalho em paralelo, use runInBackground e acompanhe pelo ID com manage_background_task.",
     inputSchema: {
       type: "object",
       properties: {
@@ -415,6 +418,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           role,
           customPrompt,
           runInBackground,
+          mcp: ctx.mcp,
+          reasoning: ctx.reasoning,
           signal: ctx.signal,
         });
         return { result, isError: false };
@@ -438,7 +443,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (!ctx?.config) return { result: "Configuração indisponível.", isError: true };
       const sessionId = String(a.sessionId);
       const message = String(a.message);
-      const res = await sendSubagentMessage(sessionId, message, ctx.config, ctx.signal);
+      const res = await sendSubagentMessage(sessionId, message, ctx.config, ctx.signal, { mcp: ctx.mcp, reasoning: ctx.reasoning });
       return { result: res.result, isError: res.isError };
     },
   },
@@ -1009,15 +1014,13 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "execute_command",
-    description: isWindows()
-      ? "Executa um comando no Windows PowerShell 5.1, sem perfil e sem interação (não existem &&, ||, ?: nem ??; use ';' ou if ($?) { ... }). Retorna stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos."
-      : `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos.`,
+    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos.`,
     inputSchema: {
       type: "object",
       properties: {
         command: {
           type: "string",
-          description: isWindows() ? "Comando PowerShell a ser executado" : "Comando de shell a ser executado",
+          description: "Comando de shell a ser executado",
         },
         cwd: { type: "string", description: "Diretório de execução (padrão: diretório atual)" },
         timeout: { type: "number", description: "Tempo limite em ms. Padrão: 30000; máximo: 120000. Em background, padrão: 300000; máximo: 3600000" },

@@ -7,7 +7,6 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import { ConversationStore } from "./services/conversations.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
 import { killProcessTree } from "./shell.js";
-import { isWindows } from "./platform.js";
 import { log } from "./logger.js";
 import { APP_VERSION } from "./version.js";
 import { MODES } from "./modes.js";
@@ -230,9 +229,8 @@ export function runAsk(req: AskRequest, deps: AskDeps): Promise<AskOutcome> {
     const child = spawn(file!, [...prefix, ...buildRunArgs(req)], {
       cwd: req.cwd,
       env: deps.env ?? process.env,
-      windowsHide: true,
-      // Unix: its own process group, so a cancel also reaches the commands the agent started.
-      detached: !isWindows(),
+      // Its own process group, so a cancel also reaches the commands the agent started.
+      detached: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -423,8 +421,8 @@ export async function startMcpServer(options: McpServerOptions = {}): Promise<vo
   await server.connect(new StdioServerTransport());
   await log("info", `=== siliconflower iniciado como servidor MCP (cwd=${options.cwd ?? process.cwd()}) ===`);
   process.stdin.once("end", () => void server.close());
-  // Each run is in its own process group (Unix): a signal to the server does not reach it.
-  const signals: NodeJS.Signals[] = isWindows() ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+  // Each run is in its own process group: a signal to the server does not reach it.
+  const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
   for (const signal of signals) process.once(signal, () => void server.close());
   await closed;
   await server.stopRuns?.();

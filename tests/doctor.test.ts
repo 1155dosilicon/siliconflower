@@ -306,7 +306,7 @@ describe("siliconflower doctor", () => {
     expect(logs.hint).toContain(logFile());
   }, 60_000);
 
-  test.skipIf(isWin)("Unix: a data folder other users can read is a warning that --fix closes", async () => {
+  test("a data folder other users can read is a warning that --fix closes", async () => {
     writeConfig(VALID);
     const dir = getGlobalDataDir();
     chmodSync(dir, 0o755);
@@ -320,13 +320,6 @@ describe("siliconflower doctor", () => {
     expect(fixed.status).toBe("ok");
     expect(fixed.fixed).toContain("700");
     expect(statSync(dir).mode & 0o777).toBe(0o700);
-  }, 60_000);
-
-  test.skipIf(!isWin)("Windows: the data folder has no permission bits to check", async () => {
-    writeConfig(VALID);
-    const dataDir = find(await runDoctor({ cwd, offline: true }), "data-dir");
-    expect(dataDir.status).toBe("ok");
-    expect(dataDir.fixable).toBeUndefined();
   }, 60_000);
 });
 

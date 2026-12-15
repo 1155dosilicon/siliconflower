@@ -1,24 +1,23 @@
 {
   "name": "siliconflower",
   "version": "0.18.1",
-  "description": "AI agent for Windows and Linux, as a desktop app or web interface, with MCP, reasoning control, skills, and OpenAI-compatible backends.",
+  "description": "AI coding agent CLI for Linux x86_64 with MCP, reasoning control, skills, and OpenAI-compatible backends.",
   "cpu": [
     "x64"
   ],
   "os": [
-    "win32",
     "linux"
   ],
   "type": "module",
   "license": "MIT",
   "author": "1155dosilicon",
-  "homepage": "https://github.com/1155dosilicon/siliconflower#readme",
+  "homepage": "https://github.com/1155dosilicon/siliconflower-linux#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/1155dosilicon/siliconflower.git"
+    "url": "https://github.com/1155dosilicon/siliconflower-linux.git"
   },
   "bugs": {
-    "url": "https://github.com/1155dosilicon/siliconflower/issues"
+    "url": "https://github.com/1155dosilicon/siliconflower-linux/issues"
   },
   "keywords": [
     "ai",
@@ -40,10 +39,6 @@
     "dev": "bun run src/index.tsx",
     "build": "bun run build.ts",
     "typecheck": "tsc --noEmit",
-    "desktop": "bun run --cwd desktop start",
-    "typecheck:desktop": "bun run --cwd desktop typecheck",
-    "desktop:dist": "bun run build && bun run --cwd desktop dist",
-    "desktop:install": "bash scripts/install-appimage.sh",
     "install:bin": "node scripts/install-bin.js",
     "release": "bun scripts/release.ts"
   },

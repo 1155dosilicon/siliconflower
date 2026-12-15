@@ -23,7 +23,7 @@ import { estimateTokens, estimateMessagesTokens, formatTokenCount } from "./cont
 import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
 import type { AppConfig, ChatMessage, McpTool, MediaAttachment, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
-import { isToolAllowedInMode } from "./tool-policy.js";
+import { hasReadOnlyUse, isToolAllowedInMode } from "./tool-policy.js";
 import { resolveHooks, runHook } from "./core/hooks.js";
 import { isXiaomiMimoEndpoint, reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { findProject, type ProjectInfo } from "./project.js";
@@ -130,7 +130,7 @@ function clip(text: string, max: number): string {
 
 /**
  * One agent conversation, independent of any UI: API history, tool dispatch, cancellation
- * and ask_question. Front ends (web GUI, desktop app) render `getState()` and call the action methods.
+ * and ask_question. Front ends (interactive CLI, `run`, MCP) render `getState()` and call the action methods.
  */
 export class AgentSession {
   readonly config: AppConfig;
@@ -408,7 +408,7 @@ export class AgentSession {
       const tools = await mcp.connectAll(this.config.mcpServers);
       this.mcpReady = true;
       if (this.closed) return;
-      this.patch({ toolCount: builtinToolsAsMcp().length + 1 + tools.length });
+      this.patch({ toolCount: this.allTools().length });
       await log("ok", `MCP conectado: ${mcp.serverCount()} servidores, ${tools.length} ferramentas`);
       const failures = mcp.connectFailures();
       if (failures.length) {
@@ -428,6 +428,11 @@ export class AgentSession {
   /** The MCP servers of this session as they stand; null while they are still connecting. */
   mcpStatus(): McpServerStatus[] | null {
     return this.mcp && this.mcpReady ? this.mcp.status() : null;
+  }
+
+  /** Recent stderr lines from a stdio MCP server. */
+  mcpLogs(server: string): string[] {
+    return this.mcp ? this.mcp.serverLogs(server) : [];
   }
 
   /** Aborts the running turn, runs the session hook and disconnects the MCP servers. */
@@ -456,6 +461,7 @@ export class AgentSession {
   setMode(mode: Mode): void {
     if (this.state.streaming || mode === this.state.mode) return;
     this.patch({ mode });
+    this.patch({ toolCount: this.allTools().length });
     this.flashStatus(`mode: ${mode}`);
   }
 
@@ -620,7 +626,13 @@ export class AgentSession {
       this.memoryPrompt = await buildMemorySystemPrompt(process.cwd());
       // The marker file may have been created mid-session (e.g. by the agent itself).
       this.patch({ project: findProject(process.cwd()) });
-      const systemPrompt = buildSystemPrompt(this.state.mode, this.config.system, this.skills, this.memoryPrompt);
+      const systemPrompt = buildSystemPrompt(
+        this.state.mode,
+        this.config.system,
+        this.skills,
+        this.memoryPrompt,
+        this.mcp?.serverInstructions()
+      );
       const gen = this.stream({
         config: { ...this.config, system: systemPrompt, model: this.state.model },
         messages,
@@ -750,14 +762,15 @@ export class AgentSession {
     const list: McpTool[] = [...builtinToolsAsMcp()];
     list.push({ server: "skill", name: SKILL_TOOL.name, description: SKILL_TOOL.description, inputSchema: SKILL_TOOL.inputSchema });
     if (this.mcp) list.push(...this.mcp.allTools());
-    return list;
+    return this.state.mode === "plano" ? list.filter((t) => hasReadOnlyUse(t.name, t)) : list;
   }
 
   private async executeTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
-    const { mode, model } = this.state;
-    if (!isToolAllowedInMode(mode, name, args)) {
+    const { mode, model, reasoning } = this.state;
+    const mcpTool = !isBuiltin(name) && name !== SKILL_TOOL.name ? this.mcp?.resolveTool(name) : undefined;
+    if (!isToolAllowedInMode(mode, name, args, mcpTool)) {
       return {
-        result: `[MODO PLANO ATIVO] Execução de ${name} bloqueada. Apresente o plano ao usuário e peça para alternar para o modo 'programação' (o seletor Modo da interface) para aplicar as alterações.`,
+        result: `[MODO PLANO ATIVO] Execução de ${name} bloqueada. Apresente o plano ao usuário e peça para alternar para o modo 'programação' (Shift+Tab ou /mode programação) para aplicar as alterações.`,
         isError: true,
       };
     }
@@ -772,26 +785,32 @@ export class AgentSession {
     }
     if (isBuiltin(name)) {
       return runBuiltin(name, args, {
-        // Carry CLI overrides (e.g. --model) so subagents use the same model.
+        // Carry CLI overrides (e.g. --model) so subagents use the same model, reasoning and MCP.
         config: { ...this.config, model },
         mode,
+        reasoning,
+        mcp: this.mcp,
         signal: this.abort?.signal,
         ...(this.interactive ? { askUser: (q: string, options: string[] | undefined, signal?: AbortSignal) => this.askUser(q, options, signal) } : {}),
       });
     }
-    // Also a name without the hash suffix, when only one MCP tool has it.
-    const mcpTool = this.mcp?.resolveTool(name);
     if (this.mcp && mcpTool) {
       // The same preTool/postTool hooks as the native tools (runBuiltin runs those).
       const signal = this.abort?.signal;
-      const hooks = await resolveHooks(this.config.hooks);
+      const hooks = mode !== "plano" ? await resolveHooks(this.config.hooks) : undefined;
       const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd: process.cwd() };
       if (hooks) {
         await runHook("preTool", hooks, hookCtx, signal);
         if (signal?.aborted) return { result: `Execução de ${mcpTool.name} cancelada pelo usuário.`, isError: true };
       }
       try {
-        return await this.mcp.callTool(mcpTool.name, args, signal);
+        return await this.mcp.callTool(mcpTool.name, args, {
+          signal,
+          onProgress: (p) => {
+            const detail = p.message ? `: ${p.message}` : p.total ? ` (${p.progress}/${p.total})` : ` (${p.progress})`;
+            this.patch({ status: `🔨 ${mcpTool.originalName ?? mcpTool.name}${detail}` });
+          },
+        });
       } catch (e) {
         return { result: String(e), isError: true };
       } finally {

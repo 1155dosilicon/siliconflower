@@ -1,6 +1,4 @@
-# Pushing a tag vX.Y.Z builds the agent and the desktop app on each system and publishes
-# the release with them. Publishing straight away keeps one release per tag: a draft left
-# behind invites someone to publish a second, empty release on the same tag.
+# Pushing a tag vX.Y.Z builds the standalone Linux x86_64 CLI binary and publishes the release.
 name: Release
 
 on:
@@ -12,25 +10,9 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            dist: dist:win
-            agent: dist/siliconflower.exe
-            agent_name: siliconflower-portatil-windows-x64.exe
-            app: dist-desktop/Siliconflower-Setup-*.exe
-            extra: ""
-          - os: ubuntu-latest
-            dist: dist:linux
-            agent: dist/siliconflower
-            agent_name: siliconflower-portatil-linux-x64
-            app: dist-desktop/Siliconflower-*.AppImage dist-desktop/Siliconflower-*.deb
-            extra: scripts/install-appimage.sh
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    name: linux-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -54,33 +36,24 @@ jobs:
         run: bun scripts/release-notes.ts "${GITHUB_REF_NAME}" > release-notes.md
 
       - name: Install
-        run: |
-          bun install --frozen-lockfile
-          bun install --cwd desktop --frozen-lockfile
+        run: bun install --frozen-lockfile
 
       - name: Typecheck and test
         run: |
           bun run typecheck
-          bun run typecheck:desktop
           bun test
 
-      - name: Build agent
+      - name: Build CLI
         run: bun run build
-
-      - name: Build desktop app
-        run: bun run --cwd desktop ${{ matrix.dist }}
 
       - name: Collect files
         shell: bash
         run: |
           mkdir -p upload
-          cp "${{ matrix.agent }}" "upload/${{ matrix.agent_name }}"
-          cp ${{ matrix.app }} upload/
-          if [ -n "${{ matrix.extra }}" ]; then cp ${{ matrix.extra }} upload/; fi
+          cp dist/siliconflower upload/siliconflower-linux-x64
 
       - uses: softprops/action-gh-release@v3
         with:
-          # Without a name the release is titled with the tag ("v0.16.0").
           name: Siliconflower ${{ steps.version.outputs.version }}
           draft: false
           make_latest: true

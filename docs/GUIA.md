@@ -1,110 +1,61 @@
 # Guia de uso do Siliconflower
 
-O [README](../README.md) é o resumo. Este guia traz os detalhes: instalação em cada sistema, a interface, a configuração completa, o agente no terminal, o servidor MCP e o que fazer quando algo dá errado.
+O [README](../README.md) é o resumo. Este guia traz os detalhes: instalação no Linux, CLI interativa, configuração completa, `siliconflower run`, servidor MCP e o que fazer quando algo dá errado.
 
 - [Instalação](#instalação)
-- [Interface](#interface)
+- [CLI interativa](#cli-interativa)
 - [Configuração](#configuração)
 - [No terminal (`siliconflower run`)](#no-terminal-siliconflower-run)
 - [Servidor MCP (`siliconflower mcp`)](#servidor-mcp-siliconflower-mcp)
 - [Diagnóstico](#diagnóstico)
 - [Problemas comuns](#problemas-comuns)
 
-O mesmo código roda em todos os sistemas; o que muda entre eles está em [PLATAFORMAS.md](PLATAFORMAS.md).
+Requisitos de plataforma: [PLATAFORMAS.md](PLATAFORMAS.md).
 
 ---
 
 ## Instalação
 
-### Windows
+### Binário standalone (Linux x86_64)
 
-Baixe `Siliconflower-Setup-<versão>.exe` na [última versão](https://github.com/1155dosilicon/siliconflower/releases/latest) (Windows 10 ou 11, x64). O instalador não pede administrador e não é assinado: se o SmartScreen avisar, clique em **Mais informações** > **Executar assim mesmo**. No Windows, o agente usa o Windows PowerShell 5.1, que já vem no sistema.
+Baixe `siliconflower-linux-x64` na [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest):
 
-### Linux
-
-Há três jeitos de instalar o app:
-
-| Jeito | Para quem | Onde fica / como remover |
-| :--- | :--- | :--- |
-| `sudo apt install ./Siliconflower-<versão>-amd64.deb` | Debian, Ubuntu, elementary e derivados | `/opt/Siliconflower`; `sudo apt remove siliconflower-desktop` |
-| `bash install-appimage.sh Siliconflower-<versão>-x86_64.AppImage` | só o seu usuário, sem senha, qualquer distribuição | `~/.local/share/siliconflower-desktop`; rode de novo com `--uninstall` |
-| AppImage direto (`chmod +x` e abrir) | testar sem instalar | precisa de FUSE 2 (`libfuse2t64`) |
-
-O `.deb` e o script não precisam de FUSE, e o script também atualiza o app. Nenhum deles apaga sua configuração e suas conversas.
-
-> [!WARNING]
-> **Não instale o pacote `fuse`** (`apt install fuse`). No Ubuntu 24.04, no elementary OS 8 e derivados, ele remove o `fuse3` e parte da área de trabalho (Flatpak, portais, arquivos). Se já instalou, `sudo apt install fuse3` e os pacotes removidos (veja `/var/log/apt/history.log`) desfazem o estrago.
-
-### Requisitos no Linux
-
-| Item | App de desktop | Agente avulso |
-| :--- | :--- | :--- |
-| Arquitetura | x86_64 (sem ARM nem 32 bits) | x86_64 (sem ARM nem 32 bits) |
-| CPU | qualquer x86_64 | SSE4.2 (Intel 2008 / AMD 2011 em diante); não exige AVX2 |
-| glibc | **2.25+** | 2.17+ |
-| Kernel | qualquer atual | 3.10+ (5.6+ recomendado pelo Bun) |
-| Distribuição (estimativa) | Ubuntu 18.04, Debian 10, elementary OS 5, Mint 19, Fedora 28 ou mais novas | Ubuntu 14.04, Debian 8, RHEL/CentOS 7 ou mais novas |
-| Bibliotecas | GTK 3, NSS, libnotify, libsecret, libgbm, ALSA, libXss, libXtst, AT-SPI, `xdg-utils` (o `.deb` instala) | só a glibc |
-| Opcionais | FUSE 2 (`libfuse2t64`), só para abrir o AppImage direto | `git` (worktrees); `xdg-open`, para o `gui` abrir o navegador |
-
-Testado de verdade no elementary OS 8 e no Ubuntu 24.04. No Ubuntu 14.04 e 16.04 o app não abre (`GLIBC_2.25 not found`); o agente avulso deve funcionar, sem teste.
-
-### Agente avulso (sem o app)
-
-Baixe `siliconflower-portatil-windows-x64.exe` (Windows) ou `siliconflower-portatil-linux-x64` (Linux), renomeie para `siliconflower.exe` ou `siliconflower` e coloque numa pasta do `PATH` (`~/.local/bin` no Linux). Dentro da pasta do projeto, `siliconflower gui` abre a interface no navegador e, na primeira vez, o assistente de configuração no terminal. Sem argumentos, o comando só mostra a ajuda.
+```bash
+chmod +x siliconflower-linux-x64
+mv siliconflower-linux-x64 ~/.local/bin/siliconflower
+```
 
 ### A partir do código-fonte
 
-Requer [Bun >= 1.3](https://bun.sh). Sem Bun, os subcomandos que não são `gui` rodam com Node.js >= 20 após `npm install` (`node bin/siliconflower.js`).
+Requer [Bun >= 1.3](https://bun.sh):
 
 ```bash
-git clone https://github.com/1155dosilicon/siliconflower.git
-cd siliconflower
+git clone https://github.com/1155dosilicon/siliconflower-linux.git
+cd siliconflower-linux
 bun install
-bun run start -- gui     # abre a interface (assistente de configuração na 1ª vez)
+bun start                # abre a CLI interativa (assistente de configuração na 1ª vez)
 
-bun run build            # gera dist/siliconflower (dist/siliconflower.exe no Windows)
-npm run install:bin      # Linux: ~/.local/bin; Windows: %LOCALAPPDATA%\Programs\siliconflower + PATH
+bun run build            # gera dist/siliconflower
+npm run install:bin      # copia para ~/.local/bin/siliconflower
 ```
-
-Abra um novo terminal depois do `install:bin`. Para gerar o app de desktop, veja [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ---
 
-## Interface
+## CLI interativa
 
-Vale para o app e para o navegador.
+Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente de configuração pede provedor, chave e modelo.
 
 | Ação | Como |
 | :--- | :--- |
-| Enviar / quebrar linha | `Enter` / `Shift+Enter` |
-| Cancelar a resposta ou a pergunta em andamento | `Esc` ou **Parar** |
-| Modo de trabalho | seletor **Modo**: `ultracódigo` (o modo `programação`), `sistema` ou `plano` |
-| Raciocínio | seletor **Pensamento**: `none`, `low`, `medium`, `high`, `max`, `ultra` (os dois últimos só existem em alguns provedores; se o seu recusar, o pedido segue com `high`) |
-| Conversas | lateral: **+ Nova conversa**, clique para retomar, **✎** para renomear, **×** para apagar; o campo de busca aparece com duas ou mais |
-| Editar a última mensagem | botão **Editar** ao passar o mouse sobre ela |
-| Anexar | botão 📎, colar ou arrastar uma imagem (áudio e vídeo só na API Xiaomi MiMo) |
-| Conferir se está tudo funcionando | **🩺 Diagnóstico** (veja [Diagnóstico](#diagnóstico)) |
+| Enviar / quebrar linha | `Enter` / `Alt+Enter` (ou colar texto multi-linha) |
+| Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
+| Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode [prog\|sistema\|plano]` |
+| Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
+| Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new` |
+| MCP, skills, diagnóstico e logs | `/mcp`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
+| Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
-Enquanto o agente trabalha, aparece **Pensando...** (o texto do raciocínio não é mostrado) e cada ferramenta ganha um cartão com argumentos e resultado. As conversas ficam salvas por projeto; uma resposta só é salva ao terminar ou ser interrompida.
-
-**Modos:** `programação` (que a interface mostra como **ultracódigo**, só no nome) e `sistema` só mudam o foco do prompt (código ou administração do sistema) e não limitam nada. `plano` só deixa ler, buscar e perguntar: edições, comandos, subagentes e MCP ficam bloqueados.
-
-### App de desktop
-
-Cada projeto abre em sua própria janela, com seu agente:
-
-- `Ctrl+O` abre outra pasta;
-- `Ctrl+Shift+O` mostra a tela inicial (os recentes e o **🩺 Diagnóstico**);
-- **Arquivo > Configurações** (`Ctrl+,`) muda provedor, chave e modelo. **Testar conexão** confere antes de salvar; a chave nunca volta para a tela.
-
-Fechar a janela encerra o agente e os comandos em background daquele projeto. Reabrir começa com uma conversa vazia; a anterior está na lateral.
-
-**Variáveis de ambiente e PATH:** aberto pelo menu, o app não lê o `.bashrc`/`.zshrc`. O que só é definido ali (`SILICONFLOWER_API_KEY`, ou o `PATH` do nvm, usado por `npx` em MCP e hooks) não chega ao agente. Defina em `~/.profile` ou `~/.config/environment.d/` (Linux) ou nas variáveis de ambiente do usuário (Windows), ou use caminhos completos no `config.json`.
-
-### No navegador (`siliconflower gui`)
-
-Rode **dentro da pasta do projeto**: ela é a pasta de trabalho do agente. A página abre no navegador padrão; com `--no-open`, só imprime a URL. Para vários projetos, rode um `gui` em cada pasta. Fechar a aba encerra o agente em cerca de 15 s (`Ctrl+C` no terminal encerra na hora). A URL traz um token de acesso: não a compartilhe.
+**Modos:** `programação` e `sistema` mudam o foco do prompt e não restringem ferramentas. `plano` é somente leitura: bloqueia edições, comandos, subagentes e MCP.
 
 ---
 

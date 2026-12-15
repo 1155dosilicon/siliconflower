@@ -1,4 +1,4 @@
-import type { Mode } from "./types.js";
+import type { McpTool, Mode } from "./types.js";
 
 const PLAN_READ_ONLY_TOOLS = new Set([
   "read_file",
@@ -22,15 +22,25 @@ const PLAN_READ_ONLY_TOOLS = new Set([
 /** Tools whose read-only use depends on the `action` argument (see isToolAllowedInMode). */
 const ACTION_GATED_TOOLS = new Set(["manage_background_task", "memory", "artifact"]);
 
+/**
+ * An MCP tool is allowed under read-only policies only when the server explicitly declares
+ * `readOnlyHint: true` and does not declare `destructiveHint: true` (e.g. `lsp_*` in anvil-unix).
+ */
+export function isReadOnlyMcpTool(tool?: Pick<McpTool, "server" | "annotations">): boolean {
+  if (!tool || tool.server === "builtin" || tool.server === "skill") return false;
+  return tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
+}
+
 /** Whether a tool has any use under the read-only policy, to leave the others out of the schema list. */
-export function hasReadOnlyUse(name: string): boolean {
-  return PLAN_READ_ONLY_TOOLS.has(name) || ACTION_GATED_TOOLS.has(name);
+export function hasReadOnlyUse(name: string, tool?: Pick<McpTool, "server" | "annotations">): boolean {
+  return PLAN_READ_ONLY_TOOLS.has(name) || ACTION_GATED_TOOLS.has(name) || isReadOnlyMcpTool(tool);
 }
 
 export function isToolAllowedInMode(
   mode: Mode,
   name: string,
-  args: Record<string, unknown> = {}
+  args: Record<string, unknown> = {},
+  tool?: Pick<McpTool, "server" | "annotations">
 ): boolean {
   if (mode !== "plano") return true;
   if (name === "manage_background_task") {
@@ -38,5 +48,5 @@ export function isToolAllowedInMode(
   }
   if (name === "memory") return args.action === "recall";
   if (name === "artifact") return args.action === "read" || args.action === "list";
-  return PLAN_READ_ONLY_TOOLS.has(name);
+  return PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyMcpTool(tool);
 }

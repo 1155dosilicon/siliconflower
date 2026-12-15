@@ -1,5 +1,4 @@
-# Typecheck and tests on Windows and Linux: the same code runs on both, and a change made
-# on one system must not break the other (docs/PLATAFORMAS.md).
+# Typecheck, tests and standalone build on Linux x86_64.
 name: CI
 
 on:
@@ -33,13 +32,9 @@ jobs:
         run: bun scripts/check-changes.ts "${{ github.event.pull_request.base.sha || github.event.before }}"
 
   test:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    name: linux-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -56,11 +51,5 @@ jobs:
       - name: Test
         run: bun test
 
-      - name: Install desktop
-        run: bun install --cwd desktop --frozen-lockfile
-
-      - name: Typecheck desktop
-        run: bun run typecheck:desktop
-
-      - name: Build agent
+      - name: Build CLI
         run: bun run build

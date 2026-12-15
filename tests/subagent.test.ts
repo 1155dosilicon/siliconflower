@@ -6,12 +6,14 @@ import {
   buildSubagentSystemPrompt,
   getSubagentSession,
   isSubagentToolAllowed,
+  resolveSubagentReasoning,
   runSubagentTask,
   sendSubagentMessage,
   subagentTools,
 } from "../src/services/subagent.js";
+import type { McpManager } from "../src/mcp.js";
 import { killBackgroundTask } from "../src/services/background-tasks.js";
-import type { AppConfig } from "../src/types.js";
+import type { AppConfig, McpTool } from "../src/types.js";
 
 describe("subagent service", () => {
   const mockConfig: AppConfig = {
@@ -120,5 +122,44 @@ describe("subagent service", () => {
     const res = await sendSubagentMessage("non_existent_session", "followup", mockConfig);
     expect(res.isError).toBe(true);
     expect(res.result).toContain("não encontrada");
+  });
+
+  test("inherits MCP tools respecting read-only roles and injects MCP instructions", async () => {
+    const roTool: McpTool = {
+      server: "anvil",
+      name: "mcp_anvil_lsp_hover_11111111",
+      originalName: "lsp_hover",
+      inputSchema: { type: "object", properties: {} },
+      annotations: { readOnlyHint: true },
+    };
+    const rwTool: McpTool = {
+      server: "anvil",
+      name: "mcp_anvil_rust_cargo_22222222",
+      originalName: "rust_cargo",
+      inputSchema: { type: "object", properties: {} },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    };
+    const fakeMcp = {
+      allTools: () => [roTool, rwTool],
+      serverInstructions: () => [{ server: "anvil", instructions: "Prefira lsp_hover para tipos." }],
+    } as unknown as McpManager;
+
+    expect(subagentTools("research", fakeMcp).map((t) => t.name)).toContain(roTool.name);
+    expect(subagentTools("research", fakeMcp).map((t) => t.name)).not.toContain(rwTool.name);
+    expect(subagentTools("coder", fakeMcp).map((t) => t.name)).toContain(rwTool.name);
+    expect(subagentTools("verification", fakeMcp).map((t) => t.name)).toContain(rwTool.name);
+    expect(isSubagentToolAllowed("research", roTool.name, {}, roTool)).toBe(true);
+    expect(isSubagentToolAllowed("research", rwTool.name, {}, rwTool)).toBe(false);
+
+    const prompt = await buildSubagentSystemPrompt("research", "checar tipos", undefined, undefined, fakeMcp.serverInstructions());
+    expect(prompt).toContain('<instrucoes_mcp server="anvil">');
+    expect(prompt).toContain("Prefira lsp_hover para tipos.");
+  });
+
+  test("resolves role-appropriate reasoning instead of forcing none", () => {
+    expect(resolveSubagentReasoning("coder", "https://api.deepseek.com/v1", "high")).toBe("high");
+    expect(resolveSubagentReasoning("research", "https://api.deepseek.com/v1", "high")).toBe("low");
+    expect(resolveSubagentReasoning("research", "https://api.xiaomimimo.com/v1", "high")).toBe("high");
+    expect(resolveSubagentReasoning("coder", "https://api.deepseek.com/v1", "none")).toBe("none");
   });
 });

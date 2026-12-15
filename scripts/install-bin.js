@@ -1,23 +1,17 @@
 #!/usr/bin/env node
 /**
- * Cross-platform install launcher.
- * Windows -> scripts/install.ps1; Unix -> scripts/install.sh
+ * Linux install launcher -> scripts/install.sh
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-const here = dirname(fileURLToPath(import.meta.url));
-
-if (process.platform === "win32") {
-  const result = spawnSync(
-    "powershell",
-    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(here, "install.ps1")],
-    { stdio: "inherit", shell: false }
-  );
-  process.exit(result.status ?? 1);
+if (process.platform !== "linux") {
+  console.error("O Siliconflower suporta apenas Linux x86_64.");
+  process.exit(1);
 }
 
+const here = dirname(fileURLToPath(import.meta.url));
 const result = spawnSync("bash", [join(here, "install.sh")], {
   stdio: "inherit",
   shell: false,

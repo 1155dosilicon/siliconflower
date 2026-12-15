@@ -1,11 +1,11 @@
 // CI check: a change to the code must come with a CHANGELOG line, and one that touches
 // behavior should say whether the docs were reviewed.
 //   bun scripts/check-changes.ts <base-ref>
-// Fails when src/, desktop/src/ or scripts/ changed since <base-ref> and CHANGELOG.md did not.
+// Fails when src/, scripts/ or bin/ changed since <base-ref> and CHANGELOG.md did not.
 // Commits whose message has [skip changelog] (refactors, tests) are allowed through.
 import { spawnSync } from "node:child_process";
 
-const CODE = /^(src|desktop\/src|scripts|bin)\//;
+const CODE = /^(src|scripts|bin)\//;
 const DOCS = /^(README\.md|docs\/|SECURITY\.md|CONTRIBUTING\.md|AGENTS\.md)/;
 
 export interface ChangeReport {

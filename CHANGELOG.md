@@ -6,6 +6,13 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Adicionado
+- Suporte de primeira classe a servidores MCP (como `anvil-unix`): captura e injeção de `instructions` do handshake no system prompt, preservação de `annotations` (`readOnlyHint`/`destructiveHint`) liberando ferramentas MCP somente leitura no modo `plano` e em subagentes `research`/`plan`, acesso a MCP e herança de `reasoning` em subagentes, `timeoutMs`/`cwd`/`enabled` por servidor (padrão 300 s), `notifications/progress` com `resetTimeoutOnProgress`, captura de `stderr` stdio no log e em `/mcp <servidor>`, resolução de nomes curtos não ambíguos (`originalName`), suporte a `structuredContent` e encaminhamento de imagens MCP como mídia (`src/mcp.ts`, `src/tool-policy.ts`, `src/modes.ts`, `src/session.ts`, `src/services/subagent.ts`).
+- `LoopGuard` agora reconhece respostas assíncronas de indexação LSP (`"indexing": true` / `"complete": false`) com tolerância maior antes de alertar loop (`src/turn-limits.ts`).
+
+### Alterado
+- **CLI-first e somente Linux x86_64**: removidos o app de desktop em Electron (`desktop/`), a interface web (`src/gui/` e subcomando `siliconflower gui`) e o suporte a Windows (PowerShell, `install.ps1`, CI/release Windows). O comando `siliconflower` volta a abrir diretamente a CLI interativa no terminal em ANSI puro (sem Ink/React), com banner ASCII, Markdown colorido, barra de status, atalhos (`Shift+Tab`, `Ctrl+T`, `Esc`/`Ctrl+C`) e comandos `/` (`src/cli/`, `src/ascii.ts`, `src/shell.ts`, `src/platform.ts`).
+
 ## [0.18.1] - 2026-11-25
 
 ### Corrigido

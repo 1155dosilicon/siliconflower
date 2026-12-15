@@ -1,6 +1,6 @@
 // Prepares a release in one step, so no file is forgotten:
 //   bun run release 0.11.0
-// Bumps package.json, desktop/package.json, src/version.ts and the README badge, and turns
+// Bumps package.json, src/version.ts and the README badge, and turns
 // CHANGELOG's [Unreleased] into the new version's section. It does not commit nor tag: it
 // prints what changed since the last tag, for the docs review, and the commands to run.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -69,7 +69,7 @@ function main(): void {
   const changelog = readFileSync(changelogPath, "utf8");
   if (!unreleasedBody(changelog)) fail("A secao [Unreleased] do CHANGELOG.md esta vazia: nada para lancar.");
 
-  const paths = ["package.json", "desktop/package.json", "src/version.ts", "README.md"];
+  const paths = ["package.json", "src/version.ts", "README.md"];
   const files = Object.fromEntries(paths.map((p) => [p, readFileSync(join(root, p), "utf8")]));
   const bumped = bumpFiles(files, from, to);
   for (const [p, text] of Object.entries(bumped)) writeFileSync(join(root, p), text);
@@ -79,7 +79,7 @@ function main(): void {
   console.log(`Versao ${from} -> ${to}: ${[...paths, "CHANGELOG.md"].join(", ")}.`);
   if (lastTag) {
     console.log(`\nCodigo alterado desde ${lastTag}:`);
-    console.log(git(["diff", "--stat", lastTag, "HEAD", "--", "src", "desktop/src", "scripts"]) || "(nada)");
+    console.log(git(["diff", "--stat", lastTag, "HEAD", "--", "src", "scripts"]) || "(nada)");
     console.log(`\nDocs alteradas desde ${lastTag}:`);
     console.log(git(["diff", "--stat", lastTag, "HEAD", "--", "README.md", "docs", "SECURITY.md", "CONTRIBUTING.md", "AGENTS.md"]) || "(nenhuma)");
   }

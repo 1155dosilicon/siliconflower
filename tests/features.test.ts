@@ -4,10 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationStore, cleanTitle, type ConversationBody } from "../src/services/conversations.js";
 import { AgentSession } from "../src/session.js";
-import { MAX_MESSAGE_BYTES, parseUploads, startGuiServer } from "../src/gui/server.js";
-import { highlightTokens } from "../src/gui/client/markdown.js";
 import { McpManager } from "../src/mcp.js";
-import { parseMcp } from "../desktop/src/settings.js";
 import { killAllBackgroundTasks, startBackgroundCommand } from "../src/services/background-tasks.js";
 import type { ChatOptions } from "../src/llm.js";
 import type { AppConfig, ChatMessage, StreamEvent } from "../src/types.js";
@@ -22,7 +19,6 @@ afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
-const isWin = process.platform === "win32";
 const CONFIG: AppConfig = { baseURL: "http://127.0.0.1:9/v1", apiKey: "k", model: "teste", reasoning: "none", mcpServers: {} };
 const body = (text = "oi"): ConversationBody => ({ history: [{ role: "user", content: text }], messages: [{ role: "user", content: text }], activities: [], todos: [] });
 const echo = async function* (opts: ChatOptions): AsyncGenerator<StreamEvent> {
@@ -133,21 +129,10 @@ describe("files attached in the interface", () => {
     expect(session.getState().error).toContain("no máximo 4");
     expect(turns).toBe(0);
   });
-
-  test("the page cannot send anything else in place of the files", () => {
-    expect(parseUploads(undefined)).toEqual([]);
-    expect(parseUploads([{ name: "a.png", data: PNG }])).toEqual([{ name: "a.png", data: PNG }]);
-    expect(parseUploads("x")).toBeNull();
-    expect(parseUploads([{ name: "a.png", data: "não é base64!" }])).toBeNull();
-    expect(parseUploads([{ name: "", data: PNG }])).toBeNull();
-    expect(parseUploads([{ name: "a".repeat(300), data: PNG }])).toBeNull();
-    expect(parseUploads(Array.from({ length: 5 }, () => ({ name: "a.png", data: PNG })))).toBeNull();
-    expect(MAX_MESSAGE_BYTES).toBeGreaterThan(10 * 1024 * 1024);
-  });
 });
 
 describe("background tasks in the interface", () => {
-  test.skipIf(isWin)("a running command is in the state and can be ended from there", async () => {
+  test("a running command is in the state and can be ended from there", async () => {
     const session = new AgentSession(CONFIG, {}, { stream: echo });
     await session.start();
     try {
@@ -162,74 +147,6 @@ describe("background tasks in the interface", () => {
       await killAllBackgroundTasks();
       await session.close();
     }
-  });
-});
-
-describe("GUI protocol", () => {
-  test("a growing answer is sent in pieces, and rename and attachments arrive", async () => {
-    let release = () => {};
-    const seen: ChatMessage[][] = [];
-    const session = new AgentSession(CONFIG, {}, {
-      store: new ConversationStore(tempDir()),
-      stream: async function* (opts) {
-        seen.push(opts.messages);
-        yield { type: "text", text: "Olá" };
-        await new Promise<void>((resolve) => { release = resolve; });
-        yield { type: "text", text: ", mundo" };
-        await new Promise<void>((resolve) => { release = resolve; });
-        yield { type: "done", content: "Olá, mundo", reasoning: "", messages: [{ role: "assistant", content: "Olá, mundo" }] };
-      },
-    });
-    const server = startGuiServer(session);
-    try {
-      const base = `http://127.0.0.1:${server.port}`;
-      const login = await fetch(server.url, { redirect: "manual" });
-      const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
-      const messages: any[] = [];
-      const waiters: (() => void)[] = [];
-      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, { headers: { Cookie: cookie, Origin: base } } as any);
-      ws.addEventListener("message", (event) => {
-        messages.push(JSON.parse(String(event.data)));
-        for (const wake of waiters.splice(0)) wake();
-      });
-      const waitFor = async (check: (m: any) => boolean) => {
-        while (!messages.some(check)) await new Promise<void>((resolve) => waiters.push(resolve));
-        return messages.find(check);
-      };
-      await waitFor((m) => m.type === "hello");
-
-      ws.send(JSON.stringify({ type: "send", text: "veja", attachments: [{ name: "a.png", data: PNG }] }));
-      await waitFor((m) => m.type === "state" && m.changes.liveText === "Olá");
-      release();
-      const piece = await waitFor((m) => m.type === "state" && m.liveAppend);
-      expect(piece.liveAppend).toBe(", mundo");
-      expect("liveText" in piece.changes).toBe(false);
-      release();
-      await waitFor((m) => m.type === "state" && m.changes.conversations?.length === 1);
-      expect(seen[0]!.at(-1)!.media?.length).toBe(1);
-
-      const id = session.getState().conversationId!;
-      ws.send(JSON.stringify({ type: "rename", id, title: "Novo nome" }));
-      await waitFor((m) => m.type === "state" && m.changes.conversations?.[0]?.title === "Novo nome");
-      // Invalid attachments: the message is dropped, not sent without them.
-      ws.send(JSON.stringify({ type: "send", text: "x", attachments: "nada" }));
-      ws.send(JSON.stringify({ type: "rename", id: "../fora", title: "x" }));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(session.getState().messages.length).toBe(2);
-      ws.close();
-    } finally {
-      server.stop();
-      await session.close();
-    }
-  });
-
-  test("code is split into tokens, never HTML", () => {
-    const tokens = highlightTokens('const a = "<b>"; // nota\nreturn 42;', "ts");
-    expect(tokens.map((t) => t.text).join("")).toBe('const a = "<b>"; // nota\nreturn 42;');
-    expect(tokens.filter((t) => t.type).map((t) => `${t.type}:${t.text}`)).toEqual(["keyword:const", 'string:"<b>"', "comment:// nota", "keyword:return", "number:42"]);
-    expect(highlightTokens("# comentário\nx = 1", "python")[0]).toEqual({ type: "comment", text: "# comentário" });
-    expect(highlightTokens("# título", "markdown")).toEqual([{ type: "", text: "# título" }]);
-    expect(highlightTokens("/* aberto", "js").at(-1)?.type).toBe("comment");
   });
 });
 
@@ -301,10 +218,6 @@ if (process.argv[2] === "http") {
     const mcp = new McpManager();
     await mcp.connectAll({ vazio: {}, arquivo: { url: "file:///etc/passwd" } });
     expect(mcp.connectFailures().map((f) => f.server).sort()).toEqual(["arquivo", "vazio"]);
-    expect(parseMcp(JSON.stringify({ r: { url: "https://exemplo.com/mcp", headers: { Authorization: "Bearer x" } } })).servers)
-      .toEqual({ r: { url: "https://exemplo.com/mcp", headers: { Authorization: "Bearer x" } } });
-    expect(parseMcp(JSON.stringify({ r: { url: "ftp://x" } })).error).toContain("http");
-    expect(parseMcp(JSON.stringify({ r: { args: [] } })).error).toContain('"command" ou de uma "url"');
   });
 });
 
