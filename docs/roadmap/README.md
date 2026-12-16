@@ -19,6 +19,7 @@
 | 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
 | 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
 | 7 | ✅ mergeada na `main` | `feat/fase-7-*` (apagadas) | #12, #13, #14, #15 |
+| 8 | 📝 proposta (spec escrita, não iniciada) | — | — |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -34,6 +35,7 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 | **Fase 5** | **Multi-Provider Real, Permissões Granulares e Snapshots `/undo`** | Adapters nativos (`openai-chat`, `openai-responses`, `anthropic-messages` com `cache_control`, `google-gemini`), catálogo de modelos/janelas/perfis, motor `allow`/`ask`/`deny` + hooks bloqueantes, snapshots Git isolados por turno (`/undo`, `/diff`) | — |
 | **Fase 6** | **Acabamento CLI nível OpenCode / Claude Code** | Autocomplete `@arquivo` e `/comandos`, diff colorido side/unified, streaming de `execute_command` e `notifications/progress`, troca de modelo/MCP em runtime, agentes customizáveis (`~/.siliconflower/agents/*.md`) | — |
 | **Fase 7** | **Distribuição, Confiança e Controle do Usuário** | `siliconflower upgrade` com checksum, aviso de nova versão, testes e2e da CLI em PTY com provedor falso, `/permissions`/`/hooks` e `/tasks` na CLI | [fase-7-distribuicao-controle.md](./fase-7-distribuicao-controle.md) |
+| **Fase 8** | **Paridade MCP, Mídia Nativa e Extensibilidade** | Cliente MCP completo (`elicitation`, `sampling`, `completion`, `logging`), PDF e áudio/vídeo nos adaptadores nativos, agentes customizados como subagentes, comandos `/` customizados, hooks de ciclo de vida e `/cost` em dinheiro | [fase-8-paridade-extensibilidade.md](./fase-8-paridade-extensibilidade.md) |
 
 ---
 
@@ -158,3 +160,16 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 - [x] **Testes end-to-end da CLI real (PTY + provedor falso)**: fluxo interativo de verdade no CI (banner, turno com streaming, saída ao vivo, autocomplete, permissão `[S]im/[N]ão/[E]sta sessão/[P]rojeto`, cancelamento com `Esc`, `/undo`, `/diff`) e fluxos sem TTY (`run --json`, handshake MCP).
 - [x] **`/permissions` e `/hooks` na CLI**: listar regras/hooks efetivos com origem e adicionar/remover regras no `config.json` sem editá-lo à mão.
 - [x] **`/tasks` na CLI**: listar comandos e subagentes em background, ver detalhe e encerrar (`/tasks stop <id|all>`).
+
+---
+
+## Fase 8 — Paridade MCP, Mídia Nativa e Extensibilidade (proposta)
+
+> Especificação completa em [fase-8-paridade-extensibilidade.md](./fase-8-paridade-extensibilidade.md). Implementação não iniciada: primeiro PR só de spec, depois branches `feat/fase-8-*`.
+
+- [ ] **Cliente MCP completo**: `elicitation`, `sampling`, `completion` e `logging` do lado cliente (hoje só `roots` é anunciado).
+- [ ] **Mídia nativa**: PDF em `read_media`/anexos e áudio/vídeo/PDF nos adaptadores Anthropic, Gemini e Responses, com recusa clara onde a API não aceita.
+- [ ] **Agentes customizados como subagentes**: `run_task` com `agent` aplicando prompt, modelo, permissões e MCP do agente.
+- [ ] **Comandos `/` customizados**: `~/.siliconflower/commands/*.md` e `<projeto>/.siliconflower/commands/*.md` com `$ARGUMENTS`, autocomplete e `/commands`.
+- [ ] **Hooks de ciclo de vida**: `onPromptSubmit`, `onCompact` e `onTurnEnd`.
+- [ ] **`/cost` em dinheiro**: `prices` opcional no `config.json` e custo do turno/sessão na CLI e no `run --json`.
