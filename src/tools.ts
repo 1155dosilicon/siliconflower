@@ -17,8 +17,8 @@ import { diagnosticsFeedback } from "./services/diagnostics.js";
 import type { LspManager } from "./services/lsp.js";
 import { generateRepoMap, findSymbolInRepo } from "./services/repomap.js";
 import { saveMemory, recallMemories, forgetMemory } from "./services/memory.js";
-import { loadMedia } from "./services/media.js";
-import { isXiaomiMimoEndpoint } from "./reasoning.js";
+import { loadMedia, mediaKindsFor } from "./services/media.js";
+
 import { enterWorktree, exitWorktree, listWorktrees } from "./services/worktree.js";
 import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile, hookBlockReason } from "./core/hooks.js";
 import { processToolOutput } from "./context.js";
@@ -198,7 +198,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "read_media",
     description:
-      "Envia um arquivo local de imagem, áudio ou vídeo para você ver ou ouvir, como um print de erro ou uma gravação. Imagem: JPEG, PNG, GIF, WebP, BMP. Áudio: MP3, WAV, FLAC, M4A, OGG. Vídeo: MP4, MOV, AVI, WMV. Até 37 MB. Áudio e vídeo só funcionam na API Xiaomi MiMo. Para arquivos de texto, use read_file.",
+      "Envia um arquivo local de imagem, áudio, vídeo ou PDF para você ver ou ouvir, como um print de erro, uma gravação ou um documento. Imagem: JPEG, PNG, GIF, WebP, BMP. Áudio: MP3, WAV, FLAC, M4A, OGG. Vídeo: MP4, MOV, AVI, WMV. PDF: .pdf. Até 37 MB. Áudio e vídeo só funcionam na API Xiaomi MiMo e na Gemini; PDF só na Anthropic, Gemini e Responses. Para arquivos de texto, use read_file.",
     concurrencySafe: true,
     inputSchema: {
       type: "object",
@@ -214,7 +214,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       try {
         const attachment = await loadMedia(path, {
-          allowAudioVideo: isXiaomiMimoEndpoint(ctx?.config?.baseURL ?? ""),
+          ...(ctx?.config ? mediaKindsFor(ctx.config) : { allowAudioVideo: false, allowDocument: false }),
           fps: a.fps,
           mediaResolution: a.mediaResolution,
         });
@@ -479,7 +479,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "run_task",
     description:
-      "Lança um subagente autônomo para pesquisa, implementação ou verificação. Ele não vê esta conversa, mas herda os servidores MCP conectados (papéis research e plan acessam apenas ferramentas MCP somente leitura). Sem runInBackground, o agente espera o fim, e chamadas da mesma resposta rodam uma após a outra. Para trabalho em paralelo, use runInBackground e acompanhe pelo ID com manage_background_task.",
+      "Lança um subagente autônomo para pesquisa, implementação ou verificação. Ele não vê esta conversa, mas herda os servidores MCP conectados (papéis research e plan acessam apenas ferramentas MCP somente leitura). Use o campo `agent` para delegar a um agente customizado (~/.siliconflower/agents/<nome>.md ou .siliconflower/agents/<nome>.md), que aplica o próprio prompt, modelo, permissões e filtro de MCP; os agentes disponíveis aparecem na seção \"Agentes customizados\" do prompt de sistema. Sem runInBackground, o agente espera o fim, e chamadas da mesma resposta rodam uma após a outra. Para trabalho em paralelo, use runInBackground e acompanhe pelo ID com manage_background_task.",
     inputSchema: {
       type: "object",
       properties: {
@@ -488,7 +488,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         role: {
           type: "string",
           enum: ["general", "research", "verification", "plan", "coder", "custom"],
-          description: "research e plan são somente leitura; verification relata sem corrigir; coder implementa; custom usa customPrompt. Padrão: general",
+          description: "research e plan são somente leitura; verification relata sem corrigir; coder implementa; custom usa customPrompt. Padrão: general. Mutuamente exclusivo com agent",
+        },
+        agent: {
+          type: "string",
+          description: "Nome de um agente customizado (veja a seção Agentes customizados do prompt). Aplica o prompt, o modelo, o raciocínio, as permissões e o filtro de MCP do agente. Mutuamente exclusivo com role",
         },
         customPrompt: { type: "string", description: "Instrução de persona personalizada quando role='custom'" },
         runInBackground: { type: "boolean", description: "Executar em background sem bloquear o agente principal" },
@@ -502,7 +506,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       }
       const desc = String(a.description);
       const prompt = String(a.prompt);
-      const role = (a.role as any) || "general";
+      const agent = a.agent !== undefined ? String(a.agent).trim() : undefined;
+      if (agent && a.role) return { result: "Informe role ou agent, não os dois: o agente customizado já define o papel.", isError: true };
+      // With an agent the role comes from the agent's definition (the two are mutually exclusive).
+      const role = agent !== undefined ? undefined : (a.role as any) || "general";
       const customPrompt = a.customPrompt ? String(a.customPrompt) : undefined;
       const runInBackground = Boolean(a.runInBackground);
       const baseCwd = cwdOf(ctx);
@@ -517,6 +524,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           prompt,
           role,
           customPrompt,
+          ...(agent !== undefined ? { agent } : {}),
           runInBackground,
           mcp: ctx.mcp,
           reasoning: ctx.reasoning,

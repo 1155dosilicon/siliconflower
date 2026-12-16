@@ -1,4 +1,6 @@
 import { hooksOverview, type HookEvent } from "../core/hooks.js";
+import { expandCommand, loadCommands } from "../commands.js";
+import { formatMoney } from "../cost.js";
 import { formatDoctorReport, runDoctor } from "../doctor.js";
 import { formatTokenCount } from "../context.js";
 import { tailLogs } from "../logger.js";
@@ -30,6 +32,8 @@ export const SLASH_COMMANDS: { name: string; hint: string }[] = [
   { name: "/tasks", hint: "tarefas em background e subagentes (detalhe, stop)" },
   { name: "/new", hint: "nova conversa" },
   { name: "/compact", hint: "compacta o histórico" },
+  { name: "/commands", hint: "comandos / customizados carregados" },
+  { name: "/cost", hint: "tokens e custo em dinheiro do turno e da sessão" },
   { name: "/undo", hint: "desfaz o último turno" },
   { name: "/diff", hint: "diff acumulado da sessão" },
   { name: "/conversations", hint: "conversas salvas do projeto" },
@@ -138,7 +142,7 @@ function taskRows(session: AgentSession): TaskRow[] {
       status: sub.running ? "running" : "idle",
       description: sub.description,
       ...(sub.cwd ? { cwd: sub.cwd } : {}),
-      role: sub.role,
+      role: sub.agent ?? sub.role,
       startedAt: sub.createdAt,
       ...(last?.content ? { result: last.content } : {}),
     });
@@ -226,37 +230,48 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       return "handled";
 
     case "/help":
-    case "/h":
-      write(
-        [
-          s.bold(s.blue("Comandos disponíveis:")),
-          `  ${s.cyan("/mode")} [prog|sistema|plano]   alterna o modo (atalho: ${s.yellow("Shift+Tab")})`,
-          `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
-          `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
-          `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
-          `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset | bypass [on|off|save]]  regras de permissão e bypass`,
-          `  ${s.cyan("/hooks")}                        hooks efetivos por evento e origem`,
-          `  ${s.cyan("/tasks")} [id | stop <id|all>]   tarefas em background e subagentes da sessão`,
-          `  ${s.cyan("/new")}                          inicia uma nova conversa`,
-          `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
-          `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
-          `  ${s.cyan("/diff")}                         mostra o diff acumulado desta sessão`,
-          `  ${s.cyan("/conversations")}                lista conversas salvas do projeto`,
-          `  ${s.cyan("/resume")} <n|id>                reabre uma conversa salva`,
-          `  ${s.cyan("/mcp")}                          status dos servidores MCP e ferramentas`,
-          `  ${s.cyan("/skills")}                       lista skills carregadas`,
-          `  ${s.cyan("/doctor")} [--fix]               roda o diagnóstico do ambiente`,
-          `  ${s.cyan("/logs")} [linhas]                mostra últimas linhas do log`,
-          `  ${s.cyan("/mcp:<servidor>:<prompt>")} [args] executa um prompt MCP (arg=valor)`,
-          `  ${s.gray("/mcp <servidor> | /mcp reconnect|on|off <servidor> | resources|prompts [servidor]")}`,
-          `  ${s.cyan("/clear")}                        limpa a tela (${s.yellow("Ctrl+L")})`,
-          `  ${s.cyan("/exit")}                         encerra o siliconflower (${s.yellow("Ctrl+D")})`,
-          s.gray("Durante uma resposta: Esc ou Ctrl+C cancela o turno atual."),
-          s.gray("No prompt: Tab/Enter aceita /comando; Tab aceita @arquivo; ↑/↓ escolhem na lista."),
-          "",
-        ].join("\n")
+    case "/h": {
+      const customCommands = await loadCommands(session.cwd, { reserved: SLASH_COMMANDS.map((c) => c.name) });
+      const lines = [
+        s.bold(s.blue("Comandos disponíveis:")),
+        `  ${s.cyan("/mode")} [prog|sistema|plano]   alterna o modo (atalho: ${s.yellow("Shift+Tab")})`,
+        `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
+        `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
+        `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
+        `  ${s.cyan("/commands")}                     lista comandos / customizados (~/.siliconflower/commands e .siliconflower/commands)`,
+        `  ${s.cyan("/cost")}                         tokens e custo em dinheiro do turno e da sessão (preços no config.json)`,
+        `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset | bypass [on|off|save]]  regras de permissão e bypass`,
+        `  ${s.cyan("/hooks")}                        hooks efetivos por evento e origem`,
+        `  ${s.cyan("/tasks")} [id | stop <id|all>]   tarefas em background e subagentes da sessão`,
+        `  ${s.cyan("/new")}                          inicia uma nova conversa`,
+        `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
+        `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
+        `  ${s.cyan("/diff")}                         mostra o diff acumulado desta sessão`,
+        `  ${s.cyan("/conversations")}                lista conversas salvas do projeto`,
+        `  ${s.cyan("/resume")} <n|id>                reabre uma conversa salva`,
+        `  ${s.cyan("/mcp")}                          status dos servidores MCP e ferramentas`,
+        `  ${s.cyan("/skills")}                       lista skills carregadas`,
+        `  ${s.cyan("/doctor")} [--fix]               roda o diagnóstico do ambiente`,
+        `  ${s.cyan("/logs")} [linhas]                mostra últimas linhas do log`,
+        `  ${s.cyan("/mcp:<servidor>:<prompt>")} [args] executa um prompt MCP (arg=valor)`,
+        `  ${s.gray("/mcp <servidor> | /mcp reconnect|on|off <servidor> | resources|prompts [servidor]")}`,
+        `  ${s.cyan("/clear")}                        limpa a tela (${s.yellow("Ctrl+L")})`,
+        `  ${s.cyan("/exit")}                         encerra o siliconflower (${s.yellow("Ctrl+D")})`,
+      ];
+      if (customCommands.length) {
+        lines.push("", s.bold(s.blue("Comandos do usuário:")));
+        for (const command of customCommands) {
+          lines.push(`  ${s.cyan(`/${command.name}`)}${command.description ? ` — ${command.description}` : ""}`);
+        }
+      }
+      lines.push(
+        s.gray("Durante uma resposta: Esc ou Ctrl+C cancela o turno atual."),
+        s.gray("No prompt: Tab/Enter aceita /comando; Tab aceita @arquivo; ↑/↓ escolhem na lista."),
+        ""
       );
+      write(lines.join("\n"));
       return "handled";
+    }
 
     case "/model": {
       if (!arg) {
@@ -415,7 +430,17 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
 
     case "/hooks": {
       const overview = await hooksOverview(session.config.hooks, session.cwd);
-      const events: HookEvent[] = ["preTool", "postTool", "onEdit", "onCommand", "onSessionStart", "onSessionEnd"];
+      const events: HookEvent[] = [
+        "preTool",
+        "postTool",
+        "onEdit",
+        "onCommand",
+        "onSessionStart",
+        "onSessionEnd",
+        "onPromptSubmit",
+        "onCompact",
+        "onTurnEnd",
+      ];
       const byEvent = new Map(overview.entries.map((entry) => [entry.event, entry]));
       write(`${s.bold(s.blue("Hooks efetivos:"))}\n`);
       for (const event of events) {
@@ -435,7 +460,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           )
         );
       }
-      write(s.gray("Origens: config.json (prioridade) > hooks.json do workspace/global. preTool e onCommand podem bloquear.\n"));
+      write(s.gray("Origens: config.json (prioridade) > hooks.json do workspace/global. preTool, onCommand e onPromptSubmit podem bloquear.\n"));
       return "handled";
     }
 
@@ -512,6 +537,53 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       } else {
         write(`  ${s.gray("sem saída disponível ainda")}\n`);
       }
+      return "handled";
+    }
+
+    case "/cost": {
+      const report = session.costSummary();
+      const line = (label: string, entry: ReturnType<AgentSession["costSummary"]>["turn"]): string[] => {
+        const out = [
+          `  ${s.blue(label.padEnd(8))} ${formatTokenCount(entry.tokens)} tokens ${s.gray(`(entrada ${formatTokenCount(entry.input)}, cache ${formatTokenCount(entry.cached)}, saída ${formatTokenCount(entry.output)})`)}`,
+        ];
+        if (entry.money) {
+          out.push(
+            `  ${s.gray("        ")} ${formatMoney(entry.money.total, entry.money.currency)} ${s.gray(
+              `(entrada ${formatMoney(entry.money.input + entry.money.cacheHit, entry.money.currency)}, cache ${formatMoney(entry.money.cacheHit, entry.money.currency)}, saída ${formatMoney(entry.money.output, entry.money.currency)})`
+            )}`
+          );
+        }
+        return out;
+      };
+      write(`${s.gray("Modelo:")} ${s.bold(report.model)}${report.price ? s.gray(` (preço: ${report.price.key})`) : ""}\n`);
+      write(s.bold(s.blue("Custo do turno:")) + "\n");
+      for (const row of line("total", report.turn)) write(`${row}\n`);
+      write(s.bold(s.blue("Custo da sessão:")) + "\n");
+      for (const row of line("total", report.session)) write(`${row}\n`);
+      if (!report.price) {
+        write(
+          s.gray(
+            `Sem preço configurado para "${report.model}". Adicione "prices" no config.json (preço em moeda por 1 milhão de tokens), ex.: "${report.model}": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" }.\n`
+          )
+        );
+      } else if (!report.turn.money && !report.session.money) {
+        write(s.gray("Nenhum uso registrado ainda nesta sessão.\n"));
+      }
+      return "handled";
+    }
+
+    case "/commands": {
+      const custom = await loadCommands(session.cwd, { reserved: SLASH_COMMANDS.map((c) => c.name) });
+      if (!custom.length) {
+        write(s.gray("Nenhum comando / customizado carregado (~/.siliconflower/commands/*.md ou .siliconflower/commands/*.md).\n"));
+        return "handled";
+      }
+      write(`${s.bold(s.blue("Comandos / customizados:"))}\n`);
+      for (const command of custom) {
+        const scope = command.scope === "project" ? s.gray(" (projeto)") : s.gray(" (usuário)");
+        write(`  ${s.cyan(`/${command.name}`)}${scope}${command.description ? ` — ${command.description}` : ""}\n`);
+      }
+      write(s.gray("Use /<nome> [argumentos]; $ARGUMENTS no corpo do arquivo recebe o texto digitado.\n"));
       return "handled";
     }
 
@@ -747,6 +819,9 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       } else {
         write(s.gray(`Nenhum log stderr registrado para o servidor MCP "${server}".\n`));
       }
+      if (details.logs.length) {
+        write(`${s.blue(`logs de ${server} (notifications/message):`)}\n${details.logs.map((l) => `  ${s.gray(l)}`).join("\n")}\n`);
+      }
       return "handled";
     }
 
@@ -787,8 +862,13 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       return "handled";
     }
 
-    default:
+    default: {
+      // Custom commands (~/.siliconflower/commands and .siliconflower/commands): a prompt shortcut.
+      const custom = await loadCommands(session.cwd, { reserved: SLASH_COMMANDS.map((c) => c.name) });
+      const found = custom.find((command) => `/${command.name}` === cmd);
+      if (found) return { type: "send", text: expandCommand(found, arg), label: `/${found.name}` };
       write(s.red(`Comando desconhecido: ${cmd}. Use /help para ver os comandos.\n`));
       return "handled";
+    }
   }
 }

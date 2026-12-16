@@ -19,7 +19,7 @@
 | 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
 | 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
 | 7 | ✅ mergeada na `main` | `feat/fase-7-*` (apagadas) | #12, #13, #14, #15 |
-| 8 | 📝 proposta (spec escrita, não iniciada) | — | — |
+| 8 | 🔶 implementada na branch `feat/fase-8` (PR aberto) | `feat/fase-8` | #39 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -163,13 +163,13 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 
 ---
 
-## Fase 8 — Paridade MCP, Mídia Nativa e Extensibilidade (proposta)
+## Fase 8 — Paridade MCP, Mídia Nativa e Extensibilidade (implementada na branch `feat/fase-8`)
 
-> Especificação completa em [fase-8-paridade-extensibilidade.md](./fase-8-paridade-extensibilidade.md). Implementação não iniciada: primeiro PR só de spec, depois branches `feat/fase-8-*`.
+> Especificação completa em [fase-8-paridade-extensibilidade.md](./fase-8-paridade-extensibilidade.md). Spec e implementação na branch `feat/fase-8` (um único PR).
 
-- [ ] **Cliente MCP completo**: `elicitation`, `sampling`, `completion` e `logging` do lado cliente (hoje só `roots` é anunciado).
-- [ ] **Mídia nativa**: PDF em `read_media`/anexos e áudio/vídeo/PDF nos adaptadores Anthropic, Gemini e Responses, com recusa clara onde a API não aceita.
-- [ ] **Agentes customizados como subagentes**: `run_task` com `agent` aplicando prompt, modelo, permissões e MCP do agente.
-- [ ] **Comandos `/` customizados**: `~/.siliconflower/commands/*.md` e `<projeto>/.siliconflower/commands/*.md` com `$ARGUMENTS`, autocomplete e `/commands`.
-- [ ] **Hooks de ciclo de vida**: `onPromptSubmit`, `onCompact` e `onTurnEnd`.
-- [ ] **`/cost` em dinheiro**: `prices` opcional no `config.json` e custo do turno/sessão na CLI e no `run --json`.
+- [x] **Cliente MCP completo**: `elicitation`, `sampling`, `completion` e `logging` do lado cliente (hoje só `roots` é anunciado).
+- [x] **Mídia nativa**: PDF em `read_media`/anexos e áudio/vídeo/PDF nos adaptadores Anthropic, Gemini e Responses, com recusa clara onde a API não aceita.
+- [x] **Agentes customizados como subagentes**: `run_task` com `agent` aplicando prompt, modelo, permissões e MCP do agente.
+- [x] **Comandos `/` customizados**: `~/.siliconflower/commands/*.md` e `<projeto>/.siliconflower/commands/*.md` com `$ARGUMENTS`, autocomplete e `/commands`.
+- [x] **Hooks de ciclo de vida**: `onPromptSubmit`, `onCompact` e `onTurnEnd`.
+- [x] **`/cost` em dinheiro**: `prices` opcional no `config.json` e custo do turno/sessão na CLI e no `run --json`.

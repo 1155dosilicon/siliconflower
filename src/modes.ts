@@ -70,6 +70,12 @@ function localDate(now: Date): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
+/** Listing of a custom agent shown in the system prompt (delegated through `run_task`). */
+export interface CustomAgentInfo {
+  name: string;
+  description?: string;
+}
+
 /** Sections shared by the main agent and subagents. The volatile environment stays last. */
 function contextSections(
   userSystem: string | undefined,
@@ -77,7 +83,8 @@ function contextSections(
   memoryPrompt: string | undefined,
   mcpInstructions?: McpServerInstructions[],
   mcpToolIndex?: string,
-  cwd: string = process.cwd()
+  cwd: string = process.cwd(),
+  agents?: CustomAgentInfo[]
 ): string[] {
   const parts: string[] = [];
   if (memoryPrompt?.trim()) parts.push(memoryPrompt.trim());
@@ -90,6 +97,17 @@ function contextSections(
       })
       .join("\n");
     parts.push(`# Skills\nInstruções especializadas. Leia com read_skill antes de aplicar uma delas:\n${list}`);
+  }
+  if (agents?.length) {
+    const list = agents
+      .map((a) => {
+        const desc = (a.description ?? "").replace(/\s+/g, " ").trim();
+        return `- ${a.name}${desc ? `: ${desc}` : ""}`;
+      })
+      .join("\n");
+    parts.push(
+      `# Agentes customizados\nSubagentes especializados para \`run_task\` (campo \`agent\`), com o próprio prompt, modelo, permissões e MCP:\n${list}`
+    );
   }
   if (mcpInstructions?.length) {
     const blocks = mcpInstructions
@@ -127,14 +145,15 @@ export function buildSystemPrompt(
   mcpInstructions?: McpServerInstructions[],
   mcpToolIndex?: string,
   cwd: string = process.cwd(),
-  agent?: AgentPersona
+  agent?: AgentPersona,
+  agents?: CustomAgentInfo[]
 ): string {
   const parts = [
     IDENTITY,
     `# Modo atual\n${MODE_FOCUS[mode]}`,
     ...(agent ? [`# Agente: ${agent.name}${agent.description ? ` — ${agent.description}` : ""}\n${agent.prompt}`] : []),
     MAIN_RULES,
-    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex, cwd),
+    ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex, cwd, agents),
   ];
   return parts.join("\n\n");
 }

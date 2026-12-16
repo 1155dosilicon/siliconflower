@@ -71,9 +71,10 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
 | Autocompletar arquivo ou comando | digite `@` ou `/` no prompt e use `Tab` (aceita a sugestão), `↑`/`↓` (escolhe na lista) ou `Esc` (fecha); a lista de `@arquivo` respeita o `.gitignore` |
 | Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
+| Comandos próprios / custo | `/commands` (lista os comandos `/` customizados), `/<nome> [argumentos]` e `/cost` (tokens e custo em dinheiro do turno e da sessão) |
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
-| Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos por evento, origem e quais podem bloquear) |
+| Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos dos nove eventos, origem e quais podem bloquear) |
 | Tarefas em background | `/tasks` (lista comandos e subagentes com id, tipo, status, tempo e descrição), `/tasks <id>` (detalhe com cwd e últimas linhas de saída) e `/tasks stop <id\|all>` (encerra a árvore de processos) |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
@@ -90,6 +91,7 @@ Tudo fica em `~/.siliconflower/` (ou em `SILICONFLOWER_DATA_DIR`, se definida):
 | Configuração | `config.json` |
 | Skills | `skills/` |
 | Agentes customizados | `agents/` (projeto: `.siliconflower/agents/`) |
+| Comandos `/` customizados | `commands/` (projeto: `.siliconflower/commands/`) |
 | Memórias e artefatos globais | `memory/`, `artifacts/` |
 | Dados do projeto (memórias, artefatos, hooks, conversas em texto puro, arquivos anexados em `uploads/`) | `workspaces/<workspace-id>/` |
 | Logs e saídas longas truncadas (apagadas depois de 7 dias) | `logs/`, `outputs/` |
@@ -127,12 +129,17 @@ Exemplo completo do `config.json`:
   },
   "hooks": {
     "onEdit": "bun x tsc --noEmit",
+    "onPromptSubmit": "scripts/checa-prompt.sh",
+    "onTurnEnd": "true",
     "postTool": "git status --short"
   },
   "permissions": {
     "allow": ["read_file", "grep_content", "command:git status*", "path:src/**"],
     "ask": ["command:*", "mcp:github/*"],
     "deny": ["command:rm -rf *", "delete_path"]
+  },
+  "prices": {
+    "deepseek-ai/DeepSeek-V4-Pro": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" }
   }
 }
 ```
@@ -172,9 +179,9 @@ Exemplo completo do `config.json`:
 
 Precedência: `deny` > `allow` > `ask`. Sem regra que case, o padrão é inteligente: ferramentas destrutivas (`delete_path`, MCP com `destructiveHint: true`) perguntam; o resto roda. Uma chamada `ask` pede na CLI `[S]im / [N]ão / [E]sta sessão / [P]rojeto` (números também funcionam): `E` aprova aquela ferramenta/alvo pelo resto da sessão, `P` grava uma regra em `permissions.allow` no `config.json` (comando exato para shell, nome da ferramenta nos demais). Sem terminal interativo (`run` em pipe, `siliconflower mcp`), `ask` vira recusa com instrução para liberar no config. Subagentes herdam as mesmas regras e, sem terminal, também tratam `ask` como recusa.
 
-Hooks `preTool` e `onCommand` podem bloquear a ação: sair com código diferente de zero **bloqueia** e a saída (stdout/stderr) vira o motivo devolvido ao modelo; imprimir uma linha `block: <motivo>` (ou `bloquear: <motivo>`) bloqueia mesmo com saída 0. `postTool` e `onEdit` não bloqueiam (a ação já aconteceu); a saída do `onEdit` continua sendo anexada ao resultado.
+Hooks `preTool`, `onCommand` e `onPromptSubmit` podem bloquear a ação: sair com código diferente de zero **bloqueia** e a saída (stdout/stderr) vira o motivo devolvido ao modelo (ou mostrado ao usuário, no `onPromptSubmit`); imprimir uma linha `block: <motivo>` (ou `bloquear: <motivo>`) bloqueia mesmo com saída 0. `onPromptSubmit` roda antes de a mensagem ir ao modelo (CLI e `run`, não em subagentes), recebe `SILICONFLOWER_PROMPT` e, bloqueando, não gasta turno. `postTool` e `onEdit` não bloqueiam (a ação já aconteceu); a saída do `onEdit` continua sendo anexada ao resultado. `onCompact` roda depois de cada compactação (semântica ou determinística, inclusive `/compact`) com `SILICONFLOWER_COMPACT_MODE` (`semantic`/`deterministic`) e `SILICONFLOWER_DROPPED_MESSAGES`; `onTurnEnd` roda no fim do turno com `SILICONFLOWER_TURN_STATUS` (`completed`, `error`, `cancelled` ou `limit`), também sem bloquear.
 
-Na CLI interativa, `/permissions` lista as regras efetivas mostrando a origem (config, agente ativo ou aprovações "Esta sessão") e a precedência `deny > allow > ask`, com o resumo do padrão inteligente. `/permissions allow|ask|deny <regra>` valida a sintaxe (formatos da tabela acima), grava em `permissions` no `config.json` — o mesmo efeito de editar o config à mão — e vale já na próxima ferramenta; `/permissions remove <regra>` tira a regra e `/permissions reset` limpa só as aprovações "Esta sessão". Para pular todas as confirmações de permissão (inclusive em subagentes), use `--bypass-permissions` (ou `SILICONFLOWER_BYPASS_PERMISSIONS=1`), `bypassPermissions: true` no `config.json` ou `/permissions bypass [on|off|save [on|off]]` — quando ativo, a barra de status exibe `Bypass: ON`. `/hooks` lista os hooks efetivos dos seis eventos com origem (`config.json` tem prioridade sobre o `hooks.json` do workspace/global), marca `preTool`/`onCommand` como capazes de bloquear e avisa quando há um `hooks.json` dentro do repositório (ignorado).
+Na CLI interativa, `/permissions` lista as regras efetivas mostrando a origem (config, agente ativo ou aprovações "Esta sessão") e a precedência `deny > allow > ask`, com o resumo do padrão inteligente. `/permissions allow|ask|deny <regra>` valida a sintaxe (formatos da tabela acima), grava em `permissions` no `config.json` — o mesmo efeito de editar o config à mão — e vale já na próxima ferramenta; `/permissions remove <regra>` tira a regra e `/permissions reset` limpa só as aprovações "Esta sessão". Para pular todas as confirmações de permissão (inclusive em subagentes), use `--bypass-permissions` (ou `SILICONFLOWER_BYPASS_PERMISSIONS=1`), `bypassPermissions: true` no `config.json` ou `/permissions bypass [on|off|save [on|off]]` — quando ativo, a barra de status exibe `Bypass: ON`. `/hooks` lista os hooks efetivos dos nove eventos com origem (`config.json` tem prioridade sobre o `hooks.json` do workspace/global), marca `preTool`/`onCommand`/`onPromptSubmit` como capazes de bloquear e avisa quando há um `hooks.json` dentro do repositório (ignorado).
 
 ### /undo e /diff
 
@@ -192,13 +199,31 @@ Não há um teto fixo, mas três orçamentos por resposta:
 
 Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeça dali; `0` desliga cada um. Sem ninguém para perguntar (subagentes, `run` sem terminal, MCP), o modelo é avisado quando faltam 10% e, se chegar ao fim, a resposta termina com um resumo escrito sem ferramentas: o que foi feito, o que descobriu, o que falta e o próximo passo.
 
+### Custo em dinheiro (`/cost` e `prices`)
+
+`prices` no `config.json` associa cada modelo (ou prefixo) ao preço em moeda por 1 milhão de tokens:
+
+```json
+{
+  "prices": {
+    "deepseek-ai/DeepSeek-V4-Pro": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" },
+    "claude-opus-4": { "input": 3, "output": 15, "cacheHit": 0.3 }
+  }
+}
+```
+
+- O casamento usa o nome exato, o id do catálogo (`modelSpec`, como `claude-opus-4`) ou um prefixo do nome (`deepseek-ai/...` casa com `deepseek-v4`); em empate vence a chave mais específica (mais longa). Sem `cacheHit`, os tokens do cache são cobrados pelo preço de entrada; sem `currency`, considera-se `USD`.
+- `/cost` mostra os tokens de entrada, cache e saída e o custo do turno e da sessão em moeda; se o modelo atual não tiver preço, mostra os tokens e um exemplo de configuração. Nada é consultado na rede: você é a fonte dos preços.
+- `run --json` ganha `turnCostMoney`, `sessionCost` e `currency` quando há preço, mantendo `turnTokens`/`turnCost`/`cachedTokens` como estão.
+
 ### MCP, hooks, skills e projetos
 
 - **MCP:** um servidor sobe por stdio (`command`) ou é acessado por HTTP/SSE (`url`, com `headers` opcionais e `transport: "sse"` quando for o transporte legado; `oauth` aceita `accessToken` ou `tokenUrl`/`clientId`/`clientSecret`/`scope` para `client_credentials`). As ferramentas aparecem para o modelo como `mcp_<servidor>_<ferramenta>_<hash>`; se ele esquecer o `_<hash>` e só uma ferramenta tiver aquele nome, ela é usada mesmo assim. Um servidor que caiu é reconectado na chamada seguinte. Ferramentas MCP com `annotations.readOnlyHint: true` (e sem `destructiveHint`) rodam em paralelo quando o modelo pede várias no mesmo passo. No `siliconflower mcp`, as conexões MCP ficam quentes num `WorkspaceRuntime` e são reaproveitadas entre os `ask` do mesmo projeto.
   - **Carregamento sob demanda:** acima de 15 ferramentas MCP (ou de 8 mil tokens de schema) o prompt recebe só um índice compacto; o modelo usa `mcp_describe_tool` para ver o schema e `mcp_activate_tool` (`name` ou `server`) para ativá-la — o schema completo entra no próximo passo. Marque `"eager": true` num servidor para sempre enviar as ferramentas dele.
+  - **Capacidades do cliente:** além de `roots`, o cliente anuncia `elicitation` (formulários `elicitation/create` perguntados um a um no terminal — `string`, `boolean`, enum e array — com `accept`/`decline`/`cancel`, timeout de 5 min e `decline` quando não há terminal interativo), `sampling` (`sampling/createMessage` completado pelo provedor configurado, com `maxTokens` limitado pelo `outputBudget`, `modelPreferences` honradas pelo catálogo e segredos redigidos; desligue por servidor com `"sampling": false`), `completion` (até 100 sugestões a partir dos caches de prompts/recursos, também no autocomplete de `/mcp:<servidor>:<prompt>` e dos argumentos) e `logging` (`logging/setLevel` pedido a servidores que anunciam `logging`, `notifications/message` gravadas no log e mostradas em `/mcp <servidor>`).
   - **Recursos e prompts:** `mcp_list_resources` e `mcp_read_resource` leem recursos como `anvil://skills/*`; prompts viram `/mcp:<servidor>:<prompt> chave=valor ...` (valores com espaço entre aspas). Na CLI, `/mcp` lista os servidores, `/mcp <servidor>` mostra ferramentas, recursos, prompts e o stderr, e `/mcp reconnect|on|off <servidor>` mexe no servidor sem fechar a sessão. `notifications/tools/list_changed` atualiza as ferramentas em runtime.
-  - **`.mcp.json` do projeto:** na raiz do workspace, com o formato `{ "mcpServers": { ... } }` e expansão de `${VAR}`/`${VAR:-padrão}`; aceita `allowedTools`, `disabledTools`, `eager`, `transport`/`type` e `oauth` por servidor. Na primeira vez a CLI interativa mostra os servidores e pede confirmação; o hash SHA-256 do arquivo fica em `~/.siliconflower/workspaces/<id>/trusted-mcp.json` e qualquer edição pede aprovação de novo. Em execuções sem terminal (`run` não interativo, `siliconflower mcp`), um `.mcp.json` não aprovado é ignorado com aviso.
-- **Hooks:** `preTool`, `postTool`, `onEdit`, `onCommand`, `onSessionStart` e `onSessionEnd`, no `config.json` ou num `hooks.json` em `workspaces/<workspace-id>/` ou na raiz de `~/.siliconflower/`. Cada evento vem do `config.json` quando está lá e, se não, do `hooks.json`; um `hooks.json` dentro do repositório não roda. Quando cada um roda e as variáveis que recebe: [ARCHITECTURE.md](ARCHITECTURE.md#hooks-corehooksts).
+  - **`.mcp.json` do projeto:** na raiz do workspace, com o formato `{ "mcpServers": { ... } }` e expansão de `${VAR}`/`${VAR:-padrão}`; aceita `allowedTools`, `disabledTools`, `eager`, `sampling`, `transport`/`type` e `oauth` por servidor. Na primeira vez a CLI interativa mostra os servidores e pede confirmação; o hash SHA-256 do arquivo fica em `~/.siliconflower/workspaces/<id>/trusted-mcp.json` e qualquer edição pede aprovação de novo. Em execuções sem terminal (`run` não interativo, `siliconflower mcp`), um `.mcp.json` não aprovado é ignorado com aviso.
+- **Hooks:** `preTool`, `postTool`, `onEdit`, `onCommand`, `onSessionStart`, `onSessionEnd`, `onPromptSubmit`, `onCompact` e `onTurnEnd`, no `config.json` ou num `hooks.json` em `workspaces/<workspace-id>/` ou na raiz de `~/.siliconflower/`. Cada evento vem do `config.json` quando está lá e, se não, do `hooks.json`; um `hooks.json` dentro do repositório não roda. `preTool`, `onCommand` e `onPromptSubmit` podem bloquear; `preTool`/`onCommand`/`onPromptSubmit`/`onCompact`/`onTurnEnd` são vistos em `/hooks` e em `show_hooks`. Quando cada um roda e as variáveis que recebe: [ARCHITECTURE.md](ARCHITECTURE.md#hooks-corehooksts).
 - **Skills:** arquivos Markdown em `~/.siliconflower/skills/*.md` (formato antigo, retrocompatível), `~/.siliconflower/skills/<nome>/SKILL.md` e, no escopo do projeto, `.agents/skills/<nome>/SKILL.md` (o do projeto sobrescreve o do usuário com o mesmo nome). O YAML frontmatter opcional aceita `name` e `description`; o índice no prompt mostra nome e descrição, e o agente lê o corpo com `read_skill` quando relevante.
 - **Inteligência de código:**
   - **Diagnósticos pós-edição:** depois de `edit_file`, `write_file` ou `apply_patch` bem-sucedidos, o agente consulta rapidamente (timeout de 4 s) o `lsp_diagnostics` de um MCP conectado (como o `anvil-unix` para Rust/C/C++) ou o cliente LSP nativo, e anexa à resposta só os erros novos em relação à última consulta do arquivo.
@@ -206,17 +231,28 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
   - **`grep_content`:** usa `rg --json` quando o ripgrep está instalado (com fallback em JS) e respeita `.gitignore` nos dois caminhos; aceita `contextLines`, `caseSensitive` e `filesOnly`.
   - **Edição segura:** o agente guarda a impressão digital (`mtime`/hash) dos arquivos que leu ou escreveu e recusa editar um arquivo modificado externamente até que ele o leia de novo; `edit_file`, `apply_patch` e `write_file` (em sobrescrita) devolvem um mini-diff unificado compacto, exibido colorido na CLI com números de linha e corte para diffs longos.
   - **`repo_map`:** também extrai símbolos de C/C++ (`.c`, `.h`, `.cc`, `.cpp`, `.hpp`).
-- **Agentes customizáveis:** arquivos Markdown em `~/.siliconflower/agents/*.md` e `<projeto>/.siliconflower/agents/*.md` (o do projeto sobrescreve o do usuário com o mesmo nome). O YAML frontmatter opcional aceita `name`, `description`, `model`, `reasoning`, `mode`, `permissions-allow`, `permissions-ask`, `permissions-deny` (listas separadas por vírgula) e `mcp` (nomes dos servidores MCP visíveis ao agente); o corpo do arquivo vira a persona no prompt de sistema. `/agent` lista os agentes, `/agent <nome>` aplica prompt, modelo, raciocínio, modo, regras de permissão mescladas às da config (as do agente primeiro, precedência sempre `deny` > `allow` > `ask`) e o filtro de servidores MCP, e `/agent off` restaura a persona e os valores anteriores.
+- **Agentes customizáveis:** arquivos Markdown em `~/.siliconflower/agents/*.md` e `<projeto>/.siliconflower/agents/*.md` (o do projeto sobrescreve o do usuário com o mesmo nome). O YAML frontmatter opcional aceita `name`, `description`, `model`, `reasoning`, `mode`, `permissions-allow`, `permissions-ask`, `permissions-deny` (listas separadas por vírgula) e `mcp` (nomes dos servidores MCP visíveis ao agente); o corpo do arquivo vira a persona no prompt de sistema. `/agent` lista os agentes, `/agent <nome>` aplica prompt, modelo, raciocínio, modo, regras de permissão mescladas às da config (as do agente primeiro, precedência sempre `deny` > `allow` > `ask`) e o filtro de servidores MCP, e `/agent off` restaura a persona e os valores anteriores. Os agentes também podem ser delegados como subagentes: `run_task` aceita `agent: "<nome>"` (mutuamente exclusivo com `role`), aplicando no subagente o prompt, o modelo, o raciocínio, o modo (`mode: plano` continua somente leitura), as permissões mescladas e o filtro de MCP do agente; o prompt de sistema e a descrição do `run_task` listam os agentes disponíveis, e `/tasks` mostra o agente da sessão de subagente.
+- **Comandos `/` customizados:** arquivos Markdown em `~/.siliconflower/commands/*.md` e `<projeto>/.siliconflower/commands/*.md` (o do projeto sobrescreve o do usuário). O nome é o do arquivo (`[a-z0-9-]`), o frontmatter opcional aceita `description` e o corpo é o prompt (até 20 mil caracteres). `/nome [argumentos]` vira uma mensagem de usuário expandindo `$ARGUMENTS` (sem o placeholder, os argumentos são anexados ao final); nomes inválidos, corpo vazio e colisão com um comando fixo são ignorados com aviso no log. `/commands` lista os comandos carregados com origem (usuário/projeto) e descrição; `/help` ganha a seção "Comandos do usuário" e o autocomplete do prompt inclui esses comandos.
 - **Acabamento do terminal:** enquanto uma ferramenta roda, `execute_command` mostra as últimas linhas da saída abaixo do cartão (sem na CLI fora de TTY) e servidores MCP enviam `notifications/progress` para a mesma área; ao terminar, a área é apagada e só o cartão/resultado fica no scroll.
 - **Projeto:** uma pasta com `SILICONFLOWER.md` ou `AGENTS.md` vira projeto; o arquivo traz suas instruções e liga a memória do projeto, guardada fora do repositório. `siliconflower init` cria o `SILICONFLOWER.md` na pasta atual. Sem esse arquivo na pasta ou acima dela, a memória de projeto fica desligada.
 - **Git worktrees:** ficam em `<repo>/.worktrees/<branch>`, sem mexer na sua área de trabalho. `run_task` aceita `cwd` (por exemplo, o caminho do worktree) para o subagente trabalhar isolado de verdade.
 - **Tarefas em background:** quando um comando ou subagente em background termina sozinho, o agente é avisado automaticamente para continuar o trabalho (na CLI, o aviso vira um novo turno; com o turno em andamento, entra no próximo passo). Na CLI, `/tasks` lista as tarefas e sessões de subagente da sessão (id, tipo, status, tempo decorrido e comando/descrição), `/tasks <id>` mostra o detalhe (comando, cwd, descrição e últimas linhas de saída disponíveis) e `/tasks stop <id>` ou `/tasks stop all` encerra pelos mesmos caminhos de `manage_background_task` (`BackgroundTasks.kill`/`killAll`, com a árvore de processos inteira via `src/shell.ts`), sem interferir no aviso automático de tarefa concluída.
 
+### Mídia e anexos
+
+`read_media`, `-a/--attach` e `attachments` do `ask` (servidor MCP) aceitam imagem, áudio, vídeo e PDF (até 37 MB e 4 anexos por pedido), conforme o que o provedor configurado aceita:
+
+- **Imagem** (JPEG, PNG, GIF, WebP, BMP): todos os provedores.
+- **PDF** (`.pdf`): Anthropic (bloco `document`), Gemini (`inlineData`) e Responses (`input_file`); recusado com mensagem clara no caminho `openai-chat`/MiMo.
+- **Áudio e vídeo**: API Xiaomi MiMo (`input_audio`/`video_url`) e Gemini (`inlineData` com o `mimeType` real); recusados nos demais provedores.
+
+Um pedido que o provedor recuse por causa do arquivo (400/413/415/422) passa por `rejectMedia`, que troca o anexo por uma nota e repete o pedido; as conversas salvas guardam só o caminho.
+
 ### Provedores
 
 Qualquer API compatível com a da OpenAI funciona. Dois provedores têm tratamento próprio, reconhecido pelo `baseURL`:
 
-- **Xiaomi MiMo** (`xiaomimimo.com`): o raciocínio vira desligado/ligado (`none`/`high`), enviado como `thinking.type`. Também é o único que aceita áudio e vídeo.
+- **Xiaomi MiMo** (`xiaomimimo.com`): o raciocínio vira desligado/ligado (`none`/`high`), enviado como `thinking.type`. No caminho `openai-chat`, é o que aceita áudio e vídeo (a Gemini também aceita via `inlineData`).
 - **DeepSeek** (`api.deepseek.com`): todos os níveis de **Pensamento** valem (`low` a `ultra`), `none` desliga o pensamento de verdade (lá ele vem ligado por padrão), e o limite de saída sobe para 393216 tokens (384 mil, o teto deles). Num gateway que hospeda modelos DeepSeek (SiliconFlow, modo compatível da Aliyun...), o modelo é reconhecido pelo nome e ganha a janela e o limite de saída maiores.
 
 Como cada provedor é tratado em detalhe: [ARCHITECTURE.md](ARCHITECTURE.md#provedores-e-raciocínio).
@@ -238,7 +274,7 @@ siliconflower run --json -q "quantos testes existem?"           # uma linha de J
 ```
 
 - A resposta vai para a saída padrão (aparecendo aos poucos num terminal, inteira no fim quando redirecionada); as ferramentas usadas e os erros vão para a saída de erro, que `-q` silencia.
-- `--json` imprime no fim `{ok, cancelled, text, error, conversationId, tools, tokens, turnTokens, turnCost, cachedTokens, stopped}`:
+- `--json` imprime no fim `{ok, cancelled, text, error, conversationId, tools, tokens, turnTokens, turnCost, cachedTokens, stopped}` (e também `turnCostMoney`, `sessionCost` e `currency` quando o modelo tem preço em `prices`):
   - `tokens` é o tamanho do último pedido e `turnTokens` o total bruto da resposta;
   - `turnCost` é o mesmo turno já ponderado como em `askAfterTokens`, e `cachedTokens` mostra quanto disso o provedor serviu do cache;
   - `stopped` (`reason`: `steps`, `tokens`, `time` ou `loop`) aparece quando ela parou num limite, com `text` sendo o resumo.

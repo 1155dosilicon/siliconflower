@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { chmod, readFile, realpath, rename, rm, stat, writeFile, access } from "node:fs/promises";
 import { ensureDir, getGlobalDataDir } from "./fs-util.js";
 import { contextBudget } from "./context.js";
+import { parsePrices } from "./cost.js";
 import { DEFAULT_WEIGHTS, type TokenWeights } from "./turn-limits.js";
 import type { AppConfig, McpServerConfig, Mode, ModelProfiles, PermissionRules, ProviderId } from "./types.js";
 import { PROVIDER_IDS, REASONING_LEVELS } from "./types.js";
@@ -284,6 +285,7 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
   const provider = parseProvider(env("SILICONFLOWER_PROVIDER") || data.provider);
   const modelProfiles = parseModelProfiles(data.modelProfiles);
   const permissions = parsePermissions(data.permissions);
+  const prices = parsePrices(data.prices);
   const bypassEnv = parseBoolEnv(env("SILICONFLOWER_BYPASS_PERMISSIONS"));
   const bypassPermissions = bypassEnv ?? (data.bypassPermissions === true);
   const reasoning = data.reasoning && REASONING_LEVELS.includes(data.reasoning) ? data.reasoning : "high";
@@ -329,6 +331,7 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
       ? data.mcpServers
       : {}) as Record<string, McpServerConfig>,
     hooks: stringValues(data.hooks),
+    ...(prices ? { prices } : {}),
   };
 }
 

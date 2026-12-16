@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { ChatMessage, McpTool } from "../types.js";
 import { ProviderHttpError } from "./errors.js";
 import { httpError } from "./errors.js";
@@ -25,6 +26,15 @@ export function toResponsesInput(messages: ChatMessage[]): Record<string, unknow
       for (const media of m.media ?? []) {
         if (media.data && media.kind === "image") {
           parts.push({ type: "input_image", image_url: `data:${media.mime};base64,${media.data}` });
+        } else if (media.data && media.kind === "document") {
+          parts.push({
+            type: "input_file",
+            filename: basename(media.path) || "documento.pdf",
+            file_data: `data:${media.mime};base64,${media.data}`,
+          });
+        } else if (media.data) {
+          // Audio and video have no part in the Responses API: tell the model it was not sent.
+          parts.push({ type: "input_text", text: `[mídia não suportada pela API Responses (${media.kind}): ${media.path}]` });
         }
       }
       if (parts.length) out.push({ role: "user", content: parts });

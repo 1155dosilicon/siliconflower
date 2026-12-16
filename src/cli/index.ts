@@ -8,9 +8,10 @@ import { AgentSession, type SessionOverrides, type SessionQuestion } from "../se
 import type { AppConfig } from "../types.js";
 import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, formatUnifiedDiff } from "./ansi.js";
 import { handleSlashCommand, SLASH_COMMANDS } from "./commands.js";
+import { loadCommands } from "../commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
 import { readPrompt } from "./prompt.js";
-import { getCompletion } from "../services/completion.js";
+import { getCompletion, getMcpPromptCompletion } from "../services/completion.js";
 import { listWorkspaceFiles } from "../services/file-list.js";
 import type { ProjectMcpProposal } from "../mcp-project.js";
 import { passiveUpdateNotice } from "../update.js";
@@ -135,6 +136,21 @@ export async function startCli(
   };
   refreshFiles();
 
+  // Custom slash commands (`~/.siliconflower/commands` and `.siliconflower/commands`) in the
+  // autocomplete alongside the fixed ones.
+  let userCommands: { name: string; hint?: string }[] = [];
+  const refreshCommands = () => {
+    void loadCommands(process.cwd(), { reserved: SLASH_COMMANDS.map((c) => c.name) })
+      .then((list) => {
+        userCommands = list.map((command) => ({
+          name: `/${command.name}`,
+          hint: command.description ?? "comando do usuário",
+        }));
+      })
+      .catch(() => {});
+  };
+  refreshCommands();
+
   const startError = session.getState().error;
   if (startError) {
     out.write(`${s.yellow(`Aviso: ${startError}`)}\n`);
@@ -170,7 +186,11 @@ export async function startCli(
         onCycleMode: () => session.cycleMode(),
         onCycleReasoning: () => session.cycleReasoning(),
         subscribeWakeup: (emit) => session.onWakeup(emit),
-        getSuggestions: (text, cursor) => getCompletion(text, cursor, { commands: SLASH_COMMANDS, files: repoFiles }),
+        getSuggestions: (text, cursor) => {
+          const completion = getCompletion(text, cursor, { commands: [...SLASH_COMMANDS, ...userCommands], files: repoFiles });
+          if (completion) return completion;
+          return getMcpPromptCompletion(text, cursor, session.mcpPrompts());
+        },
       });
 
       if (ev.type === "eof") break;
@@ -183,6 +203,7 @@ export async function startCli(
         await runInteractiveTurn(session, ev.text, s);
         out.write("\n");
         refreshFiles();
+        refreshCommands();
         continue;
       }
 
@@ -204,6 +225,7 @@ export async function startCli(
         await runInteractiveTurn(session, slash.text, s);
         out.write("\n");
         refreshFiles();
+        refreshCommands();
         continue;
       }
 
@@ -211,6 +233,7 @@ export async function startCli(
       await runInteractiveTurn(session, raw, s);
       out.write("\n");
       refreshFiles();
+      refreshCommands();
     }
   } finally {
     process.off("SIGTERM", onTerminate);

@@ -24,7 +24,8 @@ function parseArgs(raw: string): Record<string, unknown> {
 }
 
 function mediaPart(media: NonNullable<ChatMessage["media"]>[number]): GeminiPart | undefined {
-  if (media.data && media.kind === "image") return { inlineData: { mimeType: media.mime, data: media.data } };
+  // Gemini accepts images, audio, video and PDFs inline; the real MIME type goes to the API.
+  if (media.data) return { inlineData: { mimeType: media.mime, data: media.data } };
   return undefined;
 }
 

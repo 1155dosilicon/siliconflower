@@ -61,7 +61,20 @@ export interface McpServerConfig {
   allowedTools?: string[];
   /** These tools (original or qualified names) are hidden by the server. */
   disabledTools?: string[];
+  /** Allow this server to ask the client for sampling (`sampling/createMessage`). Default: true. */
+  sampling?: boolean;
 }
+
+/** Price of one model in currency per 1 million tokens (config.json `prices`). */
+export interface ModelPrice {
+  input?: number;
+  output?: number;
+  cacheHit?: number;
+  currency?: string;
+}
+
+/** Model or prefix -> price. The longest matching key wins. */
+export type PriceTable = Record<string, ModelPrice>;
 
 export interface AppConfig {
   baseURL: string;
@@ -99,10 +112,15 @@ export interface AppConfig {
     onCommand?: string;
     onSessionStart?: string;
     onSessionEnd?: string;
+    onPromptSubmit?: string;
+    onCompact?: string;
+    onTurnEnd?: string;
   };
+  /** Optional per-model prices for `/cost` and `run --json` (no network lookup). */
+  prices?: PriceTable;
 }
 
-export type MediaKind = "image" | "audio" | "video";
+export type MediaKind = "image" | "audio" | "video" | "document";
 
 export interface MediaAttachment {
   kind: MediaKind;
@@ -153,6 +171,8 @@ export type StreamEvent =
   | { type: "tool_result"; id: string; name: string; result: string; isError: boolean }
   /** Live output of a running tool (e.g. `execute_command` stdout/stderr tail). */
   | { type: "tool_output"; name: string; text: string }
+  /** The history was compacted (semantic summary or deterministic compression). */
+  | { type: "compact"; mode: "semantic" | "deterministic"; dropped: number }
   /** Progress notification of a running tool (e.g. MCP `notifications/progress`). */
   | { type: "tool_progress"; name: string; progress: number; total?: number; message?: string }
   | { type: "usage"; totalTokens?: number; promptTokens?: number; completionTokens?: number; cachedTokens?: number }
