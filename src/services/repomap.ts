@@ -17,7 +17,30 @@ export interface FileSymbolMap {
 
 // Only extensions that extractSymbols actually understands; anything else would occupy
 // repo_map's maxFiles slots without producing symbols.
-const SUPPORTED_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs"]);
+const SUPPORTED_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp"]);
+const CPP_EXTS = new Set([".c", ".h", ".cc", ".cpp", ".hpp"]);
+const C_RESERVED = new Set([
+  "if",
+  "else",
+  "for",
+  "while",
+  "switch",
+  "case",
+  "do",
+  "return",
+  "sizeof",
+  "goto",
+  "delete",
+  "new",
+  "throw",
+  "using",
+  "namespace",
+  "public",
+  "private",
+  "protected",
+  "template",
+  "typedef",
+]);
 
 /**
  * Extracts symbols from source code text using language-aware regex patterns.
@@ -123,6 +146,53 @@ export function extractSymbols(content: string, fileOrExt: string): SymbolInfo[]
       if (rsType) {
         const kind = rsType[1] === "struct" ? "class" : rsType[1] === "enum" ? "enum" : "interface";
         symbols.push({ name: rsType[2], kind, line: lineNum, signature: `${rsType[1]} ${rsType[2]}` });
+        return;
+      }
+    } else if (CPP_EXTS.has(ext)) {
+      if (trimmed.startsWith("#")) return;
+
+      const cType = trimmed.match(
+        /^(?:template\s*<[^>]*>\s*)?(class|struct|union)\s+([A-Za-z_]\w*)/
+      );
+      if (cType) {
+        symbols.push({ name: cType[2]!, kind: "class", line: lineNum, signature: `${cType[1]} ${cType[2]}` });
+        return;
+      }
+      const cEnum = trimmed.match(/^enum(?:\s+class)?\s+([A-Za-z_]\w*)/);
+      if (cEnum) {
+        symbols.push({ name: cEnum[1]!, kind: "enum", line: lineNum, signature: `enum ${cEnum[1]}` });
+        return;
+      }
+      const cTypedef = trimmed.match(/^typedef\s+(?:struct\s+)?[^;]*?\b([A-Za-z_]\w*)\s*;/);
+      if (cTypedef) {
+        symbols.push({ name: cTypedef[1]!, kind: "type", line: lineNum, signature: `typedef ${cTypedef[1]}` });
+        return;
+      }
+      const firstWord = /^([A-Za-z_]\w*)/.exec(trimmed)?.[1];
+      if (firstWord && C_RESERVED.has(firstWord)) return;
+
+      const cCtor = trimmed.match(/^([A-Za-z_]\w*::[A-Za-z_~]\w*)\s*\(([^)]*)\)\s*(?::[^{;]*)?\{/);
+      if (cCtor) {
+        symbols.push({
+          name: cCtor[1]!,
+          kind: "function",
+          line: lineNum,
+          signature: `function ${cCtor[1]}(${cCtor[2]!.trim()})`,
+        });
+        return;
+      }
+      const cFunc = trimmed.match(
+        /^(?:(?:static|inline|extern|virtual|explicit|constexpr|friend|volatile|unsigned|signed|long|short|const)\s+)*(?:[A-Za-z_][\w:<>]*\s*[*&\s]+)*([A-Za-z_~][\w]*(?:::[A-Za-z_~][\w]*)?)\s*\(([^)]*)\)\s*(?:const\s*)?(?:override\s*)?(?:noexcept\s*)?(?:\{|;)/
+      );
+      if (cFunc) {
+        const name = cFunc[1]!;
+        if (C_RESERVED.has(name)) return;
+        symbols.push({
+          name,
+          kind: "function",
+          line: lineNum,
+          signature: `function ${name}(${cFunc[2]!.trim()})`,
+        });
         return;
       }
     }

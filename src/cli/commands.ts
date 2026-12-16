@@ -358,7 +358,8 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         return "handled";
       }
       for (const sk of skills) {
-        write(`  ${s.cyan("•")} ${s.bold(sk.name)}${sk.title ? ` ${s.gray(`— ${sk.title}`)}` : ""}\n`);
+        const label = sk.description ?? sk.title;
+        write(`  ${s.cyan("•")} ${s.bold(sk.name)}${label ? ` ${s.gray(`— ${label}`)}` : ""}\n`);
       }
       return "handled";
     }

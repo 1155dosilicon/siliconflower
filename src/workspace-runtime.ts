@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { McpManager, type McpConnectFailure } from "./mcp.js";
+import { LspManager } from "./services/lsp.js";
 import type { McpServerConfig } from "./types.js";
 
 export interface EnsureMcpResult {
@@ -26,6 +27,8 @@ function configKey(servers: Record<string, McpServerConfig>): string {
 export class WorkspaceRuntime {
   readonly cwd: string;
   readonly mcp: McpManager;
+  /** Native LSP servers, spawned lazily on the first post-edit diagnostics query. */
+  readonly lsp: LspManager;
   private serversKey: string | undefined;
   private started = false;
   /** Serializes ensureMcp calls: two sessions starting together must not connect twice. */
@@ -34,6 +37,7 @@ export class WorkspaceRuntime {
   constructor(cwd: string) {
     this.cwd = resolve(cwd);
     this.mcp = new McpManager(this.cwd);
+    this.lsp = new LspManager(this.cwd);
   }
 
   /**
@@ -61,6 +65,6 @@ export class WorkspaceRuntime {
   async close(): Promise<void> {
     this.started = false;
     this.serversKey = undefined;
-    await this.mcp.close();
+    await Promise.allSettled([this.mcp.close(), this.lsp.close()]);
   }
 }

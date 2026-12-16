@@ -1,18 +1,167 @@
-import { join, basename } from "node:path";
+import { join, basename, resolve } from "node:path";
 import { readdir, readFile, writeFile, stat } from "node:fs/promises";
 import { ensureDir, getGlobalDataDir } from "./fs-util.js";
+import { resolveWorkspaceRoot } from "./project.js";
 
 export interface Skill {
   name: string;
   title: string;
+  /** Short description from the YAML frontmatter (falls back to the title in the prompt index). */
+  description?: string;
   path: string;
   content: string;
+  scope?: "user" | "project";
 }
 
 const USER_SKILLS_DIR = join(getGlobalDataDir(), "skills");
+export const PROJECT_SKILLS_RELATIVE_DIR = join(".agents", "skills");
 
 export function skillsDir(): string {
   return USER_SKILLS_DIR;
+}
+
+/** Directories searched for project-scoped skills (`<projeto>/.agents/skills/<nome>/SKILL.md`). */
+export function projectSkillsDirs(cwd: string = process.cwd()): string[] {
+  const abs = resolve(cwd);
+  const dirs: string[] = [];
+  try {
+    const root = resolveWorkspaceRoot(abs);
+    dirs.push(join(root, PROJECT_SKILLS_RELATIVE_DIR));
+  } catch {
+    /* no project root: only cwd */
+  }
+  const cwdDir = join(abs, PROJECT_SKILLS_RELATIVE_DIR);
+  if (!dirs.includes(cwdDir)) dirs.push(cwdDir);
+  return dirs;
+}
+
+export interface SkillFrontmatter {
+  meta: Record<string, string>;
+  body: string;
+}
+
+/**
+ * Parses the optional YAML frontmatter (`---` ... `---`) of a skill file. Only scalar keys and
+ * folded/literal blocks are needed (name, description, ...); anything else stays in the body.
+ */
+export function parseSkillFrontmatter(raw: string): SkillFrontmatter {
+  const text = raw.replace(/^\uFEFF/, "");
+  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!match) return { meta: {}, body: text };
+  const meta: Record<string, string> = {};
+  let blockKey: string | undefined;
+  let blockStyle: "|" | ">" | undefined;
+  for (const line of match[1]!.split(/\r?\n/)) {
+    if (blockKey) {
+      if (/^\s+/.test(line) || line.trim() === "") {
+        const piece = line.trim();
+        if (blockStyle === "|") meta[blockKey] = `${meta[blockKey] ?? ""}${piece ? `${piece}\n` : "\n"}`;
+        else if (piece) meta[blockKey] = `${meta[blockKey] ?? ""}${meta[blockKey] ? " " : ""}${piece}`;
+        continue;
+      }
+      blockKey = undefined;
+      blockStyle = undefined;
+    }
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1]!;
+    let value = kv[2]!.trim();
+    if (value === "|" || value === "|-" || value === ">" || value === ">-") {
+      blockKey = key;
+      blockStyle = value.startsWith("|") ? "|" : ">";
+      meta[key] = "";
+      continue;
+    }
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    meta[key] = value;
+  }
+  return { meta, body: text.slice(match[0].length).replace(/^\r?\n+/, "") };
+}
+
+function buildSkill(raw: string, path: string, defaultName: string, scope: "user" | "project"): Skill {
+  const { meta, body } = parseSkillFrontmatter(raw);
+  const name = (meta.name ?? "").trim() || defaultName;
+  const description = (meta.description ?? "").trim() || undefined;
+  const title = extractTitle(body) ?? description ?? "";
+  return {
+    name,
+    title,
+    ...(description ? { description } : {}),
+    path,
+    content: body,
+    scope,
+  };
+}
+
+async function findSkillDocument(dir: string): Promise<string | null> {
+  for (const fileName of ["SKILL.md", "skill.md"]) {
+    const candidate = join(dir, fileName);
+    try {
+      if ((await stat(candidate)).isFile()) return candidate;
+    } catch {
+      /* try the next name */
+    }
+  }
+  return null;
+}
+
+async function readUserSkills(): Promise<Skill[]> {
+  let names: string[] = [];
+  try {
+    names = (await readdir(USER_SKILLS_DIR)).sort();
+  } catch {
+    return [];
+  }
+  const out: Skill[] = [];
+  for (const name of names) {
+    const full = join(USER_SKILLS_DIR, name);
+    let st;
+    try {
+      st = await stat(full);
+    } catch {
+      continue;
+    }
+    try {
+      if (st.isDirectory()) {
+        const doc = await findSkillDocument(full);
+        if (!doc) continue;
+        out.push(buildSkill(await readFile(doc, "utf8"), doc, name, "user"));
+      } else if (st.isFile() && name.toLowerCase().endsWith(".md")) {
+        out.push(buildSkill(await readFile(full, "utf8"), full, name.replace(/\.md$/i, ""), "user"));
+      }
+    } catch {
+      /* skip unreadable */
+    }
+  }
+  return out;
+}
+
+async function readProjectSkills(cwd: string): Promise<Skill[]> {
+  const out: Skill[] = [];
+  for (const dir of projectSkillsDirs(cwd)) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = join(dir, entry.name);
+      const doc = await findSkillDocument(full);
+      if (!doc) continue;
+      try {
+        out.push(buildSkill(await readFile(doc, "utf8"), doc, entry.name, "project"));
+      } catch {
+        /* skip unreadable */
+      }
+    }
+  }
+  return out;
 }
 
 // Embedded example skills - these are compiled into the binary
@@ -92,37 +241,19 @@ export async function syncSkills(): Promise<{ copied: string[]; skipped: string[
   return { copied, skipped, errors };
 }
 
-export async function loadSkills(): Promise<Skill[]> {
+export async function loadSkills(cwd: string = process.cwd()): Promise<Skill[]> {
   await ensureDir(USER_SKILLS_DIR);
-  const out: Skill[] = [];
-  let names: string[] = [];
-  try {
-    names = await readdir(USER_SKILLS_DIR);
-  } catch {
-    names = [];
-  }
-  let mdNames = names.filter((n) => n.toLowerCase().endsWith(".md"));
-  if (mdNames.length === 0) {
+  let user = await readUserSkills();
+  if (user.length === 0) {
     await syncSkills();
-    try {
-      names = await readdir(USER_SKILLS_DIR);
-      mdNames = names.filter((n) => n.toLowerCase().endsWith(".md"));
-    } catch {
-      mdNames = [];
-    }
+    user = await readUserSkills();
   }
-  for (const n of mdNames) {
-    const path = join(USER_SKILLS_DIR, n);
-    try {
-      const content = await readFile(path, "utf8");
-      const name = n.replace(/\.md$/i, "");
-      const title = extractTitle(content) ?? "";
-      out.push({ name, title, path, content });
-    } catch {
-      /* skip unreadable */
-    }
-  }
-  return out;
+  const project = await readProjectSkills(cwd);
+  // Project skills override user skills with the same name.
+  const merged = new Map<string, Skill>();
+  for (const skill of user) merged.set(skill.name, skill);
+  for (const skill of project) merged.set(skill.name, skill);
+  return [...merged.values()];
 }
 
 function extractTitle(content: string): string | null {
@@ -139,8 +270,15 @@ function extractTitle(content: string): string | null {
   return null;
 }
 
-export async function readSkillContent(name: string): Promise<string> {
-  const baseName = basename(name).replace(/\.md$/i, "") + ".md";
+export async function readSkillContent(name: string, cwd: string = process.cwd()): Promise<string> {
+  const wanted = basename(name).replace(/\.md$/i, "").trim();
+  if (!wanted) throw new Error("Nome da skill não informado.");
+  const skills = await loadSkills(cwd);
+  const found =
+    skills.find((s) => s.name === wanted) ?? skills.find((s) => s.name.toLowerCase() === wanted.toLowerCase());
+  if (found) return found.content;
+  // Legacy fallback: keep the original error when a legacy file does not exist.
+  const baseName = `${wanted}.md`;
   const path = join(USER_SKILLS_DIR, baseName);
   return readFile(path, "utf8");
 }

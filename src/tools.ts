@@ -12,7 +12,9 @@ import { runSubagentTask, sendSubagentMessage, type SubagentRegistry } from "./s
 import { defaultBackgroundTasks, type BackgroundTasks } from "./services/background-tasks.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
-import { smartEditFile } from "./services/smart-edit.js";
+import { smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
+import { diagnosticsFeedback } from "./services/diagnostics.js";
+import type { LspManager } from "./services/lsp.js";
 import { generateRepoMap, findSymbolInRepo } from "./services/repomap.js";
 import { saveMemory, recallMemories, forgetMemory } from "./services/memory.js";
 import { loadMedia } from "./services/media.js";
@@ -35,6 +37,8 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
 
 const MAX_HOOK_OUTPUT_CHARS = 8000;
 const LIST_RESULT_PREVIEW_CHARS = 300;
+// Tools whose result gets post-edit diagnostics appended.
+const DIAGNOSTIC_TOOLS = new Set(["edit_file", "write_file", "apply_patch"]);
 
 export interface ToolContext {
   config?: AppConfig;
@@ -50,6 +54,10 @@ export interface ToolContext {
   todos?: import("./todo.js").TodoStore;
   backgroundTasks?: BackgroundTasks;
   subagents?: SubagentRegistry;
+  /** Fingerprints of files read/written by the model, for the stale-file check. */
+  fileStates?: FileStateStore;
+  /** Native LSP client (lazy) for post-edit diagnostics. */
+  lsp?: LspManager;
 }
 
 export interface BuiltinTool {
@@ -70,6 +78,13 @@ function cwdOf(ctx?: ToolContext): string {
 /** Todos store of the call: the session's own, or the default one when there is no context. */
 function todoStoreOf(ctx?: ToolContext) {
   return ctx?.todos ?? defaultTodos;
+}
+
+const defaultFileStates = new FileStateStore();
+
+/** File-state store of the call: the session's own, or the process default (tests/direct calls). */
+function fileStatesOf(ctx?: ToolContext): FileStateStore {
+  return ctx?.fileStates ?? defaultFileStates;
 }
 
 /** Result of a tool stopped by the turn's cancel: the turn is ending, nothing more to say. */
@@ -171,6 +186,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 10000) : 2000;
         const formatted = await readLineRange(path, offset, limit);
         const processed = await processToolOutput(formatted);
+        await fileStatesOf(ctx).remember(path).catch(() => {});
         return { result: processed, isError: false };
       } catch (e) {
         return { result: `Erro ao ler ${path}: ${String(e)}`, isError: true };
@@ -210,7 +226,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "grep_content",
     description:
-      `Busca recursiva por regex no conteúdo dos arquivos de um diretório, sem distinguir maiúsculas. Retorna arquivo, número da linha e a linha (até 300 caracteres). Para em ${GREP_MAX_MATCHES} ocorrências e avisa. Ignora pastas ocultas e de dependências, binários e arquivos acima de 2 MB.`,
+      `Busca recursiva por regex no conteúdo dos arquivos de um diretório (sem distinguir maiúsculas por padrão). Usa ripgrep (rg) quando instalado, respeitando .gitignore; sem rg, o fallback em JS também respeita .gitignore. Retorna arquivo, número da linha e a linha (até 300 caracteres); para em ${GREP_MAX_MATCHES} ocorrências e avisa. Ignora pastas ocultas e de dependências, binários e arquivos acima de 2 MB.`,
     concurrencySafe: true,
     inputSchema: {
       type: "object",
@@ -218,6 +234,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         path: { type: "string", description: "Diretório base (padrão: diretório atual)" },
         pattern: { type: "string", description: "Padrão de busca (texto ou regex)" },
         include: { type: "string", description: "Filtro de arquivos por extensão/glob (ex: '*.ts' ou 'src/**/*.tsx')" },
+        contextLines: { type: "number", description: "Linhas de contexto antes e depois de cada ocorrência (padrão: 0; máximo: 20)" },
+        caseSensitive: { type: "boolean", description: "Diferenciar maiúsculas de minúsculas (padrão: false)" },
+        filesOnly: { type: "boolean", description: "Devolver apenas os caminhos dos arquivos com ocorrência, sem o conteúdo das linhas (padrão: false)" },
       },
       required: ["pattern"],
     },
@@ -225,15 +244,39 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const basePath = toAbs(String(a.path ?? "."), cwdOf(ctx));
       const pattern = String(a.pattern);
       const include = a.include ? String(a.include) : undefined;
+      const contextLines = a.contextLines !== undefined ? Number(a.contextLines) : 0;
+      const caseSensitive = Boolean(a.caseSensitive);
+      const filesOnly = Boolean(a.filesOnly);
 
       if (await isPathBlockedSafe(basePath)) return { result: `Acesso bloqueado: ${basePath}`, isError: true };
       try {
-        const matches = await searchContent({ basePath, pattern, includePattern: include, signal: ctx?.signal });
+        const matches = await searchContent({
+          basePath,
+          pattern,
+          ...(include !== undefined ? { includePattern: include } : {}),
+          ...(ctx?.signal ? { signal: ctx.signal } : {}),
+          contextLines: Number.isFinite(contextLines) ? contextLines : 0,
+          caseSensitive,
+          filesOnly,
+        });
         if (ctx?.signal?.aborted) return cancelled("Busca");
         if (matches.length === 0) {
           return { result: "Nenhuma ocorrência encontrada.", isError: false };
         }
-        const output = matches.map((m) => `${m.file}:${m.line}: ${m.content}`).join("\n");
+        let output: string;
+        if (filesOnly) {
+          output = matches.map((m) => m.file).join("\n");
+        } else {
+          output = matches
+            .map((m) => {
+              const lines: string[] = [];
+              for (const line of m.before ?? []) lines.push(`${m.file}-${line.line}- ${line.content}`);
+              lines.push(`${m.file}:${m.line}: ${m.content}`);
+              for (const line of m.after ?? []) lines.push(`${m.file}-${line.line}- ${line.content}`);
+              return lines.join("\n");
+            })
+            .join("\n");
+        }
         const note = matches.length >= GREP_MAX_MATCHES
           ? `\n... (busca interrompida em ${GREP_MAX_MATCHES} ocorrências, pode haver mais; refine o padrão, o diretório ou o include)`
           : "";
@@ -263,9 +306,15 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       }
       const path = toAbs(a.path, cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
+      const store = fileStatesOf(ctx);
+      const stale = await store.check(path);
+      if (stale.stale && stale.detail !== "arquivo removido") {
+        return { result: staleFileMessage(path, stale.detail), isError: true };
+      }
       try {
         await ensureDir(dirname(path));
         await writeFile(path, a.content, "utf8");
+        await store.remember(path, a.content).catch(() => {});
         const bytes = Buffer.byteLength(a.content, "utf8");
         await log("info", `write_file: ${path} (${bytes} bytes)`);
         return { result: `Arquivo escrito: ${path} (${bytes} bytes)`, isError: false };
@@ -296,8 +345,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         oldText: String(a.oldText ?? ""),
         newText: String(a.newText ?? ""),
         replaceAll: Boolean(a.replaceAll),
+        fileStates: fileStatesOf(ctx),
       });
-      return { result: res.result, isError: res.isError };
+      let result = res.result;
+      if (!res.isError && res.diff) result = `${result}\n\nDiff:\n${res.diff}`;
+      return { result, isError: res.isError };
     },
   },
   {
@@ -330,8 +382,14 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         return { result: "Nenhuma alteração fornecida.", isError: true };
       }
 
+      const store = fileStatesOf(ctx);
       try {
-        let content = await readFile(path, "utf8");
+        const stale = await store.check(path);
+        if (stale.stale && stale.detail !== "arquivo removido") {
+          return { result: staleFileMessage(path, stale.detail), isError: true };
+        }
+        const original = await readFile(path, "utf8");
+        let content = original;
         const useCRLF = content.includes("\r\n");
         // Match against the file's own line-ending style and keep it in the replacement.
         const toFileEol = (s: string) => (useCRLF ? s.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n") : s);
@@ -350,8 +408,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           content = content.slice(0, idx) + newTextStr + content.slice(idx + oldTextStr.length);
         }
         await writeFile(path, content, "utf8");
+        await store.remember(path, content).catch(() => {});
         await log("info", `apply_patch: ${path} (${changes.length} alterações)`);
-        return { result: `Patch aplicado com sucesso em ${path} (${changes.length} alterações).`, isError: false };
+        const diff = unifiedDiff(original, content, path);
+        const base = `Patch aplicado com sucesso em ${path} (${changes.length} alterações).`;
+        return { result: diff ? `${base}\n\nDiff:\n${diff}` : base, isError: false };
       } catch (e) {
         return { result: `Erro ao aplicar patch em ${path}: ${String(e)}`, isError: true };
       }
@@ -452,6 +513,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           cwd: subCwd,
           backgroundTasks: ctx.backgroundTasks,
           subagents: ctx.subagents,
+          ...(ctx.lsp ? { lsp: ctx.lsp } : {}),
+          ...(ctx.fileStates ? { fileStates: ctx.fileStates } : {}),
         });
         return { result, isError: false };
       } catch (e) {
@@ -480,6 +543,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         cwd: ctx.cwd,
         backgroundTasks: ctx.backgroundTasks,
         subagents: ctx.subagents,
+        ...(ctx.lsp ? { lsp: ctx.lsp } : {}),
+        ...(ctx.fileStates ? { fileStates: ctx.fileStates } : {}),
       });
       return { result: res.result, isError: res.isError };
     },
@@ -1333,6 +1398,17 @@ export async function runBuiltin(
         }
       }
       await runHook("postTool", hooks, hookCtx, turnSignal);
+    }
+
+    // Post-edit diagnostics: new errors from the connected MCP lsp_diagnostics or the native
+    // LSP client, appended to the edit answer so the model can fix them right away.
+    if (!timedOut && !res.isError && DIAGNOSTIC_TOOLS.has(name) && filePath) {
+      const feedback = await diagnosticsFeedback(filePath, {
+        mcp: ctx?.mcp,
+        lsp: ctx?.lsp,
+        signal: turnSignal,
+      });
+      if (feedback) res = { ...res, result: `${res.result}\n\n${feedback}` };
     }
 
     return res;

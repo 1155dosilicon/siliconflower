@@ -284,7 +284,7 @@ program
 
 const skillsCmd = program
   .command("skills")
-  .description("Manage skills (.md)")
+  .description("Manage skills (.md and <nome>/SKILL.md)")
   .action(async () => {
     console.log("Skills directory:", skillsDir());
     const skills = await loadSkills();
@@ -293,7 +293,8 @@ const skillsCmd = program
       return;
     }
     for (const s of skills) {
-      console.log(`- ${s.name}${s.title ? `  -- ${s.title}` : ""}`);
+      const label = s.description ?? s.title;
+      console.log(`- ${s.name}${label ? `  -- ${label}` : ""}`);
     }
   });
 
@@ -308,7 +309,8 @@ skillsCmd
       return;
     }
     for (const s of skills) {
-      console.log(`- ${s.name}${s.title ? `  -- ${s.title}` : ""}`);
+      const label = s.description ?? s.title;
+      console.log(`- ${s.name}${label ? `  -- ${label}` : ""}`);
     }
   });
 

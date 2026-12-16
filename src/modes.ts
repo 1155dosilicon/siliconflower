@@ -83,7 +83,12 @@ function contextSections(
   if (memoryPrompt?.trim()) parts.push(memoryPrompt.trim());
   if (userSystem?.trim()) parts.push(`# Preferências do usuário\n${userSystem.trim()}`);
   if (skills.length) {
-    const list = skills.map((s) => `- ${s.name}${s.title ? `: ${s.title}` : ""}`).join("\n");
+    const list = skills
+      .map((s) => {
+        const desc = (s.description || s.title || "").replace(/\s+/g, " ").trim();
+        return `- ${s.name}${desc ? `: ${desc}` : ""}`;
+      })
+      .join("\n");
     parts.push(`# Skills\nInstruções especializadas. Leia com read_skill antes de aplicar uma delas:\n${list}`);
   }
   if (mcpInstructions?.length) {

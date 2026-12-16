@@ -152,6 +152,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       method: "notifications/progress",
       params: { progressToken: token, progress: 1, total: 2, message: "analisando" },
     });
+    // Give the client time to process the notification before the result arrives.
+    await new Promise((r) => setTimeout(r, 20));
   }
   if (req.params.name === "lsp_diagnostics") {
     return { content: [], structuredContent: { complete: true, diagnostics: [] } };

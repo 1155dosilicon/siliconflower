@@ -51,6 +51,32 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_PATTERN, "");
 }
 
+/** Extracts the compact unified diff that edit_file/apply_patch append to the tool result. */
+export function extractDiffFromToolResult(result: string): string | undefined {
+  const marker = "\nDiff:\n";
+  const index = result.indexOf(marker);
+  if (index === -1) return undefined;
+  let diff = result.slice(index + marker.length);
+  const diagnostics = diff.indexOf("\n\n--- Diagnósticos");
+  if (diagnostics !== -1) diff = diff.slice(0, diagnostics);
+  const trimmed = diff.trimEnd();
+  return trimmed || undefined;
+}
+
+/** Colors a unified diff for the terminal: additions green, removals red, hunks cyan. */
+export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     "): string {
+  return diff
+    .split(/\r?\n/)
+    .map((line) => {
+      if (line.startsWith("+++") || line.startsWith("---")) return `${indent}${styler.bold(styler.gray(line))}`;
+      if (line.startsWith("@@")) return `${indent}${styler.cyan(line)}`;
+      if (line.startsWith("+")) return `${indent}${styler.green(line)}`;
+      if (line.startsWith("-")) return `${indent}${styler.red(line)}`;
+      return `${indent}${styler.gray(line)}`;
+    })
+    .join("\n");
+}
+
 export function visibleLength(text: string): number {
   return [...stripAnsi(text)].length;
 }

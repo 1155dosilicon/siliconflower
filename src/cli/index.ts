@@ -6,7 +6,7 @@ import { log } from "../logger.js";
 import { ConversationStore } from "../services/conversations.js";
 import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
 import type { AppConfig } from "../types.js";
-import { createStyler, divider, formatStatusBar } from "./ansi.js";
+import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, formatUnifiedDiff } from "./ansi.js";
 import { handleSlashCommand } from "./commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
 import { readPrompt } from "./prompt.js";
@@ -241,6 +241,9 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
       case "tool_result":
         if (ev.isError) {
           out.write(`${s.red(`     ✗ ${oneLine(ev.result, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
+        } else if (ev.name === "edit_file" || ev.name === "apply_patch") {
+          const diff = extractDiffFromToolResult(ev.result);
+          if (diff) out.write(`${formatUnifiedDiff(diff, s)}\n`);
         }
         break;
       case "retry":

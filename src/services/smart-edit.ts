@@ -1,17 +1,226 @@
-import { readFile, writeFile } from "fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, stat, writeFile } from "fs/promises";
+import { resolve } from "node:path";
 import { log } from "../logger.js";
+
+export interface FileState {
+  mtimeMs: number;
+  size: number;
+  hash: string;
+}
+
+const HASH_CONTENT_LIMIT = 2 * 1024 * 1024;
+
+/** Fingerprint of a file (mtime + size + content hash, capped for huge files). */
+export async function fingerprintFile(path: string, content?: string): Promise<FileState | null> {
+  try {
+    const st = await stat(path);
+    if (!st.isFile()) return null;
+    let hash: string;
+    if (content !== undefined) {
+      hash = createHash("sha256").update(content, "utf8").digest("hex");
+    } else if (st.size <= HASH_CONTENT_LIMIT) {
+      hash = createHash("sha256").update(await readFile(path)).digest("hex");
+    } else {
+      hash = `size:${st.size}:mtime:${st.mtimeMs}`;
+    }
+    return { mtimeMs: st.mtimeMs, size: st.size, hash };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remembers the fingerprint of files the model read or wrote, so an edit after an external
+ * modification (another program, a formatter, the user) is refused until the file is read again.
+ */
+export class FileStateStore {
+  private readonly states = new Map<string, FileState>();
+
+  async remember(path: string, content?: string): Promise<void> {
+    const key = resolve(path);
+    const state = await fingerprintFile(path, content);
+    if (state) this.states.set(key, state);
+    else this.states.delete(key);
+  }
+
+  async check(path: string): Promise<{ stale: boolean; detail?: string }> {
+    const key = resolve(path);
+    const previous = this.states.get(key);
+    if (!previous) return { stale: false };
+    const current = await fingerprintFile(path);
+    if (!current) return { stale: true, detail: "arquivo removido" };
+    if (current.hash !== previous.hash) return { stale: true, detail: "conteúdo mudou" };
+    if (current.size !== previous.size) return { stale: true, detail: "tamanho mudou" };
+    if (current.mtimeMs !== previous.mtimeMs) return { stale: true, detail: "mtime mudou" };
+    return { stale: false };
+  }
+
+  forget(path: string): void {
+    this.states.delete(resolve(path));
+  }
+
+  clear(): void {
+    this.states.clear();
+  }
+}
+
+export function staleFileMessage(path: string, detail?: string): string {
+  return `Arquivo ${path} foi modificado externamente desde a última leitura${detail ? ` (${detail})` : ""}. Leia o arquivo novamente com read_file antes de editar.`;
+}
 
 export interface EditOptions {
   path: string;
   oldText: string;
   newText: string;
   replaceAll?: boolean;
+  /** When given, refuses edits to a file changed externally since the last read/write. */
+  fileStates?: FileStateStore;
 }
 
 export interface EditResult {
   result: string;
   isError: boolean;
   matchType?: "exact" | "normalized_newlines" | "fuzzy_whitespace";
+  /** Compact unified diff between the old and the new content. */
+  diff?: string;
+}
+
+interface DiffOp {
+  kind: " " | "-" | "+";
+  text: string;
+  oldBefore: number;
+  newBefore: number;
+}
+
+function lcsOps(a: string[], b: string[]): Array<{ kind: " " | "-" | "+"; text: string }> {
+  const n = a.length;
+  const m = b.length;
+  if (n === 0) return b.map((text) => ({ kind: "+" as const, text }));
+  if (m === 0) return a.map((text) => ({ kind: "-" as const, text }));
+  // A huge rewrite has no useful small diff; mark the whole block instead of allocating a matrix.
+  if (n * m > 2_000_000) {
+    return [
+      ...a.map((text) => ({ kind: "-" as const, text })),
+      ...b.map((text) => ({ kind: "+" as const, text })),
+    ];
+  }
+  const width = m + 1;
+  const dp = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i * width + j] =
+        a[i] === b[j]
+          ? dp[(i + 1) * width + j + 1]! + 1
+          : Math.max(dp[(i + 1) * width + j]!, dp[i * width + j + 1]!);
+    }
+  }
+  const ops: Array<{ kind: " " | "-" | "+"; text: string }> = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      ops.push({ kind: " ", text: a[i]! });
+      i++;
+      j++;
+    } else if (dp[(i + 1) * width + j]! >= dp[i * width + j + 1]!) {
+      ops.push({ kind: "-", text: a[i]! });
+      i++;
+    } else {
+      ops.push({ kind: "+", text: b[j]! });
+      j++;
+    }
+  }
+  while (i < n) ops.push({ kind: "-", text: a[i++]! });
+  while (j < m) ops.push({ kind: "+", text: b[j++]! });
+  return ops;
+}
+
+export interface UnifiedDiffOptions {
+  /** Lines of context around each change (default 3). */
+  context?: number;
+  /** Maximum diff lines before truncating (default 160). */
+  maxLines?: number;
+}
+
+/**
+ * Compact unified diff between two texts, with line numbers and a bounded number of lines.
+ * Used as feedback after edit_file/apply_patch (rendered with colors by the CLI).
+ */
+export function unifiedDiff(
+  before: string,
+  after: string,
+  filePath = "arquivo",
+  options: UnifiedDiffOptions = {}
+): string {
+  if (before === after) return "";
+  const oldLines = normalizeNewlines(before).split("\n");
+  const newLines = normalizeNewlines(after).split("\n");
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const middle = lcsOps(
+    oldLines.slice(prefix, oldLines.length - suffix),
+    newLines.slice(prefix, newLines.length - suffix)
+  );
+  const rawOps: Array<{ kind: " " | "-" | "+"; text: string }> = [];
+  for (let i = 0; i < prefix; i++) rawOps.push({ kind: " ", text: oldLines[i]! });
+  rawOps.push(...middle);
+  for (let i = oldLines.length - suffix; i < oldLines.length; i++) rawOps.push({ kind: " ", text: oldLines[i]! });
+
+  let oldLine = 0;
+  let newLine = 0;
+  const ops: DiffOp[] = rawOps.map((op) => {
+    const annotated: DiffOp = { ...op, oldBefore: oldLine, newBefore: newLine };
+    if (op.kind !== "+") oldLine++;
+    if (op.kind !== "-") newLine++;
+    return annotated;
+  });
+  const changed = ops.map((op, index) => (op.kind !== " " ? index : -1)).filter((index) => index >= 0);
+  if (changed.length === 0) return "";
+
+  const context = Math.max(0, Math.min(10, Math.floor(options.context ?? 3)));
+  const clusters: Array<[number, number]> = [];
+  let start = changed[0]!;
+  let end = changed[0]!;
+  for (let i = 1; i < changed.length; i++) {
+    const index = changed[i]!;
+    if (index - end <= 2 * context + 1) {
+      end = index;
+    } else {
+      clusters.push([start, end]);
+      start = index;
+      end = index;
+    }
+  }
+  clusters.push([start, end]);
+
+  const out: string[] = [`--- ${filePath}`, `+++ ${filePath}`];
+  for (const [first, last] of clusters) {
+    const from = Math.max(0, first - context);
+    const to = Math.min(ops.length, last + 1 + context);
+    const slice = ops.slice(from, to);
+    const oldCount = slice.filter((op) => op.kind !== "+").length;
+    const newCount = slice.filter((op) => op.kind !== "-").length;
+    const oldStart = oldCount === 0 ? slice[0]!.oldBefore : slice[0]!.oldBefore + 1;
+    const newStart = newCount === 0 ? slice[0]!.newBefore : slice[0]!.newBefore + 1;
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    for (const op of slice) out.push(`${op.kind}${op.text}`);
+  }
+
+  const maxLines = Math.max(10, Math.floor(options.maxLines ?? 160));
+  if (out.length > maxLines) {
+    const omitted = out.length - maxLines;
+    return [...out.slice(0, maxLines), `... (diff truncado: ${omitted} linha(s) omitida(s))`].join("\n");
+  }
+  return out.join("\n");
 }
 
 type Eol = "\r\n" | "\n";
@@ -61,13 +270,19 @@ function originalIndex(original: string, index: number): number {
  * they are, also in a file that mixes CRLF and LF.
  */
 export async function smartEditFile(options: EditOptions): Promise<EditResult> {
-  const { path, oldText, newText, replaceAll = false } = options;
+  const { path, oldText, newText, replaceAll = false, fileStates } = options;
 
   if (!oldText) {
     return { result: "oldText não pode ser vazio", isError: true };
   }
 
   try {
+    if (fileStates) {
+      const stale = await fileStates.check(path);
+      if (stale.stale) {
+        return { result: staleFileMessage(path, stale.detail), isError: true };
+      }
+    }
     const originalRaw = await readFile(path, "utf8");
     const fileEol = dominantEol(originalRaw);
 
@@ -84,11 +299,18 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
         updated = originalRaw.slice(0, idx) + replacement + originalRaw.slice(idx + oldText.length);
       }
       if (updated === originalRaw) {
+        await fileStates?.remember(path, originalRaw).catch(() => {});
         return { result: `Nenhuma alteração em ${path}`, isError: false };
       }
       await writeFile(path, updated, "utf8");
+      await fileStates?.remember(path, updated).catch(() => {});
       await log("info", `smartEditFile (exact): ${path}`);
-      return { result: `Editado (correspondência exata): ${path}`, isError: false, matchType: "exact" };
+      return {
+        result: `Editado (correspondência exata): ${path}`,
+        isError: false,
+        matchType: "exact",
+        diff: unifiedDiff(originalRaw, updated, path),
+      };
     }
 
     // Strategy 2: Normalized Newlines (\r\n vs \n)
@@ -111,11 +333,13 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
       }
       updated += originalRaw.slice(cursor);
       await writeFile(path, updated, "utf8");
+      await fileStates?.remember(path, updated).catch(() => {});
       await log("info", `smartEditFile (normalized_newlines): ${path}`);
       return {
         result: `Editado (correspondência de quebras de linha ajustadas): ${path}`,
         isError: false,
         matchType: "normalized_newlines",
+        diff: unifiedDiff(originalRaw, updated, path),
       };
     }
 
@@ -182,6 +406,7 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
         finalContent += joinLines(cursor, origLines.length);
 
         await writeFile(path, finalContent, "utf8");
+        await fileStates?.remember(path, finalContent).catch(() => {});
         await log("info", `smartEditFile (fuzzy_whitespace): ${path}`);
         return {
           result:
@@ -190,6 +415,7 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
               : `Editado (correspondência flexível de espaçamento): ${path}`,
           isError: false,
           matchType: "fuzzy_whitespace",
+          diff: unifiedDiff(originalRaw, finalContent, path),
         };
       }
     }

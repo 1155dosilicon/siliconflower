@@ -27,7 +27,8 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 - 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, com controle de raciocínio (`none` a `ultra`).
 - 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
 - 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo.
-- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda), comandos disparados por eventos e instruções em Markdown carregadas sob demanda.
+- 🧠 **Inteligência de código**: diagnósticos LSP automáticos depois de cada edição (via `lsp_diagnostics` do MCP conectado ou cliente LSP nativo com `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright` e `gopls`), edição segura com stale check e mini-diff colorido, `grep_content` via ripgrep respeitando `.gitignore` e `repo_map` com C/C++.
+- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda), comandos disparados por eventos e skills em `~/.siliconflower/skills/*.md`, `skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md` com YAML frontmatter (`name`/`description`).
 - 🤝 **Junto com o Claude Code**: `siliconflower mcp` vira um servidor MCP, e o Claude delega tarefas ou pede uma segunda opinião a outro modelo.
 - 📦 **Binário único Linux x86_64**, feito com o Bun: não precisa de Node.js instalado.
 

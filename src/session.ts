@@ -471,7 +471,7 @@ export class AgentSession {
       this.patch({ toolCount: this.allTools().length });
     });
 
-    const loaded = await loadSkills();
+    const loaded = await loadSkills(this.cwd);
     if (this.closed) return;
     this.skills = loaded;
     this.patch({ skillCount: loaded.length });
@@ -1155,7 +1155,7 @@ export class AgentSession {
 
     if (name === SKILL_TOOL.name) {
       try {
-        const content = await readSkillContent(String(args.name ?? ""));
+        const content = await readSkillContent(String(args.name ?? ""), this.cwd);
         return { result: content, isError: false };
       } catch (e) {
         return { result: String(e), isError: true };
@@ -1173,6 +1173,8 @@ export class AgentSession {
         todos: this.context.todos,
         backgroundTasks: this.context.backgroundTasks,
         subagents: this.context.subagents,
+        fileStates: this.context.fileStates,
+        lsp: this.runtime.lsp,
         ...(this.interactive ? { askUser: (q: string, options: string[] | undefined, signal?: AbortSignal) => this.askUser(q, options, signal) } : {}),
       });
     }

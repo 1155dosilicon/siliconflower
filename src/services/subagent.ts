@@ -9,6 +9,8 @@ import { formatMcpToolIndex, type McpManager, type McpServerInstructions } from 
 import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../types.js";
 import { defaultBackgroundTasks, type BackgroundTasks } from "./background-tasks.js";
 import { buildMemorySystemPrompt } from "./memory.js";
+import type { LspManager } from "./lsp.js";
+import { FileStateStore } from "./smart-edit.js";
 import { log } from "../logger.js";
 
 export type SubagentRole = "general" | "research" | "verification" | "plan" | "coder" | "custom";
@@ -29,6 +31,10 @@ export interface SubagentOptions {
   backgroundTasks?: BackgroundTasks;
   /** Registry of the parent session, so send_subagent_message finds the subagent. */
   subagents?: SubagentRegistry;
+  /** Shared native LSP client of the parent runtime (post-edit diagnostics). */
+  lsp?: LspManager;
+  /** File-state store for the stale-file check (one per subagent run when absent). */
+  fileStates?: FileStateStore;
 }
 
 export interface SubagentSession {
@@ -42,6 +48,8 @@ export interface SubagentSession {
   reasoning?: ReasoningLevel;
   /** Working directory the subagent was started in (inherited by follow-up messages). */
   cwd?: string;
+  lsp?: LspManager;
+  fileStates?: FileStateStore;
   /** A run in progress: a second one at the same time would mix up the history. */
   running?: boolean;
 }
@@ -142,7 +150,7 @@ export async function buildSubagentSystemPrompt(
   cwd: string = process.cwd()
 ): Promise<string> {
   const [skills, memoryPrompt] = await Promise.all([
-    loadSkills().catch(() => []),
+    loadSkills(cwd).catch(() => []),
     buildMemorySystemPrompt(cwd).catch(() => ""),
   ]);
   return buildSubagentPrompt(
@@ -218,6 +226,8 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     mcp: opts.mcp,
     reasoning: opts.reasoning,
     cwd,
+    ...(opts.lsp ? { lsp: opts.lsp } : {}),
+    ...(opts.fileStates ? { fileStates: opts.fileStates } : {}),
   };
 
   subagents.set(session);
@@ -270,6 +280,8 @@ export async function sendSubagentMessage(
     cwd?: string;
     backgroundTasks?: BackgroundTasks;
     subagents?: SubagentRegistry;
+    lsp?: LspManager;
+    fileStates?: FileStateStore;
   }
 ): Promise<{ result: string; isError: boolean }> {
   const subagents = extra?.subagents ?? defaultSubagents;
@@ -313,6 +325,8 @@ export async function sendSubagentMessage(
         cwd,
         backgroundTasks,
         subagents,
+        lsp: extra?.lsp ?? session.lsp,
+        fileStates: extra?.fileStates ?? session.fileStates,
       },
       systemPrompt,
       session
@@ -329,6 +343,8 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
   const cwd = opts.cwd ?? session.cwd ?? process.cwd();
   const backgroundTasks = opts.backgroundTasks ?? defaultBackgroundTasks;
   const subagents = opts.subagents ?? defaultSubagents;
+  const lsp = opts.lsp ?? session.lsp;
+  const fileStates = opts.fileStates ?? session.fileStates ?? new FileStateStore();
   const tools = subagentTools(role, mcp);
   // Models sometimes call a tool they were not offered (e.g. one named in a prompt). Re-read:
   // mcp_activate_tool turns a deferred MCP tool into an offered one for the next step.
@@ -358,7 +374,7 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
       executeTool: async (name, args) => {
         if (name === SKILL_TOOL.name && offeredNow().has(name)) {
           try {
-            const content = await readSkillContent(String(args.name ?? ""));
+            const content = await readSkillContent(String(args.name ?? ""), cwd);
             return { result: content, isError: false };
           } catch (e) {
             return { result: String(e), isError: true };
@@ -382,6 +398,8 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
             cwd,
             backgroundTasks,
             subagents,
+            lsp,
+            fileStates,
           });
         }
 
