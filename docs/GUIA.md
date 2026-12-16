@@ -225,7 +225,7 @@ Como cada provedor é tratado em detalhe: [ARCHITECTURE.md](ARCHITECTURE.md#prov
 
 ## No terminal (`siliconflower run`)
 
-Roda uma resposta completa do agente, com as mesmas ferramentas, skills, MCP e memória do app, e sai. A conversa é salva no projeto, então aparece no app e pode ser continuada.
+Roda uma resposta completa do agente, com as mesmas ferramentas, skills, MCP e memória da CLI interativa, e sai. A conversa é salva no projeto, então aparece em `/conversations` e pode ser continuada.
 
 ```bash
 siliconflower run "corrija o teste que está falhando"
@@ -245,7 +245,7 @@ siliconflower run --json -q "quantos testes existem?"           # uma linha de J
 - `--max-steps`, `--max-tokens` e `--max-minutes` trocam os limites só nesta execução (`0` = sem limite).
 - Num terminal, as perguntas do agente (`ask_question` e o "continuar?" dos limites) aparecem para você responder; um número escolhe a opção. Sem terminal (script, pipe), o agente põe a pergunta na resposta final e, num limite, a resposta termina com o resumo, como nos subagentes.
 - Ctrl+C cancela a resposta; um segundo Ctrl+C sai na hora. Código de saída: `0` ok, `1` erro, `130` cancelado.
-- O agente tem o mesmo poder que no app: roda comandos e altera arquivos na pasta atual sem pedir confirmação. Use `--mode plano` para só analisar.
+- O agente tem o mesmo poder da CLI interativa: roda comandos e altera arquivos na pasta atual, sujeito às mesmas regras de permissão (um pedido `ask` pergunta no terminal; sem terminal, vira recusa). Use `--mode plano` para só analisar.
 
 Opções globais, para qualquer comando e só naquela execução: `-m/--model`, `-r/--reasoning`, `--mode`, `--base-url`, `--api-key`.
 
@@ -279,7 +279,7 @@ Ferramentas oferecidas ao cliente:
 | `list_conversations` | Lista as conversas salvas de um projeto, com o id de cada uma. |
 | `read_conversation` | Mostra as últimas mensagens de uma conversa salva. |
 
-- Cada `ask` roda um `siliconflower run` próprio dentro de `cwd`, com a configuração, as skills, os servidores MCP e a memória daquele projeto. As conversas são as mesmas do app: o que o Claude pediu aparece lá, e você pode continuar dali.
+- Cada `ask` roda dentro de `cwd`, com a configuração, as skills, os servidores MCP e a memória daquele projeto; as conexões MCP ficam quentes no processo do servidor e são reaproveitadas entre os `ask` do mesmo projeto. As conversas são as mesmas da CLI interativa: o que o Claude pediu aparece em `/conversations`, e você pode continuar dali.
 - Enquanto trabalha, cada ferramenta que o agente usa chega ao cliente como notificação de progresso.
 - Cancelar a chamada no cliente (Esc no Claude Code) encerra o agente e tudo o que ele iniciou, inclusive comandos em segundo plano. O mesmo vale quando o cliente fecha.
 - Não há ninguém para responder perguntas: o agente as põe na resposta final, e o cliente responde com um novo `ask` no mesmo `conversation_id`.
@@ -292,30 +292,27 @@ Ferramentas oferecidas ao cliente:
 
 ## Diagnóstico
 
-No app, comece por **🩺 Diagnóstico**, no rodapé da tela inicial (a que lista os projetos recentes; `Ctrl+Shift+O` volta a ela). Ele funciona antes de abrir qualquer pasta e olha os hooks e as conversas de todos os projetos recentes de uma vez. No navegador, o botão **🩺** fica no canto superior direito da página e olha o projeto aberto.
+Na CLI interativa, use `/doctor` (ou `/doctor --fix` para corrigir o que der). Ele confere a configuração, faz um pedido mínimo ao provedor (chave, endereço e modelo), mostra como estão os servidores MCP, roda um comando no shell e olha a pasta de dados, o git, os hooks, as conversas salvas e os erros recentes do log. Cada item aparece como certo (✓), aviso (!) ou problema (✕), e os dois últimos trazem o jeito de resolver.
 
-Nos dois, ele confere a configuração, faz um pedido mínimo ao provedor (chave, endereço e modelo), mostra como estão os servidores MCP, roda um comando no shell e olha a pasta de dados, o git, os hooks, as conversas salvas e os erros recentes do log. Cada item aparece como certo (✓), aviso (!) ou problema (✕), e os dois últimos trazem o jeito de resolver.
-
-- **Corrigir o que der** aparece quando há algo que dá para resolver sozinho, sem apagar nada: renomeia conversas danificadas para `*.jsonl.danificada` (o aviso some da interface) e, no Linux, fecha a pasta de dados para outros usuários (`chmod 700`).
-- **Verificar de novo** repete as verificações depois de você mexer em algo.
-- Se o app nem abre o projeto, ele mostra as **Configurações**, onde **Testar conexão** faz o mesmo pedido ao provedor.
+- O `--fix` resolve sozinho o que dá para resolver sem apagar nada: renomeia conversas danificadas para `*.jsonl.danificada` e fecha a pasta de dados para outros usuários (`chmod 700`).
+- Rode `/doctor` de novo depois de mexer em algo.
+- Para testar só a conexão com o provedor fora da CLI, use `siliconflower doctor` ou o assistente de configuração (`siliconflower config`).
 
 No terminal, `siliconflower doctor` faz as mesmas verificações (com `--fix` e `--offline`, que pula o provedor, a atualização e os servidores MCP) e sai com código `1` quando algo impede o agente de funcionar. A verificação `Atualização` usa o cache de 24 h (ou a API do GitHub quando vence) e é só aviso, nunca falha; `--json` inclui `version.current` e `version.latest`.
 
-O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --level error`), também para o app.
+O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --level error`).
 
 ## Problemas comuns
 
 - **HTTP 401:** confira a chave no `config.json` e em `SILICONFLOWER_API_KEY`.
 - **HTTP 404:** confira o endereço base (normalmente termina em `/v1`) e o nome exato do modelo.
-- **`config.json` com erro:** a CLI e o app mostram o problema e não mexem no arquivo, para não perder hooks e servidores MCP. Corrija-o num editor (no app, depois clique em **Recarregar o arquivo**) ou apague-o para configurar do zero.
+- **`config.json` com erro:** a CLI mostra o problema e não mexe no arquivo, para não perder hooks e servidores MCP. Corrija-o num editor ou apague-o para configurar do zero.
 - **Hooks pararam depois de atualizar:** `<projeto>/.siliconflower/hooks.json` não roda mais, porque um repositório clonado poderia executar comandos assim. Mova o arquivo para `~/.siliconflower/workspaces/<workspace-id>/hooks.json`; `show_hooks` mostra o caminho exato.
-- **MCP não conecta:** a interface mostra o aviso e as ferramentas nativas continuam. `Executable not found in $PATH` no log quer dizer que o agente não acha o `command` (comum com `npx` do nvm no app aberto pelo menu): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH` (veja [App de desktop](#app-de-desktop)).
+- **MCP não conecta:** a CLI mostra o aviso e as ferramentas nativas continuam. `Executable not found in $PATH` no log quer dizer que o agente não acha o `command` (comum com `npx` do nvm, já que os comandos rodam sem carregar `.bashrc`/`.zshrc`): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH`.
 - **Alias ou função do shell não funciona em `execute_command` (Linux/Unix):** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc`. Use caminhos completos.
 - **Memória de outro projeto, ou nenhuma:** a memória de projeto só existe dentro de uma pasta com `SILICONFLOWER.md`/`AGENTS.md`. Confira com `siliconflower show` (linha `Project`).
-- **Comando em background parou ao fechar:** fechar a janela ou a GUI encerra esses comandos. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`).
+- **Comando em background parou ao fechar:** sair da CLI (ou terminar o `run`) encerra as tarefas em background da sessão. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`).
 - **Resposta ou arquivo cortado:** cada resposta tem até 32768 tokens de saída (16384 se o provedor recusar; em modelos DeepSeek, até 393216, o teto deles). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com o pensamento em `low`; se acontecer de novo, baixe o **Pensamento** ou divida o pedido.
 - **A conexão caiu no meio da resposta (`ECONNRESET`):** o passo é repetido até duas vezes, e a interface mostra "a conexão caiu; repetindo". Nenhuma ferramenta roda em dobro, porque elas só executam depois que a resposta termina.
-- **O agente não para de chamar ferramentas:** não há limite fixo de passos por mensagem, para tarefas longas irem até o fim. A mesma chamada com o mesmo resultado, ou o mesmo erro de uma ferramenta com argumentos diferentes, leva um aviso ao modelo na 3ª vez, uma instrução para mudar de abordagem na 5ª e para a resposta na 8ª (no app, pergunta antes); buscas seguidas sem resultado também são avisadas. Além disso, os [limites por resposta](#limites-por-resposta) fazem a interface perguntar se deve continuar. A qualquer momento, `Esc` ou **Parar** encerram a resposta: o que as ferramentas já fizeram fica no histórico.
-- **AppImage pede FUSE / `libfuse.so.2`:** use o `.deb` ou o `install-appimage.sh`. **Nunca** `apt install fuse` (veja o [aviso](#linux)).
-- **`siliconflower: command not found`:** abra um novo terminal e confira se `~/.local/bin` está no `PATH`. O app de desktop não instala esse comando.
+- **O agente não para de chamar ferramentas:** não há limite fixo de passos por mensagem, para tarefas longas irem até o fim. A mesma chamada com o mesmo resultado, ou o mesmo erro de uma ferramenta com argumentos diferentes, leva um aviso ao modelo na 3ª vez, uma instrução para mudar de abordagem na 5ª e para a resposta na 8ª (na CLI, pergunta antes); buscas seguidas sem resultado também são avisadas. Além disso, os [limites por resposta](#limites-por-resposta) fazem a interface perguntar se deve continuar. A qualquer momento, `Esc` ou **Parar** encerram a resposta: o que as ferramentas já fizeram fica no histórico.
+- **`siliconflower: command not found`:** abra um novo terminal e confira se `~/.local/bin` está no `PATH`.

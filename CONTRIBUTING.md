@@ -35,7 +35,7 @@ O mapa do código, os comandos e as regras que já evitaram bugs estão em [AGEN
 1. Para contribuições externas, faça um fork e crie uma branch a partir de `main`, abrindo PR com o CI verde.
 2. `bun run typecheck` e `bun test` precisam passar.
 3. Adicione ou atualize testes do comportamento alterado. Correções de bug ganham um teste em `tests/regressions.test.ts`.
-4. Registre a mudança em `CHANGELOG.md`, seção `[Unreleased]`, com **uma linha** por item. O CI recusa mudanças em `src/`, `desktop/src/`, `scripts/` ou `bin/` sem linha no CHANGELOG; refatorações e testes que não afetam ninguém levam `[skip changelog]` na mensagem do commit.
+4. Registre a mudança em `CHANGELOG.md`, seção `[Unreleased]`, com **uma linha** por item. O CI recusa mudanças em `src/`, `scripts/` ou `bin/` sem linha no CHANGELOG; refatorações e testes que não afetam ninguém levam `[skip changelog]` na mensagem do commit.
 5. Confira as docs, mesmo que não precisem mudar: o template do PR lista quais. `tests/docs-sync.test.ts` pega versão, ferramentas e comandos fora do README.
 6. Na descrição do PR, explique a motivação, a mudança e qualquer impacto em compatibilidade.
 

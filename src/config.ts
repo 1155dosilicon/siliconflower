@@ -52,8 +52,8 @@ export async function loadStoredConfig(): Promise<AppConfig | null> {
 }
 
 /**
- * config.json exists but cannot be used. Never treated as a missing file: the wizard or the
- * settings form would then save a new one over it, losing what only the file had (hooks, MCP).
+ * config.json exists but cannot be used. Never treated as a missing file: the wizard would then
+ * save a new one over it, losing what only the file had (hooks, MCP).
  */
 export class ConfigFileError extends Error {
   constructor(detail: string) {

@@ -43,8 +43,8 @@ export interface DoctorOptions {
   offline?: boolean;
   cwd?: string;
   /**
-   * The folders to check in place of `cwd`. The start screen of the app has no project of its
-   * own: it reports its recent ones together, and none of them when the list is empty.
+   * The folders to check in place of `cwd` (`siliconflower doctor --projects`). They are reported
+   * together, and none of them when the list is empty.
    */
   projects?: string[];
   /** What is in use (a running session, the global options of the CLI), tested in place of the saved values. */
@@ -263,7 +263,7 @@ async function checkMcp(config: AppConfig | null, offline: boolean, known: Docto
     status: "warn",
     detail: `${failed} de ${plural(statuses.length, "servidor", "servidores")} não conectou`,
     items,
-    hint: "Um `command` que o agente não acha costuma ser o PATH (comum com `npx` do nvm no app aberto pelo menu): use o caminho completo no config.json. Num servidor por `url`, confira o endereço e os `headers`.",
+    hint: "Um `command` que o agente não acha costuma ser o PATH (comum com `npx` do nvm, que não está no `PATH` de um shell não interativo): use o caminho completo no config.json. Num servidor por `url`, confira o endereço e os `headers`.",
   };
 }
 
@@ -296,7 +296,7 @@ async function checkGit(): Promise<DoctorCheck> {
     // Optional: only the worktree tools need it.
     status: "warn",
     detail: "não encontrado: enter_worktree, exit_worktree e list_worktrees não funcionam sem ele",
-    hint: "Instale o git e abra um novo terminal (ou reabra o app) para o PATH valer.",
+    hint: "Instale o git e abra um novo terminal para o PATH valer.",
   };
 }
 
@@ -342,7 +342,7 @@ async function checkSkills(): Promise<DoctorCheck> {
   return { id: "skills", title: "Skills", status: "ok", detail: `${skills.length} em ${skillsDir()}` };
 }
 
-/** `recents`: the folders are the recent projects of the app, not the one the agent runs in. */
+/** `recents`: the folders are recent projects (`doctor --projects`), not the one the agent runs in. */
 async function checkConversations(folders: string[], recents: boolean, fix: boolean): Promise<DoctorCheck> {
   const check = { id: "conversations", title: "Conversas salvas" };
   // Two folders of the same project share the data folder.

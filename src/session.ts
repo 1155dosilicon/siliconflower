@@ -1182,7 +1182,7 @@ export class AgentSession {
    * is running or after close().
    */
   async send(text: string, uploads: SessionUpload[] = []): Promise<void> {
-    // Line breaks and tabs are content (the web front end has a multi-line input).
+    // Line breaks and tabs are content (the CLI prompt has a multi-line input).
     const cleanText = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").trim();
     if ((!cleanText && !uploads.length) || this.state.streaming || this.sending || this.closed) return;
     this.sending = true; // the turn only counts as streaming after the attachments are stored

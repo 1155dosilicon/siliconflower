@@ -23,7 +23,7 @@ function scrub(text: string, apiKey: string): string {
 
 /**
  * Sends the smallest possible request, to tell a typo (address, key, model) from a real answer.
- * Used by the settings form of the desktop app and by `siliconflower doctor`.
+ * Used by `siliconflower doctor` and by `siliconflower config` to test the connection.
  *
  * A DeepSeek model gets the same parameters a real turn sends (`thinking` and
  * `reasoning_effort`): a gateway can accept the key and the model and still refuse one of them,

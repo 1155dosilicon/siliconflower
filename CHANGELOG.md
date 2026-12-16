@@ -16,6 +16,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ### Corrigido
 - **Autocomplete de comandos `/xx` no prompt interativo**: `rankCommands` agora compara o prefixo sem a barra inicial (`bare.startsWith(q)`), priorizando corretamente comandos que começam com o texto digitado (ex.: `/p` sugere `/permissions` antes de `/help`), e pressionar `Enter` com o menu de `/comando` aberto agora aceita e envia o item destacado em vez de submeter o texto parcial (`src/services/completion.ts`, `src/cli/prompt.ts`, `src/cli/commands.ts`, `tests/cli-fase-6.test.ts`, `tests/regressions.test.ts`).
+- **Documentação alinhada à CLI-only**: `docs/GUIA.md` perdeu as referências ao app de desktop/navegador removido (botão 🩺, **Recarregar o arquivo**, AppImage/FUSE, janela/GUI) e passa a descrever diagnóstico, `run`, servidor MCP e problemas comuns só para a CLI e o terminal; `docs/ARCHITECTURE.md` não cita mais GUI/app nem o extinto `liveAppend`, `CONTRIBUTING.md` não cita mais `desktop/src/`, os textos do `doctor`/`list_conversations`/comentários não falam mais do app, e os prints órfãos do app em `docs/img/` foram apagados (`docs/GUIA.md`, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `docs/img/`, `src/doctor.ts`, `src/mcp-server.ts`, `src/config.ts`, `src/provider-check.ts`, `src/session.ts`).
 
 ## [0.20.1] - 2026-12-16
 

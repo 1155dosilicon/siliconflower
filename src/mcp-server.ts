@@ -77,7 +77,7 @@ export const TOOLS = [
   },
   {
     name: LIST_TOOL,
-    description: "Lista as conversas salvas do siliconflower num projeto (as mesmas do app), da mais recente para a mais antiga, com o id para continuar uma delas.",
+    description: "Lista as conversas salvas do siliconflower num projeto (as mesmas da CLI), da mais recente para a mais antiga, com o id para continuar uma delas.",
     inputSchema: {
       type: "object",
       properties: {
