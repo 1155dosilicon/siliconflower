@@ -11,6 +11,7 @@
   - [ ] `README.md` (o resumo que quem usa vê: recursos, instalação, comandos)
   - [ ] `docs/GUIA.md` (o detalhe de uso: configuração, `run`, MCP, diagnóstico e problemas comuns)
   - [ ] `docs/ARCHITECTURE.md` (fluxo, protocolo, limites e timeouts citados)
-  - [ ] `docs/PLATAFORMAS.md` (se criou ou removeu diferença entre Windows e Linux)
+  - [ ] `docs/PLATAFORMAS.md` (se mudou requisito ou convenção de sistema Linux)
+  - [ ] `docs/roadmap/README.md` (se o PR muda o estado de uma fase)
   - [ ] `SECURITY.md` (se mexeu em garantias de segurança)
-- [ ] Testado em: <!-- Windows, Linux, ou "só no CI" -->
+- [ ] Testado em: <!-- distro Linux, ou "só no CI" -->

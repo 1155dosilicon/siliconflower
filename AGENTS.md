@@ -70,3 +70,5 @@ O merge (`gh pr merge --squash --delete-branch`) só depois do CI verde e com o 
 ## Referência
 
 `docs/ARCHITECTURE.md` cobre o fluxo de uma mensagem, provedores e raciocínio, projetos e memória, hooks, modo `plano`, MCP e a tabela de ferramentas. Para o detalhe de cada ferramenta, os schemas em `src/tools.ts` são a fonte.
+
+`docs/roadmap/README.md` tem o plano por fases e a tabela **Estado atual** (fase, branch, PR). Leia antes de começar uma fase e atualize a tabela no PR que muda o estado. Os outros arquivos de `docs/roadmap/` são históricos.

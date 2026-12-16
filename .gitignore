@@ -2,7 +2,3 @@ node_modules/
 dist/
 .siliconflower/
 *.log
-.DS_Store
-Thumbs.db
-desktop/build/
-dist-desktop/
