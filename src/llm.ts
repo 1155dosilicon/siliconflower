@@ -579,6 +579,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
           semanticCompacted = true;
           semanticAttempts++;
           void log("info", `LLM step ${step}: compactacao semantica (${split.oldMessages.length} mensagens resumidas)`);
+          yield { type: "compact", mode: "semantic", dropped: split.oldMessages.length };
         } else {
           semanticFailed = true;
         }

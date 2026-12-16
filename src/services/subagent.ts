@@ -5,6 +5,7 @@ import { SKILL_TOOL, loadSkills, readSkillContent } from "../skills.js";
 import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission } from "../tool-policy.js";
 import { resolveHooks, runHook, hookBlockReason } from "../core/hooks.js";
 import { reasoningOptions } from "../reasoning.js";
+import { loadAgents, mergePermissionRules, type AgentDef } from "../agents.js";
 import { formatMcpToolIndex, type McpManager, type McpServerInstructions } from "../mcp.js";
 import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../types.js";
 import { defaultBackgroundTasks, type BackgroundTasks } from "./background-tasks.js";
@@ -21,6 +22,8 @@ export interface SubagentOptions {
   prompt: string;
   role?: SubagentRole;
   customPrompt?: string;
+  /** Custom agent name (`~/.siliconflower/agents` / `.siliconflower/agents`); exclusive with `role`. */
+  agent?: string;
   runInBackground?: boolean;
   mcp?: McpManager | null;
   reasoning?: ReasoningLevel;
@@ -41,6 +44,10 @@ export interface SubagentSession {
   id: string;
   description: string;
   role: SubagentRole;
+  /** Custom agent name, when this session runs as one. */
+  agent?: string;
+  /** Custom agent definition loaded when the session started (follow-ups reuse it). */
+  agentDef?: AgentDef;
   history: ChatMessage[];
   createdAt: string;
   customPrompt?: string;
@@ -97,6 +104,47 @@ export const defaultSubagents = new SubagentRegistry();
 
 /** These roles only investigate: they get the same read-only policy as the "plano" mode. */
 const READ_ONLY_ROLES = new Set<SubagentRole>(["research", "plan"]);
+
+/** Name of a custom agent (`agent:` in run_task). */
+export const AGENT_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+/** What a subagent may do: read-only roles and agents with `mode: plano`, plus the agent's MCP filter. */
+export interface SubagentPolicy {
+  readOnly: boolean;
+  /** MCP servers the agent may use (absent: all configured servers). */
+  mcpServers?: string[];
+}
+
+export function subagentPolicy(role: SubagentRole, agentDef?: AgentDef): SubagentPolicy {
+  return {
+    readOnly: READ_ONLY_ROLES.has(role) || agentDef?.mode === "plano",
+    ...(agentDef?.mcp ? { mcpServers: agentDef.mcp } : {}),
+  };
+}
+
+function policyOf(role: SubagentRole, policy?: SubagentPolicy): SubagentPolicy {
+  return policy ?? { readOnly: READ_ONLY_ROLES.has(role) };
+}
+
+function filterInstructions(
+  list: McpServerInstructions[] | undefined,
+  policy: SubagentPolicy
+): McpServerInstructions[] | undefined {
+  if (!list || !policy.mcpServers) return list;
+  const allowed = new Set(policy.mcpServers);
+  return list.filter((entry) => allowed.has(entry.server));
+}
+
+/** Config for a custom agent: its model and its permission rules (merged in front of the base). */
+export function configForAgent(base: AppConfig, agent: AgentDef | undefined): AppConfig {
+  if (!agent) return base;
+  const permissions = mergePermissionRules(base.permissions, agent.permissions);
+  const next: AppConfig = { ...base };
+  if (agent.model) next.model = agent.model;
+  if (permissions) next.permissions = permissions;
+  else delete next.permissions;
+  return next;
+}
 
 function getRolePrompt(role: SubagentRole, description: string, customPrompt?: string): string {
   if (role === "custom" && customPrompt) {
@@ -173,13 +221,18 @@ export function isSubagentToolAllowed(
   role: SubagentRole,
   name: string,
   args: Record<string, unknown> = {},
-  tool?: Pick<McpTool, "server" | "annotations">
+  tool?: Pick<McpTool, "server" | "annotations">,
+  policy?: SubagentPolicy
 ): boolean {
-  return !READ_ONLY_ROLES.has(role) || isToolAllowedInMode("plano", name, args, tool);
+  const effective = policyOf(role, policy);
+  if (effective.mcpServers && tool?.server && !effective.mcpServers.includes(tool.server)) return false;
+  return !effective.readOnly || isToolAllowedInMode("plano", name, args, tool);
 }
 
 /** Tools offered to a subagent: never MAIN_AGENT_ONLY, inherits MCP, and read-only roles lose write tools. */
-export function subagentTools(role: SubagentRole, mcp?: McpManager | null): McpTool[] {
+export function subagentTools(role: SubagentRole, mcp?: McpManager | null, policy?: SubagentPolicy): McpTool[] {
+  const effective = policyOf(role, policy);
+  const mcpTools = mcp ? mcp.offeredTools().filter((t) => !effective.mcpServers || effective.mcpServers.includes(t.server)) : [];
   const tools: McpTool[] = [
     ...builtinToolsAsMcp().filter((t) => !MAIN_AGENT_ONLY.has(t.name)),
     {
@@ -188,16 +241,18 @@ export function subagentTools(role: SubagentRole, mcp?: McpManager | null): McpT
       description: SKILL_TOOL.description,
       inputSchema: SKILL_TOOL.inputSchema,
     },
-    ...(mcp ? mcp.offeredTools() : []),
+    ...mcpTools,
   ];
-  return READ_ONLY_ROLES.has(role) ? tools.filter((t) => hasReadOnlyUse(t.name, t)) : tools;
+  return effective.readOnly ? tools.filter((t) => hasReadOnlyUse(t.name, t)) : tools;
 }
 
 /** Compact index of deferred MCP tools visible to this role (none outside lazy mode). */
-export function subagentMcpToolIndex(role: SubagentRole, mcp?: McpManager | null): string | undefined {
+export function subagentMcpToolIndex(role: SubagentRole, mcp?: McpManager | null, policy?: SubagentPolicy): string | undefined {
   if (!mcp) return undefined;
-  const deferred = mcp.deferredTools();
-  const visible = READ_ONLY_ROLES.has(role) ? deferred.filter((t) => hasReadOnlyUse(t.name, t)) : deferred;
+  const effective = policyOf(role, policy);
+  const allowed = effective.mcpServers;
+  const deferred = mcp.deferredTools().filter((t) => !allowed || allowed.includes(t.server));
+  const visible = effective.readOnly ? deferred.filter((t) => hasReadOnlyUse(t.name, t)) : deferred;
   const index = formatMcpToolIndex(visible);
   return index || undefined;
 }
@@ -206,17 +261,40 @@ export function subagentMcpToolIndex(role: SubagentRole, mcp?: McpManager | null
  * Executes or spawns a subagent task.
  */
 export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
-  const role = opts.role || "general";
   const cwd = opts.cwd ?? process.cwd();
   const subagents = opts.subagents ?? defaultSubagents;
   const backgroundTasks = opts.backgroundTasks ?? defaultBackgroundTasks;
+  let role: SubagentRole = opts.role || "general";
+  let customPrompt = opts.customPrompt;
+  let agentDef: AgentDef | undefined;
+  if (opts.agent !== undefined) {
+    if (opts.role) {
+      throw new Error("Informe role ou agent, não os dois: o agente customizado já define o papel.");
+    }
+    const name = String(opts.agent).trim().toLowerCase();
+    if (!AGENT_NAME_RE.test(name)) {
+      throw new Error(`Nome de agente inválido: "${opts.agent}". Use apenas [a-z0-9-].`);
+    }
+    const available = await loadAgents(cwd);
+    agentDef = available.find((agent) => agent.name.toLowerCase() === name);
+    if (!agentDef) {
+      const names = available.map((agent) => agent.name).join(", ");
+      throw new Error(
+        `Agente "${name}" não encontrado.${names ? ` Disponíveis: ${names}.` : ` Crie um em ~/.siliconflower/agents/${name}.md ou .siliconflower/agents/${name}.md.`}`
+      );
+    }
+    role = "custom";
+    customPrompt = agentDef.prompt;
+  }
+  const config = configForAgent(opts.config, agentDef);
+  const policy = subagentPolicy(role, agentDef);
   const systemPrompt = await buildSubagentSystemPrompt(
     role,
     opts.description,
-    opts.customPrompt,
-    opts.config.system,
-    opts.mcp?.serverInstructions(),
-    subagentMcpToolIndex(role, opts.mcp),
+    customPrompt,
+    config.system,
+    filterInstructions(opts.mcp?.serverInstructions(), policy),
+    subagentMcpToolIndex(role, opts.mcp, policy),
     cwd
   );
   const sessionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -225,11 +303,12 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     id: sessionId,
     description: opts.description,
     role,
+    ...(agentDef ? { agent: agentDef.name, agentDef } : {}),
     history: [{ role: "user", content: opts.prompt }],
     createdAt: new Date().toISOString(),
-    customPrompt: opts.customPrompt,
+    customPrompt,
     mcp: opts.mcp,
-    reasoning: opts.reasoning,
+    reasoning: agentDef?.reasoning ?? opts.reasoning,
     cwd,
     ...(opts.lsp ? { lsp: opts.lsp } : {}),
     ...(opts.fileStates ? { fileStates: opts.fileStates } : {}),
@@ -246,7 +325,7 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
       type: "subagent",
       description: opts.description,
       cwd,
-      role,
+      role: agentDef?.name ?? role,
       status: "running",
       startedAt: new Date().toISOString(),
       cancel: () => controller.abort(),
@@ -254,7 +333,7 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
 
     // Execute asynchronously without blocking caller
     runSubagentExecution(
-      { ...opts, cwd, backgroundTasks, subagents, signal: controller.signal },
+      { ...opts, config, cwd, backgroundTasks, subagents, signal: controller.signal },
       systemPrompt,
       session,
       (partial) => backgroundTasks.updatePartial(sessionId, partial)
@@ -270,7 +349,7 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     return `Subagente iniciado em background! [ID do Subagente: ${sessionId}] — Descrição: ${opts.description}`;
   }
 
-  return runSubagentExecution({ ...opts, cwd, backgroundTasks, subagents }, systemPrompt, session);
+  return runSubagentExecution({ ...opts, config, cwd, backgroundTasks, subagents }, systemPrompt, session);
 }
 
 /**
@@ -306,22 +385,24 @@ export async function sendSubagentMessage(
 
   session.history.push({ role: "user", content: message });
   const mcp = extra?.mcp ?? session.mcp;
-  const reasoning = extra?.reasoning ?? session.reasoning;
+  const agentConfig = configForAgent(config, session.agentDef);
+  const reasoning = session.agentDef?.reasoning ?? extra?.reasoning ?? session.reasoning;
   const cwd = extra?.cwd ?? session.cwd ?? process.cwd();
+  const policy = subagentPolicy(session.role, session.agentDef);
 
   try {
     const systemPrompt = await buildSubagentSystemPrompt(
       session.role,
       session.description,
       session.customPrompt,
-      config.system,
-      mcp?.serverInstructions(),
-      subagentMcpToolIndex(session.role, mcp),
+      agentConfig.system,
+      filterInstructions(mcp?.serverInstructions(), policy),
+      subagentMcpToolIndex(session.role, mcp, policy),
       cwd
     );
     const res = await runSubagentExecution(
       {
-        config,
+        config: agentConfig,
         description: session.description,
         prompt: message,
         role: session.role,
@@ -357,11 +438,13 @@ async function runSubagentExecution(
   const subagents = opts.subagents ?? defaultSubagents;
   const lsp = opts.lsp ?? session.lsp;
   const fileStates = opts.fileStates ?? session.fileStates ?? new FileStateStore();
-  const tools = subagentTools(role, mcp);
+  const policy = subagentPolicy(role, session.agentDef);
+  const tools = subagentTools(role, mcp, policy);
   // Models sometimes call a tool they were not offered (e.g. one named in a prompt). Re-read:
   // mcp_activate_tool turns a deferred MCP tool into an offered one for the next step.
-  const offeredNow = () => new Set(subagentTools(role, mcp).map((t) => t.name));
-  const reasoning = resolveSubagentReasoning(role, opts.config.baseURL, opts.reasoning ?? opts.config.reasoning);
+  const offeredNow = () => new Set(subagentTools(role, mcp, policy).map((t) => t.name));
+  const reasoning =
+    session.agentDef?.reasoning ?? resolveSubagentReasoning(role, opts.config.baseURL, opts.reasoning ?? opts.config.reasoning);
 
   let accumulatedContent = "";
   // Text of the step being received: dropped if the step is requested again ("retry").
@@ -383,13 +466,13 @@ async function runSubagentExecution(
   session.running = true;
 
   try {
-    await log("info", `[Subagente iniciado] [${opts.role || "general"}] ${opts.description} (reasoning=${reasoning}, tools=${tools.length})`);
+    await log("info", `[Subagente iniciado] [${session.agent ?? (opts.role || "general")}] ${opts.description} (reasoning=${reasoning}, tools=${tools.length})`);
 
     const gen = streamChat({
       config: { ...opts.config, system: systemPrompt },
       messages: session.history,
       tools,
-      getTools: () => subagentTools(role, mcp),
+      getTools: () => subagentTools(role, mcp, policy),
       reasoning,
       signal: opts.signal,
       executeTool: async (name, args) => {
@@ -406,7 +489,7 @@ async function runSubagentExecution(
             return { result: `Ferramenta ${name} não disponível no subagente`, isError: true };
           }
           // Actions such as memory "save" stay in the schema list, so the check is needed here too.
-          if (!isSubagentToolAllowed(role, name, args)) {
+          if (!isSubagentToolAllowed(role, name, args, undefined, policy)) {
             return { result: `Subagente "${role}" é somente leitura: ${name} bloqueada com esses argumentos.`, isError: true };
           }
           // The session's allow/ask/deny rules apply here too (a denied command cannot be
@@ -431,7 +514,7 @@ async function runSubagentExecution(
           // Propagate cancellation so Ctrl+C / kill also stops the subagent's commands.
           return runBuiltin(name, args, {
             config: opts.config,
-            mode: READ_ONLY_ROLES.has(role) ? "plano" : "programação",
+            mode: policy.readOnly ? "plano" : "programação",
             reasoning,
             mcp,
             signal: opts.signal,
@@ -445,6 +528,9 @@ async function runSubagentExecution(
 
         const mcpTool = mcp?.resolveTool(name);
         if (mcp && mcpTool) {
+          if (policy.mcpServers && !policy.mcpServers.includes(mcpTool.server)) {
+            return { result: `A ferramenta MCP "${mcpTool.name}" não está liberada para este subagente (servidor "${mcpTool.server}" fora do filtro de MCP).`, isError: true };
+          }
           if (!offeredNow().has(mcpTool.name)) {
             const isDeferred = mcp.deferredTools().some((t) => t.name === mcpTool.name);
             return {
@@ -454,7 +540,7 @@ async function runSubagentExecution(
               isError: true,
             };
           }
-          if (!isSubagentToolAllowed(role, mcpTool.name, args, mcpTool)) {
+          if (!isSubagentToolAllowed(role, mcpTool.name, args, mcpTool, policy)) {
             return { result: `Subagente "${role}" é somente leitura: ${mcpTool.name} bloqueada.`, isError: true };
           }
           if (!opts.config.bypassPermissions) {
@@ -469,7 +555,7 @@ async function runSubagentExecution(
               };
             }
           }
-          const hooks = !READ_ONLY_ROLES.has(role) ? await resolveHooks(opts.config.hooks, cwd) : undefined;
+          const hooks = !policy.readOnly ? await resolveHooks(opts.config.hooks, cwd) : undefined;
           const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd };
           if (hooks) {
             const preHook = await runHook("preTool", hooks, hookCtx, opts.signal);

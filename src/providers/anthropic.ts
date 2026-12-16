@@ -52,8 +52,12 @@ export function toAnthropicMessages(messages: ChatMessage[]): { role: "user" | "
       for (const media of m.media ?? []) {
         if (media.data && media.kind === "image") {
           blocks.push({ type: "image", source: { type: "base64", media_type: media.mime, data: media.data } });
+        } else if (media.data && media.kind === "document") {
+          blocks.push({ type: "document", source: { type: "base64", media_type: media.mime, data: media.data } });
         } else if (media.rejected) {
           blocks.push({ type: "text", text: `[anexo recusado: ${media.path}]` });
+        } else if (media.data) {
+          blocks.push({ type: "text", text: `[mídia não suportada pela API Anthropic (${media.kind}): ${media.path}]` });
         }
       }
       push("user", blocks);

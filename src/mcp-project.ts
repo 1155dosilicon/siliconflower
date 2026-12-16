@@ -128,6 +128,7 @@ export function expandProjectServer(
     ...(oauth ? { oauth } : {}),
     ...(roots ? { roots } : {}),
     ...(data.eager === true ? { eager: true } : {}),
+    ...(data.sampling === false ? { sampling: false } : {}),
     ...(Array.isArray(data.allowedTools) ? { allowedTools: data.allowedTools.filter((t): t is string => typeof t === "string") } : {}),
     ...(Array.isArray(data.disabledTools) ? { disabledTools: data.disabledTools.filter((t): t is string => typeof t === "string") } : {}),
     ...(data.timeoutMs !== undefined && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),

@@ -11,7 +11,16 @@ const HOOK_TIMEOUT_MS = 30_000;
 const MAX_HOOK_ENV_CHARS = 16_000;
 const MAX_HOOK_ARG_CHARS = 2_000;
 
-export type HookEvent = "preTool" | "postTool" | "onEdit" | "onCommand" | "onSessionStart" | "onSessionEnd";
+export type HookEvent =
+  | "preTool"
+  | "postTool"
+  | "onEdit"
+  | "onCommand"
+  | "onSessionStart"
+  | "onSessionEnd"
+  | "onPromptSubmit"
+  | "onCompact"
+  | "onTurnEnd";
 
 export interface HookConfig {
   preTool?: string;
@@ -20,6 +29,31 @@ export interface HookConfig {
   onCommand?: string;
   onSessionStart?: string;
   onSessionEnd?: string;
+  onPromptSubmit?: string;
+  onCompact?: string;
+  onTurnEnd?: string;
+}
+
+/** Status of a finished turn, passed to `onTurnEnd` as SILICONFLOWER_TURN_STATUS. */
+export type TurnEndStatus = "completed" | "error" | "cancelled" | "limit";
+
+/** How a compaction happened, passed to `onCompact` as SILICONFLOWER_COMPACT_MODE. */
+export type CompactMode = "semantic" | "deterministic";
+
+export interface HookContext {
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  command?: string;
+  cwd?: string;
+  filePath?: string;
+  /** `onPromptSubmit`: the user's message. */
+  prompt?: string;
+  /** `onCompact`: how many messages the compaction replaced. */
+  droppedMessages?: number;
+  /** `onCompact`: which compaction ran. */
+  compactMode?: CompactMode;
+  /** `onTurnEnd`: how the turn ended. */
+  turnStatus?: TurnEndStatus;
 }
 
 export interface HookResult {
@@ -82,7 +116,17 @@ export async function loadHooksConfig(cwd: string = process.cwd()): Promise<Hook
   return (await readHooksFile(workspaceHooksFile(cwd))) ?? (await readHooksFile(join(getGlobalDataDir(), "hooks.json")));
 }
 
-const HOOK_EVENTS: HookEvent[] = ["preTool", "postTool", "onEdit", "onCommand", "onSessionStart", "onSessionEnd"];
+const HOOK_EVENTS: HookEvent[] = [
+  "preTool",
+  "postTool",
+  "onEdit",
+  "onCommand",
+  "onSessionStart",
+  "onSessionEnd",
+  "onPromptSubmit",
+  "onCompact",
+  "onTurnEnd",
+];
 
 /**
  * The hooks in force: each event comes from config.json when set there, otherwise from
@@ -104,7 +148,7 @@ export interface HookEntry {
   origin: "config" | "hooks.json";
   /** File the command came from when `origin` is `hooks.json`. */
   originPath?: string;
-  /** `preTool` and `onCommand` can block the tool/command (see hookBlockReason). */
+  /** `preTool`, `onCommand` and `onPromptSubmit` can block the action (see hookBlockReason). */
   blocking: boolean;
 }
 
@@ -138,7 +182,7 @@ export async function hooksOverview(inline: HookConfig | undefined, cwd: string 
   }
   const entries: HookEntry[] = [];
   for (const event of HOOK_EVENTS) {
-    const blocking = event === "preTool" || event === "onCommand";
+    const blocking = event === "preTool" || event === "onCommand" || event === "onPromptSubmit";
     const inlineCommand = typeof inline?.[event] === "string" && inline[event]!.trim() ? inline[event]!.trim() : undefined;
     const fileCommand = typeof fileHooks?.[event] === "string" && fileHooks[event]!.trim() ? fileHooks[event]!.trim() : undefined;
     if (inlineCommand) {
@@ -174,8 +218,8 @@ function capEnv(value: string): string {
 /**
  * Why a hook blocked the action, or undefined when it allows it. A hook blocks by exiting with
  * a non-zero status (its stdout/stderr is the reason shown to the model) or by printing a line
- * starting with `block:` / `bloquear:` (exit 0, custom reason). `preTool` and `onCommand`
- * consult this before the tool runs.
+ * starting with `block:` / `bloquear:` (exit 0, custom reason). `preTool`, `onCommand` and
+ * `onPromptSubmit` consult this before the action runs.
  */
 export function hookBlockReason(result: HookResult | undefined): string | undefined {
   if (!result?.executed) return undefined;
@@ -192,7 +236,7 @@ export function hookBlockReason(result: HookResult | undefined): string | undefi
 export async function runHook(
   event: HookEvent,
   config?: HookConfig,
-  context: { toolName?: string; toolArgs?: Record<string, unknown>; command?: string; cwd?: string; filePath?: string } = {},
+  context: HookContext = {},
   signal?: AbortSignal
 ): Promise<HookResult> {
   const effectiveCwd = context.cwd || process.cwd();
@@ -217,6 +261,10 @@ export async function runHook(
       SILICONFLOWER_TOOL_ARGS: context.toolArgs ? hookToolArgs(context.toolArgs) : "",
       SILICONFLOWER_COMMAND: capEnv(context.command || ""),
       SILICONFLOWER_FILE_PATH: context.filePath || "",
+      SILICONFLOWER_PROMPT: capEnv(context.prompt || ""),
+      SILICONFLOWER_DROPPED_MESSAGES: context.droppedMessages !== undefined ? String(context.droppedMessages) : "",
+      SILICONFLOWER_COMPACT_MODE: context.compactMode || "",
+      SILICONFLOWER_TURN_STATUS: context.turnStatus || "",
     };
 
     const res = await runShell(command, { cwd: effectiveCwd, env, timeout: HOOK_TIMEOUT_MS, signal });

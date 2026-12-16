@@ -57,6 +57,12 @@ export interface RunResult {
   turnCost: number;
   /** Share of the input the provider served from its prompt cache (it is what makes `turnCost` fall). */
   cachedTokens: number;
+  /** Cost of this turn in money, when the model has a price in config.json `prices`. */
+  turnCostMoney?: number;
+  /** Cost of the session so far in money (includes this turn), when priced. */
+  sessionCost?: number;
+  /** Currency of `turnCostMoney` / `sessionCost`. */
+  currency?: string;
   stopped: RunStop | null;
 }
 
@@ -169,6 +175,9 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
   const reply = redact(added.length && added[added.length - 1]!.role === "assistant" ? added[added.length - 1]!.content : "");
   const cancelled = state.status === "cancelado";
   const error = cancelled || !state.error ? null : redact(state.error);
+  const costs = session.costSummary();
+  const sessionMoney = costs.session.money;
+  const turnMoney = costs.turn.money;
   const result: RunResult = {
     ok: !error && !cancelled && added.length > 0,
     cancelled,
@@ -180,6 +189,9 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
     turnTokens,
     turnCost,
     cachedTokens,
+    ...(turnMoney ? { turnCostMoney: turnMoney.total } : {}),
+    ...(sessionMoney ? { sessionCost: sessionMoney.total } : {}),
+    ...(turnMoney || sessionMoney ? { currency: (sessionMoney ?? turnMoney)!.currency } : {}),
     stopped,
   };
 

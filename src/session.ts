@@ -28,7 +28,7 @@ import {
   type ConversationSummary,
   type ToolActivity,
 } from "./services/conversations.js";
-import { isToolMediaMessage, loadMedia, pruneMedia, stripMediaData, MAX_MEDIA_BYTES } from "./services/media.js";
+import { isToolMediaMessage, loadMedia, mediaKindsFor, pruneMedia, stripMediaData, MAX_MEDIA_BYTES } from "./services/media.js";
 import { ensureDir, getWorkspaceDataDir } from "./fs-util.js";
 import {
   buildSummaryMessage,
@@ -43,13 +43,17 @@ import {
 import { knownSecrets, loadStoredConfig, redactKnownSecrets, saveConfig } from "./config.js";
 import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
-import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, PermissionRules, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
+import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, ModelPrice, PermissionRules, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
+import { addMoneyCost, computeMoneyCost, resolveModelPrice, type MoneyCost, type TokenTotals } from "./cost.js";
 import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, validatePermissionRule, type PermissionDecision, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
-import { resolveHooks, runHook, hookBlockReason } from "./core/hooks.js";
-import { isXiaomiMimoEndpoint, reasoningLabel, reasoningOptions } from "./reasoning.js";
+import { resolveHooks, runHook, hookBlockReason, type CompactMode, type TurnEndStatus } from "./core/hooks.js";
+import { reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { findProject, type ProjectInfo } from "./project.js";
 import { resolveProfileModel, type ModelRole } from "./providers/profiles.js";
 import { SnapshotManager, type SnapshotInfo } from "./services/snapshot.js";
+import { handleElicitation } from "./services/elicitation.js";
+import { sampleViaProvider } from "./services/sampling.js";
+import type { ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { loadAgents, mergePermissionRules, type AgentDef } from "./agents.js";
 
 export interface SessionOverrides {
@@ -192,6 +196,22 @@ export interface SessionCompactResult {
   detail?: string;
 }
 
+/** Tokens and money cost of a turn or of the whole session (`/cost`, `run --json`). */
+export interface CostLine extends TokenTotals {
+  /** input + output tokens. */
+  tokens: number;
+  /** Present when the model has a price in config.json `prices`. */
+  money?: MoneyCost;
+}
+
+export interface CostSummary {
+  model: string;
+  /** Price in force for the current model, as matched in config.json `prices`. */
+  price?: { key: string; price: ModelPrice };
+  turn: CostLine;
+  session: CostLine;
+}
+
 const STATUS_FLASH_MS = 1200;
 const MAX_TOOL_ACTIVITIES = 300;
 const MAX_TOOL_TEXT_CHARS = 50_000;
@@ -261,6 +281,9 @@ export class AgentSession {
   private turnSnapshots: { before: SnapshotInfo }[] = [];
   /** Messages sent while a turn is running, injected at the next step (steering). */
   private steering: string[] = [];
+  /** Token and money totals for /cost and `run --json`. */
+  private sessionCost = { totals: { input: 0, output: 0, cached: 0 } as TokenTotals, money: undefined as MoneyCost | undefined };
+  private turnCost = { totals: { input: 0, output: 0, cached: 0 } as TokenTotals, money: undefined as MoneyCost | undefined };
   private readonly wakeupListeners = new Set<(text: string) => void>();
   private pendingWakeups: string[] = [];
   /** Stamp (`rev`) this session last saw in each conversation file: see ConversationStore.save. */
@@ -433,6 +456,7 @@ export class AgentSession {
   private showConversation(id: string | null, body: { history: ChatMessage[]; messages: UIMessage[]; activities: ToolActivity[]; todos: TodoItem[] }): void {
     this.clearStatusTimer();
     this.turnSnapshots = [];
+    this.resetTurnCost();
     this.history = body.history;
     this.activities = body.activities;
     this.nextActivityKey = Math.max(0, ...body.activities.map((a) => a.key)) + 1;
@@ -521,6 +545,13 @@ export class AgentSession {
     this.unsubscribeSettled = this.context.backgroundTasks.onSettled((task) => { void this.handleBackgroundSettled(task); });
     const mcp = this.runtime.mcp;
     this.mcp = mcp;
+    // MCP capabilities handled by this session: elicitation asks the user in the terminal and
+    // sampling completes through the configured provider.
+    this.runtime.mcp.setClientHooks({
+      elicit: (server, params, signal) =>
+        this.elicitForMcp(server, params as { message?: string; requestedSchema?: unknown }, signal),
+      sample: (_server, params, signal) => sampleViaProvider(this.runtimeConfig(undefined, "main"), params, signal),
+    });
     this.unsubscribeMcp = mcp.onChange(() => {
       if (this.closed) return;
       this.toolsRevision++;
@@ -628,6 +659,36 @@ export class AgentSession {
     this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
   }
 
+  /**
+   * Answers `elicitation/create` on the terminal (fields from `requestedSchema`). Without an
+   * interactive terminal, or after close(), the answer is `decline` with the reason in the log.
+   */
+  private async elicitForMcp(
+    server: string,
+    params: { message?: string; requestedSchema?: unknown },
+    signal?: AbortSignal
+  ): Promise<ElicitResult> {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    const turnSignal = this.abort?.signal;
+    if (turnSignal?.aborted || signal?.aborted) return { action: "cancel" };
+    turnSignal?.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const interactive = this.interactive && !this.closed;
+      return await handleElicitation({
+        server,
+        message: String(params.message ?? ""),
+        requestedSchema: params.requestedSchema,
+        ...(interactive ? { ask: (question, options, s, shortcuts) => this.askUser(question, options, s, shortcuts) } : {}),
+        signal: controller.signal,
+      });
+    } finally {
+      turnSignal?.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   /** Runs `prompts/get` on a server (`/mcp:<servidor>:<prompt>`). */
   async mcpPrompt(server: string, name: string, args: Record<string, string> = {}): Promise<McpPromptResult> {
     if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
@@ -658,7 +719,10 @@ export class AgentSession {
     pendingWork.push(resolveHooks(this.config.hooks, this.cwd).then((hooks) => (hooks ? runHook("onSessionEnd", hooks, { cwd: this.cwd }) : undefined)));
     // A shared runtime belongs to whoever created it (e.g. `siliconflower mcp`): only a
     // session that created its own runtime closes the MCP connections.
-    if (this.ownsRuntime) pendingWork.push(this.runtime.close());
+    if (this.ownsRuntime) {
+      this.runtime.mcp.setClientHooks(undefined);
+      pendingWork.push(this.runtime.close());
+    }
     await Promise.allSettled(pendingWork);
   }
 
@@ -758,7 +822,8 @@ export class AgentSession {
       this.agentMcpInstructions(),
       this.mcpToolIndex(mode),
       this.cwd,
-      this.agentPersona()
+      this.agentPersona(),
+      this.agents.map((agent) => ({ name: agent.name, ...(agent.description ? { description: agent.description } : {}) }))
     );
   }
 
@@ -823,6 +888,7 @@ export class AgentSession {
     if (semantic) {
       const tokensAfter = estimateMessagesTokens(this.history);
       this.patch({});
+      await this.fireOnCompact("semantic", semantic.dropped);
       await this.saveConversation();
       return {
         compacted: true,
@@ -863,6 +929,7 @@ export class AgentSession {
     this.history = compressed;
     await log("info", `Compactação determinística: ${tokensBefore} -> ${tokensAfter} tokens`);
     this.patch({});
+    await this.fireOnCompact("deterministic", Math.max(0, messagesBefore - this.history.length));
     await this.saveConversation();
     return {
       compacted: true,
@@ -892,7 +959,7 @@ export class AgentSession {
   }
 
   setMode(mode: Mode): void {
-    if (this.state.streaming || mode === this.state.mode) return;
+    if (this.state.streaming || this.sending || mode === this.state.mode) return;
     this.patch({ mode });
     this.patch({ toolCount: this.allTools().length });
     this.flashStatus(`mode: ${mode}`);
@@ -1147,7 +1214,7 @@ export class AgentSession {
 
   /** Levels not offered by the current provider are ignored. */
   setReasoning(level: ReasoningLevel): void {
-    if (this.state.streaming || level === this.state.reasoning) return;
+    if (this.state.streaming || this.sending || level === this.state.reasoning) return;
     if (!reasoningOptions(this.config.baseURL).includes(level)) return;
     this.patch({ reasoning: level });
     this.flashStatus(`pensamento: ${reasoningLabel(level, this.config.baseURL)}`);
@@ -1294,7 +1361,7 @@ export class AgentSession {
       const path = join(dir, `${Date.now().toString(36)}-${index}-${name}`);
       await writeFile(path, bytes);
       try {
-        media.push(await loadMedia(path, { allowAudioVideo: isXiaomiMimoEndpoint(this.config.baseURL) }));
+        media.push(await loadMedia(path, mediaKindsFor(this.config)));
       } catch (e) {
         throw new Error(`${upload.name}: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -1319,6 +1386,7 @@ export class AgentSession {
     const cleanText = text || "Veja o anexo.";
     const names = uploads.length ? uploads.map((u) => u.name) : media.map((m) => basename(m.path).replace(/^[a-z0-9]+-\d+-/, "")); // without storeUploads' prefix
     const shown = media.length ? `${cleanText}\n\n${names.map((name) => `[anexo: ${name}]`).join("\n")}` : cleanText;
+    this.resetTurnCost();
     this.patch({
       error: null,
       messages: [...this.state.messages, { role: "user", content: shown }],
@@ -1329,6 +1397,27 @@ export class AgentSession {
       cachedTokens: 0,
       turnSteps: 0,
     });
+
+    // onPromptSubmit runs before anything goes to the model: a blocking hook costs no turn (the
+    // message just shown is taken back and the reason is reported).
+    const promptHooks = await resolveHooks(this.config.hooks, this.cwd);
+    if (promptHooks?.onPromptSubmit) {
+      const result = await runHook("onPromptSubmit", promptHooks, { cwd: this.cwd, prompt: text }, undefined);
+      const blocked = hookBlockReason(result);
+      if (blocked) {
+        const message = `Mensagem bloqueada pelo hook onPromptSubmit: ${blocked}`;
+        await log("warn", message);
+        this.patch({
+          messages: this.state.messages.slice(0, -1),
+          streaming: false,
+          liveText: "",
+          status: "pronto",
+          error: message,
+        });
+        this.emitStream({ type: "error", message: `[BLOQUEADO PELO HOOK onPromptSubmit] ${blocked}` });
+        return;
+      }
+    }
 
     // Wakeup notifications that arrived while nobody was listening are shown to the model
     // at the start of this turn.
@@ -1363,6 +1452,8 @@ export class AgentSession {
     let stepThinking = "";
     let hadError = false;
     let assistantMsgAdded = false;
+    // Set when llm.ts stopped the turn at a limit: reported to onTurnEnd as "limit".
+    let limitReached = false;
     // Finished tool steps, kept even if the turn fails or is cancelled later: otherwise the
     // model would not know what its tools already did (files written, commands run).
     const steps: ChatMessage[] = [];
@@ -1379,6 +1470,7 @@ export class AgentSession {
 
     try {
       this.memoryPrompt = await buildMemorySystemPrompt(this.cwd);
+      this.agents = await loadAgents(this.cwd);
       // The marker file may have been created mid-session (e.g. by the agent itself).
       this.patch({ project: findProject(this.cwd) });
       const systemPrompt = this.buildPrompt();
@@ -1386,7 +1478,8 @@ export class AgentSession {
       // Around 80% of the effective budget: summarize the older turns with the LLM before
       // calling the provider; compressHistory stays as the deterministic fallback in llm.ts.
       if (needsSemanticCompaction(this.history, historyBudget)) {
-        await this.semanticCompact(historyBudget);
+        const compacted = await this.semanticCompact(historyBudget);
+        if (compacted) await this.fireOnCompact("semantic", compacted.dropped);
         this.patch({});
       }
       const messages: ChatMessage[] = [...this.history, userMsg];
@@ -1451,6 +1544,11 @@ export class AgentSession {
             break;
           case "usage":
             // `apiTokens` is the last request (the context size); `turnTokens` sums the turn.
+            this.addUsageCost(
+              ev.promptTokens ?? 0,
+              ev.completionTokens ?? Math.max(0, (ev.totalTokens ?? 0) - (ev.promptTokens ?? 0)),
+              ev.cachedTokens ?? 0
+            );
             this.patch({
               ...(ev.totalTokens ? { apiTokens: ev.totalTokens } : {}),
               turnTokens: this.state.turnTokens + (ev.totalTokens ?? (ev.promptTokens ?? 0) + (ev.completionTokens ?? 0)),
@@ -1468,6 +1566,12 @@ export class AgentSession {
               this.patch({ messages: [...this.state.messages, { role: "assistant", content: shown }] });
               commitInterrupted(`[Erro: ${ev.message}]`);
             }
+            break;
+          case "limit":
+            limitReached = true;
+            break;
+          case "compact":
+            await this.fireOnCompact(ev.mode, ev.dropped);
             break;
           case "done": {
             const final = ev.content?.trim() || accText.trim();
@@ -1523,8 +1627,49 @@ export class AgentSession {
       if (controller.signal.aborted) this.steering = [];
       this.patch({ question: null, streaming: false, liveText: "" });
     }
+    const turnStatus: TurnEndStatus = controller.signal.aborted ? "cancelled" : hadError ? "error" : limitReached ? "limit" : "completed";
+    const endHooks = await resolveHooks(this.config.hooks, this.cwd);
+    if (endHooks?.onTurnEnd) await runHook("onTurnEnd", endHooks, { cwd: this.cwd, turnStatus }, undefined);
     await recordSnapshot();
     await this.saveConversation();
+  }
+
+  /** `onCompact`: after a compaction (semantic summary or deterministic compression). Never blocks. */
+  private async fireOnCompact(mode: CompactMode, dropped: number): Promise<void> {
+    const hooks = await resolveHooks(this.config.hooks, this.cwd);
+    if (!hooks?.onCompact) return;
+    await runHook("onCompact", hooks, { cwd: this.cwd, compactMode: mode, droppedMessages: dropped }, undefined);
+  }
+
+  private resetTurnCost(): void {
+    this.turnCost = { totals: { input: 0, output: 0, cached: 0 }, money: undefined };
+  }
+
+  /** Adds one request's usage to the turn and session totals and prices it when configured. */
+  private addUsageCost(input: number, output: number, cached: number): void {
+    const price = resolveModelPrice(this.config.prices, this.state.model);
+    for (const acc of [this.turnCost, this.sessionCost]) {
+      acc.totals.input += Math.max(0, input);
+      acc.totals.output += Math.max(0, output);
+      acc.totals.cached += Math.max(0, Math.min(cached, Math.max(0, input)));
+      if (price) acc.money = addMoneyCost(acc.money, computeMoneyCost(price.price, { input, output, cached }));
+    }
+  }
+
+  /** Tokens and money cost of the current (or last) turn and of the session (`/cost`, `run --json`). */
+  costSummary(): CostSummary {
+    const price = resolveModelPrice(this.config.prices, this.state.model);
+    const line = (acc: { totals: TokenTotals; money?: MoneyCost }): CostLine => ({
+      ...acc.totals,
+      tokens: acc.totals.input + acc.totals.output,
+      ...(acc.money ? { money: acc.money } : {}),
+    });
+    return {
+      model: this.state.model,
+      ...(price ? { price } : {}),
+      turn: line(this.turnCost),
+      session: line(this.sessionCost),
+    };
   }
 
   private runtimeConfig(system?: string, role: ModelRole = "main"): AppConfig {
@@ -1556,6 +1701,19 @@ export class AgentSession {
 
   private allTools(): McpTool[] {
     const list: McpTool[] = [...builtinToolsAsMcp()];
+    if (this.agents.length) {
+      // The model discovers the custom agents right in the tool description, as with skills.
+      const index = list.findIndex((tool) => tool.name === "run_task");
+      if (index !== -1) {
+        const available = this.agents
+          .map((agent) => `${agent.name}${agent.description ? `: ${agent.description}` : ""}`)
+          .join("; ");
+        list[index] = {
+          ...list[index]!,
+          description: `${list[index]!.description ?? ""}\nAgentes customizados disponíveis (agent): ${available}.`,
+        };
+      }
+    }
     list.push({ server: "skill", name: SKILL_TOOL.name, description: SKILL_TOOL.description, inputSchema: SKILL_TOOL.inputSchema });
     if (this.mcp) {
       const allowed = this.agent?.mcp ? new Set(this.agent.mcp) : null;

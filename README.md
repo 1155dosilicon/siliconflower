@@ -23,14 +23,15 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 ## ✨ Recursos
 
 - 💻 **CLI interativa limpa**: fluxo contínuo de terminal (scroll nativo preservado, funciona em tmux e SSH), Markdown colorido, `thinking:` discreto, barra de status ao vivo e comandos `/`.
-- 🎨 **Acabamento de terminal**: autocomplete de `@arquivo` e `/comando` no prompt (`Tab` aceita, `↑`/`↓` escolhem), saída de `execute_command` e progresso MCP aparecendo em tempo real abaixo do cartão da ferramenta, diff colorido com numeração de linhas (inclusive em `write_file`) e **agentes customizáveis** em `~/.siliconflower/agents/*.md` ou `.siliconflower/agents/*.md` (`/agent <nome>`).
+- 🎨 **Acabamento de terminal**: autocomplete de `@arquivo` e `/comando` no prompt (`Tab` aceita, `↑`/`↓` escolhem), saída de `execute_command` e progresso MCP aparecendo em tempo real abaixo do cartão da ferramenta, diff colorido com numeração de linhas (inclusive em `write_file`), **agentes customizáveis** em `~/.siliconflower/agents/*.md` ou `.siliconflower/agents/*.md` (`/agent <nome>`, e delegáveis por `run_task` com `agent`) e **comandos `/` próprios** em `~/.siliconflower/commands/*.md` ou `.siliconflower/commands/*.md` (`/commands`, `$ARGUMENTS`).
 - ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
 - 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, além de adaptadores nativos para Anthropic Messages (com `cache_control`), Google Gemini e OpenAI Responses; catálogo de janelas/limites por modelo, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
 - 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
 - 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo.
 - 🧠 **Inteligência de código**: diagnósticos LSP automáticos depois de cada edição (via `lsp_diagnostics` do MCP conectado ou cliente LSP nativo com `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright` e `gopls`), edição segura com stale check e mini-diff colorido, `grep_content` via ripgrep respeitando `.gitignore` e `repo_map` com C/C++.
-- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda), comandos disparados por eventos (inclusive hooks `preTool`/`onCommand` capazes de bloquear a ação) e skills em `~/.siliconflower/skills/*.md`, `skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md` com YAML frontmatter (`name`/`description`).
+- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda) com cliente completo (`elicitation`, `sampling`, `completion` e `logging`), comandos disparados por eventos (`preTool`/`onCommand`/`onPromptSubmit` podem bloquear a ação; `onCompact`/`onTurnEnd` acompanham o turno) e skills em `~/.siliconflower/skills/*.md`, `skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md` com YAML frontmatter (`name`/`description`).
 - 🛡️ **Permissões e snapshots**: regras `allow`/`ask`/`deny` por ferramenta, comando, caminho e MCP, com prompt inline (`[S]im / [N]ão / [E]sta sessão / [P]rojeto`); `/diff` mostra o diff acumulado e `/undo` desfaz os arquivos e o histórico do último turno com snapshots Git isolados.
+- 💵 **Custo em dinheiro**: `/cost` (e `run --json`) mostra tokens de entrada/cache/saída e o custo do turno e da sessão a partir de `prices` no `config.json` (sem consultar a rede).
 - 🤝 **Junto com o Claude Code**: `siliconflower mcp` vira um servidor MCP, e o Claude delega tarefas ou pede uma segunda opinião a outro modelo.
 - 📦 **Binário único Linux x86_64**, feito com o Bun: não precisa de Node.js instalado.
 
@@ -82,10 +83,11 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning` |
 | Autocompletar arquivo ou comando | digite `@` ou `/` e use `Tab` (aceita) / `↑` `↓` (escolhe) / `Esc` (fecha) |
 | Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
+| Comandos próprios / custo | `/commands`, `/<nome> [argumentos]` / `/cost` |
 | Desfazer o último turno / ver o diff | `/undo` / `/diff` |
 | Conversas salvas | `/conversations`, `/resume <n|id>`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
-| Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos por evento e origem) |
+| Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos por evento e origem, incluindo `onPromptSubmit`, `onCompact` e `onTurnEnd`) |
 | Tarefas em background | `/tasks` (lista comandos e subagentes), `/tasks <id>` (detalhe e últimas linhas) e `/tasks stop <id\|all>` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
@@ -146,6 +148,8 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 ```
 
 `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem esses campos sem gravar nada.
+
+Campos opcionais além desses (e dos detalhados no [Guia de uso](docs/GUIA.md)): `provider`/`modelProfiles`, `permissions`, `hooks` (incluindo `onPromptSubmit`, `onCompact` e `onTurnEnd`), `mcpServers` (com `"sampling": false` por servidor se quiser desligar `sampling`) e `prices` para o `/cost`.
 
 ---
 

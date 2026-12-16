@@ -1,6 +1,8 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
-import type { ChatMessage, MediaAttachment, MediaKind } from "../types.js";
+import type { AppConfig, ChatMessage, MediaAttachment, MediaKind } from "../types.js";
+import { isXiaomiMimoEndpoint } from "../reasoning.js";
+import { providerForConfig } from "../providers/index.js";
 
 const FORMATS: Record<string, { kind: MediaKind; mime: string }> = {
   ".jpg": { kind: "image", mime: "image/jpeg" },
@@ -18,6 +20,7 @@ const FORMATS: Record<string, { kind: MediaKind; mime: string }> = {
   ".mov": { kind: "video", mime: "video/quicktime" },
   ".avi": { kind: "video", mime: "video/x-msvideo" },
   ".wmv": { kind: "video", mime: "video/x-ms-wmv" },
+  ".pdf": { kind: "document", mime: "application/pdf" },
 };
 
 // MiMo limits a Base64 string to 50 MB. The history is re-sent on every step, so one request
@@ -31,16 +34,33 @@ const MAX_FPS = 10;
 export interface LoadMediaOptions {
   /** Audio and video have no common format among OpenAI-compatible providers. */
   allowAudioVideo: boolean;
+  /** PDF: accepted by Anthropic, Gemini and the Responses API. */
+  allowDocument?: boolean;
   fps?: unknown;
   mediaResolution?: unknown;
+}
+
+/** The media kinds the configured provider accepts; the others are refused before sending. */
+export function mediaKindsFor(config: Pick<AppConfig, "baseURL" | "model" | "provider">): {
+  allowAudioVideo: boolean;
+  allowDocument: boolean;
+} {
+  const provider = providerForConfig(config);
+  if (provider === "google-gemini") return { allowAudioVideo: true, allowDocument: true };
+  if (provider === "anthropic-messages" || provider === "openai-responses") return { allowAudioVideo: false, allowDocument: true };
+  // OpenAI-compatible (openai-chat): audio/video only on Xiaomi MiMo; PDF has no common part.
+  return { allowAudioVideo: isXiaomiMimoEndpoint(config.baseURL), allowDocument: false };
 }
 
 /** Throws with a message for the model when the file cannot be sent. */
 export async function loadMedia(path: string, opts: LoadMediaOptions): Promise<MediaAttachment> {
   const format = FORMATS[extname(path).toLowerCase()];
   if (!format) throw new Error(`formato não suportado. Use: ${Object.keys(FORMATS).join(", ")}`);
-  if (format.kind !== "image" && !opts.allowAudioVideo) {
-    throw new Error("áudio e vídeo só estão disponíveis na API Xiaomi MiMo; neste provedor, envie apenas imagens");
+  if ((format.kind === "audio" || format.kind === "video") && !opts.allowAudioVideo) {
+    throw new Error("áudio e vídeo só estão disponíveis na API Xiaomi MiMo e na Gemini; neste provedor, envie apenas imagens");
+  }
+  if (format.kind === "document" && !opts.allowDocument) {
+    throw new Error("PDF só está disponível nos provedores Anthropic, Gemini e Responses; neste provedor, envie apenas imagens");
   }
   const info = await stat(path);
   if (!info.isFile()) throw new Error("o caminho não é um arquivo");

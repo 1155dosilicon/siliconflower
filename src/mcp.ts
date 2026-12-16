@@ -4,10 +4,25 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
+  CompleteRequestSchema,
+  CreateMessageRequestSchema,
+  ElicitRequestSchema,
+  ErrorCode,
   ListRootsRequestSchema,
+  LoggingMessageNotificationSchema,
+  McpError,
   PromptListChangedNotificationSchema,
   ResourceListChangedNotificationSchema,
+  SetLevelRequestSchema,
   ToolListChangedNotificationSchema,
+  type ClientCapabilities,
+  type CompleteRequest,
+  type CreateMessageRequest,
+  type CreateMessageResult,
+  type ElicitRequest,
+  type ElicitResult,
+  type LoggingMessageNotification,
+  type SetLevelRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
 import { basename, resolve } from "node:path";
@@ -17,6 +32,7 @@ import { APP_VERSION } from "./version.js";
 import { log, redactSecrets } from "./logger.js";
 import { withoutSecrets } from "./shell.js";
 import { MAX_MEDIA_BYTES } from "./services/media.js";
+import { completeFromCache } from "./services/completion.js";
 import { estimateTokens } from "./context.js";
 import { resolveWorkspaceRoot } from "./project.js";
 
@@ -54,6 +70,8 @@ export interface McpServerDetails {
   resources: McpResource[];
   prompts: McpPrompt[];
   stderr: string[];
+  /** Lines of `notifications/message` (MCP logging) received from the server. */
+  logs: string[];
 }
 
 interface ConnectedServer {
@@ -78,6 +96,8 @@ const MAX_MCP_CALL_TIMEOUT_MS = 1_800_000;
 const MAX_INSTRUCTIONS_PER_SERVER_CHARS = 4_000;
 const MAX_STDERR_LINES = 30;
 const MAX_STDERR_LINE_CHARS = 400;
+const MAX_SERVER_LOG_LINES = 30;
+const MAX_SERVER_LOG_CHARS = 400;
 const MAX_LIST_PAGES = 100;
 
 /** Above this many deferred MCP tools (or their schema size), only a compact index is sent. */
@@ -163,6 +183,37 @@ export interface McpProgressUpdate {
 export interface McpCallOptions {
   signal?: AbortSignal;
   onProgress?: (update: McpProgressUpdate) => void;
+}
+
+/**
+ * Client-side handlers for the MCP capabilities siliconflower announces: `elicitation` (a form
+ * for the user) and `sampling` (a completion through the configured provider).
+ */
+export interface McpSamplingAnswer {
+  model: string;
+  role: "assistant";
+  content: { type: "text"; text: string };
+  stopReason?: string;
+}
+
+export interface McpClientHooks {
+  elicit?: (server: string, params: ElicitRequest["params"], signal?: AbortSignal) => Promise<ElicitResult>;
+  sample?: (server: string, params: CreateMessageRequest["params"], signal?: AbortSignal) => Promise<McpSamplingAnswer | undefined>;
+}
+
+/** MCP logging levels mapped to the levels of logger.ts. */
+export function mcpLogLevel(level: string | undefined): "info" | "warn" | "error" {
+  switch ((level ?? "").toLowerCase()) {
+    case "warning":
+      return "warn";
+    case "error":
+    case "critical":
+    case "alert":
+    case "emergency":
+      return "error";
+    default:
+      return "info";
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, serverName: string): Promise<T> {
@@ -266,12 +317,23 @@ export class McpManager {
   private activeTools = new Set<string>();
   private changeListeners = new Set<() => void>();
   private oauthCache = new Map<string, { token: string; expiresAt: number }>();
+  /** Handlers for server-initiated requests (elicitation, sampling); set by the session. */
+  private clientHooks: McpClientHooks = {};
+  /** Last `logging/setLevel` requested by each server (informative). */
+  private logLevels = new Map<string, string>();
+  /** Recent `notifications/message` lines per server (shown by `/mcp <servidor>`). */
+  private messageLogs = new Map<string, string[]>();
   /** Bumped on every state change; memoizes lazy selection for the hot path (estimateTokens). */
   private revision = 0;
   private toolCache: { revision: number; lazy: boolean; offered: McpTool[]; deferred: McpTool[] } | undefined;
 
   constructor(cwd: string = process.cwd()) {
     this.cwd = resolve(cwd);
+  }
+
+  /** Sets the handlers used to answer server-initiated elicitation and sampling requests. */
+  setClientHooks(hooks: McpClientHooks | undefined): void {
+    this.clientHooks = hooks ?? {};
   }
 
   /** Called whenever the offered tools or server state change (list_changed, activation, reconnect). */
@@ -372,12 +434,23 @@ export class McpManager {
       resources: s ? [...s.resources] : [],
       prompts: s ? [...s.prompts] : [],
       stderr: this.serverLogs(server),
+      logs: this.serverMessageLogs(server),
     };
   }
 
   /** Recent stderr lines captured from a stdio MCP server (for `/mcp` diagnostics). */
   serverLogs(server: string): string[] {
     return [...(this.servers.get(server)?.stderrLines ?? this.stderrHistory.get(server) ?? [])];
+  }
+
+  /** Recent lines of MCP logging (`notifications/message`) received from a server. */
+  serverMessageLogs(server: string): string[] {
+    return [...(this.messageLogs.get(server) ?? [])];
+  }
+
+  /** Last `logging/setLevel` accepted for a server. */
+  serverLogLevel(server: string): string | undefined {
+    return this.logLevels.get(server);
   }
 
   /** Protocol-level instructions advertised by connected servers in the initialize handshake. */
@@ -561,10 +634,60 @@ export class McpManager {
 
     const client = new Client(
       { name: "siliconflower", version: APP_VERSION },
-      { capabilities: { roots: { listChanged: true } } }
+      {
+        capabilities: {
+          roots: { listChanged: true },
+          // Elicitation is always announced: without an interactive terminal the fallback is `decline`.
+          elicitation: {},
+          // Sampling is announced per server: `"sampling": false` turns it off.
+          ...(cfg.sampling === false ? {} : { sampling: {} }),
+        } satisfies ClientCapabilities,
+      }
     );
     const roots = rootsFor(cfg, this.cwd);
     client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots }));
+    // Server-initiated requests: elicitation (form for the user), sampling (configured provider),
+    // completion (caches of prompts/resources) and logging level.
+    client.setRequestHandler(ElicitRequestSchema, async (req, extra) => {
+      const params = req.params as ElicitRequest["params"];
+      if ("mode" in params && params.mode !== undefined && params.mode !== "form") {
+        await log("warn", `[MCP:${name}] elicitation em modo "${String(params.mode)}" não suportada; respondendo decline`);
+        return { action: "decline" as const };
+      }
+      if (!this.clientHooks.elicit) {
+        await log(
+          "warn",
+          `[MCP:${name}] elicitation recebida sem terminal interativo; respondendo decline: ${String((params as { message?: string }).message ?? "").slice(0, 160)}`
+        );
+        return { action: "decline" as const };
+      }
+      try {
+        return await this.clientHooks.elicit(name, params, extra.signal);
+      } catch (e) {
+        await log("warn", `[MCP:${name}] elicitation falhou: ${e instanceof Error ? e.message : String(e)}`);
+        return { action: "cancel" as const };
+      }
+    });
+    // The SDK only lets the sampling handler be registered when the capability is announced.
+    if (cfg.sampling !== false) {
+      client.setRequestHandler(CreateMessageRequestSchema, async (req, extra) => {
+        if (!this.clientHooks.sample) {
+          throw new McpError(ErrorCode.InternalError, `sampling solicitado por "${name}" sem provedor configurado nesta sessão`);
+        }
+        const result = await this.clientHooks.sample(name, req.params, extra.signal);
+        if (!result) throw new McpError(ErrorCode.InternalError, `sampling de "${name}" falhou: o provedor não respondeu`);
+        return result as CreateMessageResult;
+      });
+    }
+    client.setRequestHandler(CompleteRequestSchema, (req) => this.complete(name, req.params));
+    client.setRequestHandler(SetLevelRequestSchema, async (req: SetLevelRequest) => {
+      this.logLevels.set(name, req.params.level);
+      await log("info", `[MCP:${name}] logging/setLevel: ${req.params.level}`);
+      return {};
+    });
+    client.setNotificationHandler(LoggingMessageNotificationSchema, (notification: LoggingMessageNotification) => {
+      void this.recordServerLog(name, notification.params);
+    });
     try {
       await withTimeout(client.connect(transport), MCP_CONNECT_TIMEOUT_MS, name);
     } catch (err) {
@@ -616,6 +739,15 @@ export class McpManager {
         server.prompts = await this.listServerPrompts(server);
       } catch (err) {
         await log("warn", `[MCP] "${name}" nao listou prompts: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (caps?.logging) {
+      // Servers only send notifications/message after logging/setLevel; ask for info and up.
+      try {
+        await server.client.setLoggingLevel("info");
+        this.logLevels.set(name, "info");
+      } catch (err) {
+        await log("warn", `[MCP] "${name}" recusou logging/setLevel: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     this.notifyChange();
@@ -840,6 +972,48 @@ export class McpManager {
       ...(res.description ? { description: res.description } : {}),
       text: promptMessagesToText((res.messages as unknown[]) ?? []),
     };
+  }
+
+  /**
+   * Answers `completion/complete` from this manager's caches: prompts of the server (argument
+   * names and prompt names) and resource URIs, filtered by the value's prefix (at most 100).
+   */
+  complete(server: string, params: CompleteRequest["params"]): { completion: { values: string[]; total: number; hasMore: boolean } } {
+    const s = this.servers.get(server);
+    const prompts = (s?.prompts ?? []).map((p) => ({
+      server: p.server,
+      name: p.name,
+      ...(p.description ? { description: p.description } : {}),
+      ...(p.arguments ? { arguments: p.arguments.map((a) => ({ name: a.name, ...(a.description ? { description: a.description } : {}), ...(a.required ? { required: true } : {}) })) } : {}),
+    }));
+    const resources = (s?.resources ?? []).map((r) => ({
+      server: r.server,
+      uri: r.uri,
+      ...(r.name ? { name: r.name } : {}),
+    }));
+    return completeFromCache(
+      {
+        ref: params.ref as { type?: string; name?: string; uri?: string },
+        argument: { name: params.argument?.name, value: params.argument?.value },
+      },
+      prompts,
+      resources
+    );
+  }
+
+  /** Stores and logs a `notifications/message` line (secrets redacted). */
+  private async recordServerLog(
+    server: string,
+    params: { level?: string; logger?: string; data?: unknown }
+  ): Promise<void> {
+    const raw = typeof params.data === "string" ? params.data : JSON.stringify(params.data ?? "");
+    const text = redactSecrets(String(raw ?? "")).slice(0, MAX_SERVER_LOG_CHARS);
+    const line = `[${params.level ?? "info"}]${params.logger ? ` ${params.logger}:` : ""} ${text}`;
+    const bucket = this.messageLogs.get(server) ?? [];
+    bucket.push(line);
+    if (bucket.length > MAX_SERVER_LOG_LINES) bucket.shift();
+    this.messageLogs.set(server, bucket);
+    await log(mcpLogLevel(params.level), `[MCP:${server}] ${line}`);
   }
 
   async callTool(
