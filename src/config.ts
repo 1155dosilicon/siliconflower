@@ -94,16 +94,29 @@ async function restrictConfigAccess(): Promise<void> {
   }
 }
 
+function parseBoolEnv(raw: string | undefined): boolean | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === "1" || v === "true" || v === "yes" || v === "on") return true;
+  if (v === "0" || v === "false" || v === "no" || v === "off") return false;
+  return undefined;
+}
+
 /** Applies the SILICONFLOWER_* environment overrides to an already normalized config. */
 export function applyEnvOverrides(config: AppConfig): AppConfig {
   const provider = process.env.SILICONFLOWER_PROVIDER?.trim().toLowerCase();
-  return {
+  const bypassEnv = parseBoolEnv(process.env.SILICONFLOWER_BYPASS_PERMISSIONS);
+  const bypassPermissions = bypassEnv ?? config.bypassPermissions;
+  const out: AppConfig = {
     ...config,
     apiKey: process.env.SILICONFLOWER_API_KEY?.trim() || config.apiKey,
     baseURL: process.env.SILICONFLOWER_BASE_URL?.trim() || config.baseURL,
     model: process.env.SILICONFLOWER_MODEL?.trim() || config.model,
     ...(provider && PROVIDER_IDS.includes(provider as ProviderId) ? { provider: provider as ProviderId } : {}),
   };
+  if (bypassPermissions) out.bypassPermissions = true;
+  else delete out.bypassPermissions;
+  return out;
 }
 
 /** Shorter values are not treated as secrets: replacing them would garble ordinary output. */
@@ -271,6 +284,8 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
   const provider = parseProvider(env("SILICONFLOWER_PROVIDER") || data.provider);
   const modelProfiles = parseModelProfiles(data.modelProfiles);
   const permissions = parsePermissions(data.permissions);
+  const bypassEnv = parseBoolEnv(env("SILICONFLOWER_BYPASS_PERMISSIONS"));
+  const bypassPermissions = bypassEnv ?? (data.bypassPermissions === true);
   const reasoning = data.reasoning && REASONING_LEVELS.includes(data.reasoning) ? data.reasoning : "high";
 
   let mode: Mode = "programação";
@@ -293,6 +308,7 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
     ...(provider ? { provider } : {}),
     ...(modelProfiles ? { modelProfiles } : {}),
     ...(permissions ? { permissions } : {}),
+    ...(bypassPermissions ? { bypassPermissions: true } : {}),
     reasoning,
     mode,
     system: text(data.system).trim() || undefined,

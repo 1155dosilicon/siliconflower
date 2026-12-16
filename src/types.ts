@@ -73,6 +73,8 @@ export interface AppConfig {
   modelProfiles?: ModelProfiles;
   /** Granular tool permissions (`allow`/`ask`/`deny`). */
   permissions?: PermissionRules;
+  /** Skip all tool permission prompts and rules (use with caution). */
+  bypassPermissions?: boolean;
   reasoning: ReasoningLevel;
   mode?: Mode;
   system?: string;

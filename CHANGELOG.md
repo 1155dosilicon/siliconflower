@@ -6,6 +6,9 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Adicionado
+- **Modo bypass de permissões (`--bypass-permissions`, `/permissions bypass` e `bypassPermissions` no `config.json`)**: pula todas as confirmações e regras de `permissions` (inclusive em subagentes) quando ativado pela flag global `--bypass-permissions`, pela variável de ambiente `SILICONFLOWER_BYPASS_PERMISSIONS=1`, por `bypassPermissions: true` no `config.json` ou em tempo real via `/permissions bypass [on|off|save [on|off]]`; exibe indicador `Bypass: ON` na barra de status e em `/permissions`, mantendo intactas as proteções de modo `plano`, caminhos sensíveis, hooks e aprovação do `.mcp.json` (`src/types.ts`, `src/config.ts`, `src/session.ts`, `src/services/subagent.ts`, `src/index.tsx`, `src/cli/ansi.ts`, `src/cli/commands.ts`).
+
 ## [0.20.1] - 2026-12-16
 
 ### Alterado

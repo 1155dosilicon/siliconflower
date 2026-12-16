@@ -85,7 +85,7 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 | Desfazer o último turno / ver o diff | `/undo` / `/diff` |
 | Conversas salvas | `/conversations`, `/resume <n|id>`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
-| Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`) e `/hooks` (hooks efetivos por evento e origem) |
+| Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos por evento e origem) |
 | Tarefas em background | `/tasks` (lista comandos e subagentes), `/tasks <id>` (detalhe e últimas linhas) e `/tasks stop <id\|all>` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 

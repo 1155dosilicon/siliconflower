@@ -73,7 +73,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
-| Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`) e `/hooks` (hooks efetivos por evento, origem e quais podem bloquear) |
+| Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos por evento, origem e quais podem bloquear) |
 | Tarefas em background | `/tasks` (lista comandos e subagentes com id, tipo, status, tempo e descrição), `/tasks <id>` (detalhe com cwd e últimas linhas de saída) e `/tasks stop <id\|all>` (encerra a árvore de processos) |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
@@ -174,7 +174,7 @@ Precedência: `deny` > `allow` > `ask`. Sem regra que case, o padrão é intelig
 
 Hooks `preTool` e `onCommand` podem bloquear a ação: sair com código diferente de zero **bloqueia** e a saída (stdout/stderr) vira o motivo devolvido ao modelo; imprimir uma linha `block: <motivo>` (ou `bloquear: <motivo>`) bloqueia mesmo com saída 0. `postTool` e `onEdit` não bloqueiam (a ação já aconteceu); a saída do `onEdit` continua sendo anexada ao resultado.
 
-Na CLI interativa, `/permissions` lista as regras efetivas mostrando a origem (config, agente ativo ou aprovações "Esta sessão") e a precedência `deny > allow > ask`, com o resumo do padrão inteligente. `/permissions allow|ask|deny <regra>` valida a sintaxe (formatos da tabela acima), grava em `permissions` no `config.json` — o mesmo efeito de editar o config à mão — e vale já na próxima ferramenta; `/permissions remove <regra>` tira a regra e `/permissions reset` limpa só as aprovações "Esta sessão". `/hooks` lista os hooks efetivos dos seis eventos com origem (`config.json` tem prioridade sobre o `hooks.json` do workspace/global), marca `preTool`/`onCommand` como capazes de bloquear e avisa quando há um `hooks.json` dentro do repositório (ignorado).
+Na CLI interativa, `/permissions` lista as regras efetivas mostrando a origem (config, agente ativo ou aprovações "Esta sessão") e a precedência `deny > allow > ask`, com o resumo do padrão inteligente. `/permissions allow|ask|deny <regra>` valida a sintaxe (formatos da tabela acima), grava em `permissions` no `config.json` — o mesmo efeito de editar o config à mão — e vale já na próxima ferramenta; `/permissions remove <regra>` tira a regra e `/permissions reset` limpa só as aprovações "Esta sessão". Para pular todas as confirmações de permissão (inclusive em subagentes), use `--bypass-permissions` (ou `SILICONFLOWER_BYPASS_PERMISSIONS=1`), `bypassPermissions: true` no `config.json` ou `/permissions bypass [on|off|save [on|off]]` — quando ativo, a barra de status exibe `Bypass: ON`. `/hooks` lista os hooks efetivos dos seis eventos com origem (`config.json` tem prioridade sobre o `hooks.json` do workspace/global), marca `preTool`/`onCommand` como capazes de bloquear e avisa quando há um `hooks.json` dentro do repositório (ignorado).
 
 ### /undo e /diff
 

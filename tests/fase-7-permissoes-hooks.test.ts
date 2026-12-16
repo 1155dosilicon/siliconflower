@@ -2,13 +2,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadStoredConfig, configFile } from "../src/config.js";
+import { loadStoredConfig, configFile, normalize, applyEnvOverrides } from "../src/config.js";
 import { workspaceHooksFile } from "../src/core/hooks.js";
 import { getGlobalDataDir, getWorkspaceDataDir } from "../src/fs-util.js";
 import type { ChatOptions } from "../src/llm.js";
 import { AgentSession } from "../src/session.js";
 import { evaluateToolPermission, validatePermissionRule } from "../src/tool-policy.js";
-import { createStyler } from "../src/cli/ansi.js";
+import { createStyler, formatStatusBar } from "../src/cli/ansi.js";
 import { handleSlashCommand, SLASH_COMMANDS } from "../src/cli/commands.js";
 import type { AppConfig, StreamEvent, ToolResult } from "../src/types.js";
 
@@ -234,6 +234,91 @@ describe("Fase 7 — /permissions", () => {
     } finally {
       unsubscribe();
       await session.close();
+    }
+  });
+
+  test("/permissions bypass alterna na sessão, persiste com save e pula perguntas/regras sem quebrar o modo plano", async () => {
+    writeConfig({ permissions: { ask: ["write_file"], deny: ["execute_command"] } });
+    const cwd = tempDir();
+    let asked = false;
+    const results: ToolResult[] = [];
+    const stream = async function* (opts: ChatOptions): AsyncGenerator<StreamEvent> {
+      const r1 = await opts.executeTool("write_file", { path: join(cwd, "bypass.txt"), content: "ok" });
+      const r2 = await opts.executeTool("delete_path", { path: join(cwd, "bypass.txt"), confirm: true });
+      results.push(r1, r2);
+      yield { type: "done", content: "feito", reasoning: "", messages: [{ role: "assistant", content: "feito" }] };
+    };
+    const session = new AgentSession(await loadConfigFromDisk(), {}, { cwd, stream });
+    const unsub = session.subscribe((state) => {
+      if (state.question) {
+        asked = true;
+        session.answer("Não");
+      }
+    });
+    try {
+      const { ctx, output } = makeCtx(session);
+      expect(session.getState().bypassPermissions).toBe(false);
+      expect(formatStatusBar(session.getState(), BASE.baseURL, createStyler(false))).not.toContain("Bypass: ON");
+
+      // Toggle on for the session
+      expect(await handleSlashCommand("/permissions bypass", ctx)).toBe("handled");
+      expect(session.getState().bypassPermissions).toBe(true);
+      expect(formatStatusBar(session.getState(), BASE.baseURL, createStyler(false))).toContain("Bypass: ON");
+
+      await handleSlashCommand("/permissions", ctx);
+      expect(output()).toContain("Modo bypass: ATIVO");
+
+      // Tools that normally ask (write_file via rule, delete_path by default) run without asking
+      await session.send("crie e apague");
+      expect(asked).toBe(false);
+      expect(results[0]?.isError).toBe(false);
+      expect(results[1]?.isError).toBe(false);
+
+      // Even with bypass active, plano mode still blocks write_file
+      session.setMode("plano");
+      results.length = 0;
+      await session.send("tente escrever no modo plano");
+      expect(results[0]?.isError).toBe(true);
+      expect(results[0]?.result).toContain("plano");
+      session.setMode("programação");
+
+      // Persist in config.json via save, then remove via save off
+      expect(await handleSlashCommand("/permissions bypass save", ctx)).toBe("handled");
+      let stored = JSON.parse(readFileSync(configFile(), "utf8")) as { bypassPermissions?: boolean };
+      expect(stored.bypassPermissions).toBe(true);
+
+      expect(await handleSlashCommand("/permissions bypass save off", ctx)).toBe("handled");
+      expect(session.getState().bypassPermissions).toBe(false);
+      stored = JSON.parse(readFileSync(configFile(), "utf8")) as { bypassPermissions?: boolean };
+      expect(stored.bypassPermissions).toBeUndefined();
+
+      // Explicit on/off and invalid usage
+      expect(await handleSlashCommand("/permissions bypass on", ctx)).toBe("handled");
+      expect(session.getState().bypassPermissions).toBe(true);
+      expect(await handleSlashCommand("/permissions bypass off", ctx)).toBe("handled");
+      expect(session.getState().bypassPermissions).toBe(false);
+      const beforeInvalid = output().length;
+      expect(await handleSlashCommand("/permissions bypass invalido", ctx)).toBe("handled");
+      expect(output().slice(beforeInvalid)).toContain("Uso:");
+    } finally {
+      unsub();
+      await session.close();
+    }
+  });
+
+  test("SILICONFLOWER_BYPASS_PERMISSIONS e override de sessão ativam bypass", () => {
+    const prev = process.env.SILICONFLOWER_BYPASS_PERMISSIONS;
+    try {
+      process.env.SILICONFLOWER_BYPASS_PERMISSIONS = "1";
+      const cfg = normalize(BASE as Partial<AppConfig>);
+      expect(cfg.bypassPermissions).toBe(true);
+
+      process.env.SILICONFLOWER_BYPASS_PERMISSIONS = "0";
+      const overridden = applyEnvOverrides({ ...cfg, bypassPermissions: true });
+      expect(overridden.bypassPermissions).toBeUndefined();
+    } finally {
+      if (prev === undefined) delete process.env.SILICONFLOWER_BYPASS_PERMISSIONS;
+      else process.env.SILICONFLOWER_BYPASS_PERMISSIONS = prev;
     }
   });
 });

@@ -56,6 +56,7 @@ export interface SessionOverrides {
   model?: string;
   reasoning?: ReasoningLevel;
   mode?: Mode;
+  bypassPermissions?: boolean;
 }
 
 export interface PermissionRuleView {
@@ -70,6 +71,8 @@ export interface PermissionsOverview {
   /** Request keys approved for the whole session ("Esta sessão"). */
   sessionAllowed: string[];
   agentName: string | null;
+  /** True when permission checks/prompts are bypassed for this session. */
+  bypassPermissions: boolean;
 }
 
 export interface UIMessage {
@@ -109,6 +112,8 @@ export interface SessionState {
   mode: Mode;
   /** Custom agent active (`/agent <nome>`), or null for the default persona. */
   agent?: string | null;
+  /** True when permission checks and prompts are bypassed for this session. */
+  bypassPermissions?: boolean;
   messages: UIMessage[];
   streaming: boolean;
   liveText: string;
@@ -273,11 +278,13 @@ export class AgentSession {
     this.confirmProjectMcp = deps.confirmProjectMcp;
     this.snapshots = new SnapshotManager(this.cwd);
     const mode = overrides.mode ?? config.mode ?? "programação";
+    const bypassPermissions = Boolean(overrides.bypassPermissions ?? config.bypassPermissions);
     this.state = {
       model: overrides.model ?? resolveProfileModel(config, "main"),
       reasoning: overrides.reasoning ?? config.reasoning,
       mode,
       agent: null,
+      bypassPermissions,
       messages: [],
       streaming: false,
       liveText: "",
@@ -910,7 +917,62 @@ export class AgentSession {
         rules.push({ rule, decision, origin: "config" });
       }
     }
-    return { rules, sessionAllowed: [...this.sessionAllowed].sort(), agentName: this.agent?.name ?? null };
+    return {
+      rules,
+      sessionAllowed: [...this.sessionAllowed].sort(),
+      agentName: this.agent?.name ?? null,
+      bypassPermissions: Boolean(this.state.bypassPermissions),
+    };
+  }
+
+  /** `/permissions bypass [on|off|save]`: toggles permission bypass for the session or persists it in config.json. */
+  async setBypassPermissions(
+    enabled: boolean,
+    opts: { persist?: boolean } = {}
+  ): Promise<{ ok: boolean; detail: string; enabled: boolean }> {
+    if (opts.persist) {
+      const stored = await loadStoredConfig();
+      if (!stored) {
+        return {
+          ok: false,
+          detail: "Sem config.json salvo: rode `siliconflower config` para criar um.",
+          enabled: Boolean(this.state.bypassPermissions),
+        };
+      }
+      const next: AppConfig = { ...stored };
+      if (enabled) next.bypassPermissions = true;
+      else delete next.bypassPermissions;
+      try {
+        await saveConfig(next);
+      } catch (e) {
+        return {
+          ok: false,
+          detail: `Não consegui salvar o config.json: ${e instanceof Error ? e.message : String(e)}`,
+          enabled: Boolean(this.state.bypassPermissions),
+        };
+      }
+      if (enabled) this.config.bypassPermissions = true;
+      else delete this.config.bypassPermissions;
+    }
+    this.patch({ bypassPermissions: enabled });
+    await log("info", `Bypass de permissoes ${enabled ? "ativado" : "desativado"}${opts.persist ? " (salvo em config.json)" : " (sessao)"}`);
+    if (opts.persist) {
+      return {
+        ok: true,
+        enabled,
+        detail: enabled
+          ? "Bypass de permissões ATIVADO e salvo em config.json (todas as ferramentas rodam sem pedir aprovação)."
+          : "Bypass de permissões DESATIVADO e removido do config.json.",
+      };
+    }
+    return {
+      ok: true,
+      enabled,
+      detail: enabled
+        ? "Bypass de permissões ATIVADO nesta sessão (use /permissions bypass save para salvar no config.json)."
+        : "Bypass de permissões DESATIVADO nesta sessão" +
+          (this.config.bypassPermissions ? " (use /permissions bypass save off para remover do config.json)." : "."),
+    };
   }
 
   private applyLocalPermissionChange(decision: PermissionDecision, rule: string): void {
@@ -1461,6 +1523,7 @@ export class AgentSession {
       // call inside llm.ts that resolves the role from this config follows the switch too.
       modelProfiles: { ...(this.config.modelProfiles ?? {}), main: this.state.model },
       ...(this.effectiveMcpServers ? { mcpServers: this.effectiveMcpServers } : {}),
+      ...(this.state.bypassPermissions ? { bypassPermissions: true } : { bypassPermissions: false }),
     };
   }
 
@@ -1583,6 +1646,7 @@ export class AgentSession {
     args: Record<string, unknown>,
     mcpTool?: Pick<McpTool, "server" | "name" | "originalName" | "annotations">
   ): Promise<ToolResult | undefined> {
+    if (this.state.bypassPermissions) return undefined;
     const builtin = isBuiltin(name) ? BUILTIN_TOOLS.find((t) => t.name === name) : undefined;
     const request: PermissionRequest = {
       toolName: name,

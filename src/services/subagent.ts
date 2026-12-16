@@ -396,20 +396,22 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
           }
           // The session's allow/ask/deny rules apply here too (a denied command cannot be
           // run through a subagent). A subagent has no terminal: ask counts as denied.
-          const permission = evaluateToolPermission(opts.config.permissions, {
-            toolName: name,
-            args,
-            cwd,
-            ...(BUILTIN_TOOLS.find((t) => t.name === name)?.destructive ? { destructive: true } : {}),
-          });
-          if (permission.decision !== "allow") {
-            return {
-              result:
-                permission.decision === "deny"
-                  ? `[PERMISSÃO NEGADA] ${name} bloqueada${permission.rule ? ` pela regra "${permission.rule}"` : ""}.`
-                  : `[PERMISSÃO NECESSÁRIA] ${name} precisa de aprovação; um subagente não tem terminal. Adicione uma regra de allow em permissions no config.json.`,
-              isError: true,
-            };
+          if (!opts.config.bypassPermissions) {
+            const permission = evaluateToolPermission(opts.config.permissions, {
+              toolName: name,
+              args,
+              cwd,
+              ...(BUILTIN_TOOLS.find((t) => t.name === name)?.destructive ? { destructive: true } : {}),
+            });
+            if (permission.decision !== "allow") {
+              return {
+                result:
+                  permission.decision === "deny"
+                    ? `[PERMISSÃO NEGADA] ${name} bloqueada${permission.rule ? ` pela regra "${permission.rule}"` : ""}.`
+                    : `[PERMISSÃO NECESSÁRIA] ${name} precisa de aprovação; um subagente não tem terminal. Adicione uma regra de allow em permissions no config.json.`,
+                isError: true,
+              };
+            }
           }
           // Propagate cancellation so Ctrl+C / kill also stops the subagent's commands.
           return runBuiltin(name, args, {
@@ -440,15 +442,17 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
           if (!isSubagentToolAllowed(role, mcpTool.name, args, mcpTool)) {
             return { result: `Subagente "${role}" é somente leitura: ${mcpTool.name} bloqueada.`, isError: true };
           }
-          const mcpPermission = evaluateToolPermission(opts.config.permissions, { toolName: mcpTool.name, args, cwd, mcpTool });
-          if (mcpPermission.decision !== "allow") {
-            return {
-              result:
-                mcpPermission.decision === "deny"
-                  ? `[PERMISSÃO NEGADA] ${mcpTool.name} bloqueada${mcpPermission.rule ? ` pela regra "${mcpPermission.rule}"` : ""}.`
-                  : `[PERMISSÃO NECESSÁRIA] ${mcpTool.name} precisa de aprovação; um subagente não tem terminal. Adicione uma regra de allow em permissions no config.json.`,
-              isError: true,
-            };
+          if (!opts.config.bypassPermissions) {
+            const mcpPermission = evaluateToolPermission(opts.config.permissions, { toolName: mcpTool.name, args, cwd, mcpTool });
+            if (mcpPermission.decision !== "allow") {
+              return {
+                result:
+                  mcpPermission.decision === "deny"
+                    ? `[PERMISSÃO NEGADA] ${mcpTool.name} bloqueada${mcpPermission.rule ? ` pela regra "${mcpPermission.rule}"` : ""}.`
+                    : `[PERMISSÃO NECESSÁRIA] ${mcpTool.name} precisa de aprovação; um subagente não tem terminal. Adicione uma regra de allow em permissions no config.json.`,
+                isError: true,
+              };
+            }
           }
           const hooks = !READ_ONLY_ROLES.has(role) ? await resolveHooks(opts.config.hooks, cwd) : undefined;
           const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd };

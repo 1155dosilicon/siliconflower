@@ -120,7 +120,10 @@ export function divider(columns = process.stdout.columns ?? 80, styler = createS
 }
 
 export function formatStatusBar(
-  state: Pick<SessionState, "model" | "reasoning" | "mode" | "toolCount" | "skillCount" | "apiTokens" | "estimatedTokens" | "agent">,
+  state: Pick<
+    SessionState,
+    "model" | "reasoning" | "mode" | "toolCount" | "skillCount" | "apiTokens" | "estimatedTokens" | "agent" | "bypassPermissions"
+  >,
   baseURL: string,
   styler = createStyler()
 ): string {
@@ -129,6 +132,7 @@ export function formatStatusBar(
     `${styler.green("Model:")} ${state.model}`,
     `${styler.magenta("Reasoning:")} ${reasoningLabel(state.reasoning, baseURL)}`,
     `${styler.blue("Mode:")} ${modeLabel(state.mode)}`,
+    ...(state.bypassPermissions ? [styler.bold(styler.yellow("Bypass: ON"))] : []),
     ...(state.agent ? [`${styler.brightMagenta("Agent:")} ${state.agent}`] : []),
     `${styler.yellow("Tools:")} ${state.toolCount}`,
     `${styler.cyan("Skills:")} ${state.skillCount}`,

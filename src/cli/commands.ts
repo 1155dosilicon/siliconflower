@@ -25,7 +25,7 @@ export const SLASH_COMMANDS: { name: string; hint: string }[] = [
   { name: "/model", hint: "mostra ou troca o modelo" },
   { name: "/reasoning", hint: "alterna o nível de raciocínio" },
   { name: "/agent", hint: "lista ou troca o agente customizado" },
-  { name: "/permissions", hint: "regras efetivas (allow|ask|deny|remove|reset)" },
+  { name: "/permissions", hint: "regras efetivas (allow|ask|deny|remove|reset|bypass)" },
   { name: "/hooks", hint: "hooks efetivos por evento e origem" },
   { name: "/tasks", hint: "tarefas em background e subagentes (detalhe, stop)" },
   { name: "/new", hint: "nova conversa" },
@@ -234,7 +234,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
           `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
           `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
-          `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset]  regras de permissão efetivas e ajustes`,
+          `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset | bypass [on|off|save]]  regras de permissão e bypass`,
           `  ${s.cyan("/hooks")}                        hooks efetivos por evento e origem`,
           `  ${s.cyan("/tasks")} [id | stop <id|all>]   tarefas em background e subagentes da sessão`,
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
@@ -313,6 +313,11 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       if (!sub) {
         const overview = session.permissionsOverview();
         write(`${s.bold(s.blue("Regras de permissão efetivas"))} ${s.gray("(precedência deny > allow > ask)")}\n`);
+        if (overview.bypassPermissions) {
+          write(
+            `  ${s.bold(s.yellow("Modo bypass: ATIVO"))} ${s.gray("(permissões ignoradas; use /permissions bypass off para voltar ao normal)")}\n`
+          );
+        }
         if (!overview.rules.length) write(s.gray("  Nenhuma regra em permissions (config.json).\n"));
         for (const [decision, label] of [
           ["deny", "nunca rodam"],
@@ -335,7 +340,44 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
             "Sem regra que case: padrão inteligente — ferramentas destrutivas perguntam (delete_path, MCP com destructiveHint); as demais (inclusive MCP readOnlyHint) rodam.\n"
           )
         );
-        write(s.gray("Use /permissions allow|ask|deny <regra>, /permissions remove <regra> ou /permissions reset.\n"));
+        write(
+          s.gray(
+            "Use /permissions allow|ask|deny <regra>, /permissions remove <regra>, /permissions reset ou /permissions bypass [on|off|save].\n"
+          )
+        );
+        return "handled";
+      }
+      if (sub === "bypass") {
+        const tokens = ruleRaw ? ruleRaw.toLowerCase().split(/\s+/) : [];
+        const first = tokens[0] ?? "";
+        const second = tokens[1] ?? "";
+        if (!first) {
+          const next = !session.getState().bypassPermissions;
+          const res = await session.setBypassPermissions(next);
+          write(`${res.ok ? (res.enabled ? s.yellow(res.detail) : s.green(res.detail)) : s.red(res.detail)}\n`);
+          return "handled";
+        }
+        if (first === "on" || first === "true" || first === "1") {
+          const res = await session.setBypassPermissions(true);
+          write(`${res.ok ? s.yellow(res.detail) : s.red(res.detail)}\n`);
+          return "handled";
+        }
+        if (first === "off" || first === "false" || first === "0") {
+          const res = await session.setBypassPermissions(false);
+          write(`${res.ok ? s.green(res.detail) : s.red(res.detail)}\n`);
+          return "handled";
+        }
+        if (first === "save" || first === "always" || first === "persist") {
+          const enabled = !(second === "off" || second === "false" || second === "0");
+          if (second && !["on", "off", "true", "false", "1", "0"].includes(second)) {
+            write(s.red("Uso: /permissions bypass [on|off|save [on|off]]\n"));
+            return "handled";
+          }
+          const res = await session.setBypassPermissions(enabled, { persist: true });
+          write(`${res.ok ? (res.enabled ? s.yellow(res.detail) : s.green(res.detail)) : s.red(res.detail)}\n`);
+          return "handled";
+        }
+        write(s.red("Uso: /permissions bypass [on|off|save [on|off]]\n"));
         return "handled";
       }
       if (sub === "allow" || sub === "ask" || sub === "deny") {
@@ -367,7 +409,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         );
         return "handled";
       }
-      write(s.red("Uso: /permissions [allow|ask|deny <regra> | remove <regra> | reset]\n"));
+      write(s.red("Uso: /permissions [allow|ask|deny <regra> | remove <regra> | reset | bypass [on|off|save]]\n"));
       return "handled";
     }
 

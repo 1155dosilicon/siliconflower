@@ -27,6 +27,7 @@ program
   .option("--mode <mode>", `mode: ${MODES.join(", ")}`)
   .option("--base-url <url>", "override the API base URL")
   .option("--api-key <key>", "override the API key")
+  .option("--bypass-permissions", "skip all tool permission prompts and rules for this run")
   .option("-c, --continue", "continue the project's most recent conversation")
   .option("--resume <id>", "continue the saved conversation with this id")
   .action(async (_opts, cmd: Command) => {
@@ -411,10 +412,11 @@ async function resolveRun(
     mode?: string;
     baseUrl?: string;
     apiKey?: string;
+    bypassPermissions?: boolean;
   },
   { interactive = true }: { interactive?: boolean } = {}
-): Promise<{ config: AppConfig; overrides: { model?: string; reasoning?: ReasoningLevel; mode?: Mode } }> {
-  const overrides: { model?: string; reasoning?: ReasoningLevel; mode?: Mode } = {};
+): Promise<{ config: AppConfig; overrides: { model?: string; reasoning?: ReasoningLevel; mode?: Mode; bypassPermissions?: boolean } }> {
+  const overrides: { model?: string; reasoning?: ReasoningLevel; mode?: Mode; bypassPermissions?: boolean } = {};
   if (opts.model) overrides.model = opts.model;
   if (opts.reasoning) {
     overrides.reasoning = normalizeReasoning(opts.reasoning);
@@ -424,6 +426,7 @@ async function resolveRun(
     overrides.mode = normalizeMode(opts.mode);
     if (!overrides.mode) throw new Error(`--mode inválido: "${opts.mode}". Use: ${MODES.join(", ")}`);
   }
+  if (opts.bypassPermissions) overrides.bypassPermissions = true;
 
   // The wizard always works on (and saves) the stored file; environment overrides are
   // applied on top only for this run and never written back to config.json.
