@@ -222,6 +222,45 @@ export function permissionRequestKey(req: PermissionRequest): string {
   return `${req.toolName}:${String(target)}`;
 }
 
+/**
+ * Syntax check for a permission rule typed by the user (`/permissions allow|ask|deny <regra>`).
+ * Returns a message explaining what is wrong, or undefined when the rule is valid. Accepted
+ * formats: `tool:<glob>`, `mcp:<servidor>/<ferramenta>`, `command:<glob>` (or `shell:<glob>`),
+ * `path:<glob>` and a plain tool name/glob.
+ */
+export function validatePermissionRule(raw: string): string | undefined {
+  const rule = raw.trim();
+  if (!rule) {
+    return "Regra vazia. Use tool:<glob>, mcp:<servidor>/<ferramenta>, command:<glob>, path:<glob> ou nome da ferramenta.";
+  }
+  if (/[\r\n]/.test(rule)) return "A regra não pode ter quebras de linha.";
+  if (rule.length > 500) return "A regra é longa demais (máximo 500 caracteres).";
+  const colon = rule.indexOf(":");
+  if (colon !== -1) {
+    const prefix = rule.slice(0, colon + 1).toLowerCase();
+    const rest = rule.slice(colon + 1).trim();
+    if (!["tool:", "mcp:", "command:", "shell:", "path:"].includes(prefix)) {
+      return `Prefixo desconhecido "${prefix}". Use tool:, mcp:, command: (ou shell:) ou path:.`;
+    }
+    if (!rest) return `Regra sem valor depois de "${prefix}".`;
+    if (prefix === "mcp:") {
+      if (/\s/.test(rest)) return "Regra MCP não pode ter espaços: use mcp:<servidor>/<ferramenta>.";
+      const slash = rest.indexOf("/");
+      if (slash !== -1) {
+        const server = rest.slice(0, slash);
+        const tool = rest.slice(slash + 1);
+        if (!server || !tool) return "Regra MCP inválida: use mcp:<servidor>/<ferramenta> (cada lado pode ser *).";
+        if (tool.includes("/")) return "Regra MCP inválida: use só um / entre servidor e ferramenta.";
+      }
+      return undefined;
+    }
+    if (prefix === "tool:" && /\s/.test(rest)) return "Regra de ferramenta não pode ter espaços: use tool:<glob>.";
+    return undefined;
+  }
+  if (/\s/.test(rule)) return "Nome de ferramenta inválido: use tool:<glob> para padrões com outros caracteres.";
+  return undefined;
+}
+
 /** Rule saved when the user answers "Projeto": exact command for shell, tool name otherwise. */
 export function rememberedPermissionRule(req: PermissionRequest): string {
   if (req.toolName === "execute_command") return `command:=${String(req.args.command ?? "").trim()}`;

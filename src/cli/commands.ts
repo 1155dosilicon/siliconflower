@@ -1,3 +1,4 @@
+import { hooksOverview, type HookEvent } from "../core/hooks.js";
 import { formatDoctorReport, runDoctor } from "../doctor.js";
 import { formatTokenCount } from "../context.js";
 import { tailLogs } from "../logger.js";
@@ -24,6 +25,8 @@ export const SLASH_COMMANDS: { name: string; hint: string }[] = [
   { name: "/model", hint: "mostra ou troca o modelo" },
   { name: "/reasoning", hint: "alterna o nível de raciocínio" },
   { name: "/agent", hint: "lista ou troca o agente customizado" },
+  { name: "/permissions", hint: "regras efetivas (allow|ask|deny|remove|reset)" },
+  { name: "/hooks", hint: "hooks efetivos por evento e origem" },
   { name: "/new", hint: "nova conversa" },
   { name: "/compact", hint: "compacta o histórico" },
   { name: "/undo", hint: "desfaz o último turno" },
@@ -93,9 +96,12 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
   if (!trimmed.startsWith("/")) return "not_command";
 
   const s = ctx.styler ?? createStyler();
-  const [cmdRaw, ...rest] = trimmed.split(/\s+/);
-  const cmd = cmdRaw!.toLowerCase();
-  const arg = rest.join(" ").trim();
+  // Keeps the spaces inside the argument (permission rules like `command:git status*` use them).
+  const parts = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const cmdRaw = parts?.[1] ?? trimmed;
+  const cmd = cmdRaw.toLowerCase();
+  const arg = (parts?.[2] ?? "").trim();
+  const rest = arg ? arg.split(/\s+/) : [];
   const { session, write } = ctx;
 
   // MCP prompts: /mcp:<servidor>:<prompt> [arg=valor ...]
@@ -141,6 +147,8 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
           `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
           `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
+          `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset]  regras de permissão efetivas e ajustes`,
+          `  ${s.cyan("/hooks")}                        hooks efetivos por evento e origem`,
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
           `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
           `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
@@ -207,6 +215,97 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       }
       const res = await session.setAgent(arg);
       write(`${res.ok ? s.green(res.detail) : s.red(res.detail)}\n`);
+      return "handled";
+    }
+
+    case "/permissions": {
+      const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(arg);
+      const sub = match ? match[1]!.toLowerCase() : "";
+      const ruleRaw = (match?.[2] ?? "").trim();
+      if (!sub) {
+        const overview = session.permissionsOverview();
+        write(`${s.bold(s.blue("Regras de permissão efetivas"))} ${s.gray("(precedência deny > allow > ask)")}\n`);
+        if (!overview.rules.length) write(s.gray("  Nenhuma regra em permissions (config.json).\n"));
+        for (const [decision, label] of [
+          ["deny", "nunca rodam"],
+          ["allow", "permitem"],
+          ["ask", "perguntam"],
+        ] as const) {
+          const list = overview.rules.filter((r) => r.decision === decision);
+          if (!list.length) continue;
+          write(`  ${s.bold(decision)} ${s.gray(`(${label})`)}\n`);
+          for (const r of list) {
+            const origin = r.origin === "agent" ? `agente ${r.agentName ?? "ativo"}` : "config";
+            write(`    ${s.cyan("•")} ${r.rule} ${s.gray(`— ${origin}`)}\n`);
+          }
+        }
+        if (overview.agentName) write(`${s.gray("Agente ativo:")} ${s.bold(overview.agentName)}\n`);
+        write(`${s.blue('Aprovações "Esta sessão":')} ${overview.sessionAllowed.length ? "" : s.gray("nenhuma")}\n`);
+        for (const key of overview.sessionAllowed) write(`    ${s.cyan("•")} ${key}\n`);
+        write(
+          s.gray(
+            "Sem regra que case: padrão inteligente — ferramentas destrutivas perguntam (delete_path, MCP com destructiveHint); as demais (inclusive MCP readOnlyHint) rodam.\n"
+          )
+        );
+        write(s.gray("Use /permissions allow|ask|deny <regra>, /permissions remove <regra> ou /permissions reset.\n"));
+        return "handled";
+      }
+      if (sub === "allow" || sub === "ask" || sub === "deny") {
+        if (!ruleRaw) {
+          write(s.red(`Informe a regra: /permissions ${sub} <regra>.\n`));
+          return "handled";
+        }
+        const res = await session.setPermissionRule(sub, ruleRaw);
+        write(`${res.ok ? s.green(res.detail) : s.red(res.detail)}\n`);
+        return "handled";
+      }
+      if (sub === "remove" || sub === "rm" || sub === "del") {
+        if (!ruleRaw) {
+          write(s.red("Informe a regra: /permissions remove <regra>.\n"));
+          return "handled";
+        }
+        const res = await session.removePermissionRule(ruleRaw);
+        write(`${res.ok ? s.green(res.detail) : s.red(res.detail)}\n`);
+        return "handled";
+      }
+      if (sub === "reset") {
+        const removed = session.resetSessionPermissions();
+        write(
+          s.green(
+            removed
+              ? `${removed} aprovação(ões) "Esta sessão" removida(s).`
+              : 'Nenhuma aprovação "Esta sessão" para limpar.'
+          ) + "\n"
+        );
+        return "handled";
+      }
+      write(s.red("Uso: /permissions [allow|ask|deny <regra> | remove <regra> | reset]\n"));
+      return "handled";
+    }
+
+    case "/hooks": {
+      const overview = await hooksOverview(session.config.hooks, session.cwd);
+      const events: HookEvent[] = ["preTool", "postTool", "onEdit", "onCommand", "onSessionStart", "onSessionEnd"];
+      const byEvent = new Map(overview.entries.map((entry) => [entry.event, entry]));
+      write(`${s.bold(s.blue("Hooks efetivos:"))}\n`);
+      for (const event of events) {
+        const entry = byEvent.get(event);
+        if (!entry) {
+          write(`  ${s.gray("○")} ${event.padEnd(14)} ${s.gray("nenhum")}\n`);
+          continue;
+        }
+        const origin = entry.origin === "config" ? "config.json" : entry.originPath ?? "hooks.json";
+        const canBlock = entry.blocking ? s.yellow(" [pode bloquear]") : "";
+        write(`  ${s.green("✓")} ${event.padEnd(14)} ${s.gray(entry.command)} ${s.gray(`— ${origin}`)}${canBlock}\n`);
+      }
+      if (overview.ignoredRepoFile) {
+        write(
+          s.yellow(
+            `Aviso: ${overview.ignoredRepoFile} fica dentro do repositório e nunca roda; para manter, mova para ${overview.workspaceFile}.\n`
+          )
+        );
+      }
+      write(s.gray("Origens: config.json (prioridade) > hooks.json do workspace/global. preTool e onCommand podem bloquear.\n"));
       return "handled";
     }
 

@@ -43,8 +43,8 @@ import {
 import { knownSecrets, loadStoredConfig, redactKnownSecrets, saveConfig } from "./config.js";
 import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
-import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
-import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
+import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, PermissionRules, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
+import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, validatePermissionRule, type PermissionDecision, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
 import { resolveHooks, runHook, hookBlockReason } from "./core/hooks.js";
 import { isXiaomiMimoEndpoint, reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { findProject, type ProjectInfo } from "./project.js";
@@ -56,6 +56,20 @@ export interface SessionOverrides {
   model?: string;
   reasoning?: ReasoningLevel;
   mode?: Mode;
+}
+
+export interface PermissionRuleView {
+  rule: string;
+  decision: PermissionDecision;
+  origin: "config" | "agent";
+  agentName?: string;
+}
+
+export interface PermissionsOverview {
+  rules: PermissionRuleView[];
+  /** Request keys approved for the whole session ("Esta sessão"). */
+  sessionAllowed: string[];
+  agentName: string | null;
 }
 
 export interface UIMessage {
@@ -876,6 +890,111 @@ export class AgentSession {
 
   activeAgent(): AgentDef | null {
     return this.agent;
+  }
+
+  /** Effective permission rules with their origin (agent rules first, then config) and session approvals. */
+  permissionsOverview(): PermissionsOverview {
+    const rules: PermissionRuleView[] = [];
+    const agentRules = this.agent?.permissions;
+    const configRules = this.config.permissions;
+    for (const decision of ["deny", "allow", "ask"] as const) {
+      const seen = new Set<string>();
+      for (const rule of agentRules?.[decision] ?? []) {
+        if (seen.has(rule)) continue;
+        seen.add(rule);
+        rules.push({ rule, decision, origin: "agent", ...(this.agent ? { agentName: this.agent.name } : {}) });
+      }
+      for (const rule of configRules?.[decision] ?? []) {
+        if (seen.has(rule)) continue;
+        seen.add(rule);
+        rules.push({ rule, decision, origin: "config" });
+      }
+    }
+    return { rules, sessionAllowed: [...this.sessionAllowed].sort(), agentName: this.agent?.name ?? null };
+  }
+
+  private applyLocalPermissionChange(decision: PermissionDecision, rule: string): void {
+    const current: PermissionRules = { ...(this.config.permissions ?? {}) };
+    for (const d of ["allow", "ask", "deny"] as const) {
+      const list = (current[d] ?? []).filter((item) => item !== rule);
+      if (list.length) current[d] = list;
+      else delete current[d];
+    }
+    current[decision] = [...(current[decision] ?? []), rule];
+    this.config.permissions = current;
+  }
+
+  /**
+   * `/permissions allow|ask|deny <regra>`: validates the rule, saves it in config.json (same
+   * path as the "Projeto" answer) and applies it to the running session right away.
+   */
+  async setPermissionRule(decision: PermissionDecision, rawRule: string): Promise<{ ok: boolean; detail: string }> {
+    const rule = rawRule.trim();
+    const invalid = validatePermissionRule(rule);
+    if (invalid) return { ok: false, detail: invalid };
+    const stored = await loadStoredConfig();
+    if (!stored) return { ok: false, detail: "Sem config.json salvo: rode `siliconflower config` para criar um." };
+    const permissions: PermissionRules = { ...(stored.permissions ?? {}) };
+    for (const d of ["allow", "ask", "deny"] as const) {
+      const list = (permissions[d] ?? []).filter((item) => item !== rule);
+      if (list.length) permissions[d] = list;
+      else delete permissions[d];
+    }
+    permissions[decision] = [...(permissions[decision] ?? []), rule];
+    try {
+      await saveConfig({ ...stored, permissions });
+    } catch (e) {
+      return { ok: false, detail: `Não consegui salvar o config.json: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    this.applyLocalPermissionChange(decision, rule);
+    await log("info", `Permissão ${decision} adicionada: ${rule}`);
+    return { ok: true, detail: `Regra ${decision} salva em config.json: ${rule}. Vale já para as próximas ferramentas.` };
+  }
+
+  /** `/permissions remove <regra>`: removes the rule from config.json and from the running session. */
+  async removePermissionRule(rawRule: string): Promise<{ ok: boolean; detail: string }> {
+    const rule = rawRule.trim();
+    if (!rule) return { ok: false, detail: "Informe a regra: /permissions remove <regra>." };
+    const stored = await loadStoredConfig();
+    if (!stored) return { ok: false, detail: "Sem config.json salvo: rode `siliconflower config` para criar um." };
+    const permissions: PermissionRules = { ...(stored.permissions ?? {}) };
+    let found = false;
+    for (const d of ["allow", "ask", "deny"] as const) {
+      const before = permissions[d] ?? [];
+      const after = before.filter((item) => item !== rule);
+      if (after.length !== before.length) found = true;
+      if (after.length) permissions[d] = after;
+      else delete permissions[d];
+    }
+    if (!found) return { ok: false, detail: `Regra "${rule}" não encontrada em permissions (config.json).` };
+    try {
+      await saveConfig({ ...stored, permissions });
+    } catch (e) {
+      return { ok: false, detail: `Não consegui salvar o config.json: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    const current: PermissionRules = { ...(this.config.permissions ?? {}) };
+    for (const d of ["allow", "ask", "deny"] as const) {
+      const list = (current[d] ?? []).filter((item) => item !== rule);
+      if (list.length) current[d] = list;
+      else delete current[d];
+    }
+    if (Object.keys(current).length) this.config.permissions = current;
+    else delete this.config.permissions;
+    const stillInAgent = this.agent?.permissions && (["allow", "ask", "deny"] as const).some((d) => this.agent!.permissions![d]?.includes(rule));
+    await log("info", `Permissão removida: ${rule}`);
+    return {
+      ok: true,
+      detail:
+        `Regra "${rule}" removida de config.json.` +
+        (stillInAgent ? ` O agente ativo "${this.agent!.name}" ainda define essa regra.` : ""),
+    };
+  }
+
+  /** `/permissions reset`: clears only the "Esta sessão" approvals. */
+  resetSessionPermissions(): number {
+    const removed = this.sessionAllowed.size;
+    this.sessionAllowed.clear();
+    return removed;
   }
 
   /** Applies the agent's MCP server filter (null: all servers again). Returns an extra note. */

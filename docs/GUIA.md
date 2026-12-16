@@ -73,6 +73,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
+| Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`) e `/hooks` (hooks efetivos por evento, origem e quais podem bloquear) |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
 **Modos:** `programação` e `sistema` mudam o foco do prompt e não restringem ferramentas. `plano` é somente leitura: bloqueia edições, comandos e subagentes; ferramentas MCP só entram quando o servidor as marca com `annotations.readOnlyHint: true`.
@@ -171,6 +172,8 @@ Exemplo completo do `config.json`:
 Precedência: `deny` > `allow` > `ask`. Sem regra que case, o padrão é inteligente: ferramentas destrutivas (`delete_path`, MCP com `destructiveHint: true`) perguntam; o resto roda. Uma chamada `ask` pede na CLI `[S]im / [N]ão / [E]sta sessão / [P]rojeto` (números também funcionam): `E` aprova aquela ferramenta/alvo pelo resto da sessão, `P` grava uma regra em `permissions.allow` no `config.json` (comando exato para shell, nome da ferramenta nos demais). Sem terminal interativo (`run` em pipe, `siliconflower mcp`), `ask` vira recusa com instrução para liberar no config. Subagentes herdam as mesmas regras e, sem terminal, também tratam `ask` como recusa.
 
 Hooks `preTool` e `onCommand` podem bloquear a ação: sair com código diferente de zero **bloqueia** e a saída (stdout/stderr) vira o motivo devolvido ao modelo; imprimir uma linha `block: <motivo>` (ou `bloquear: <motivo>`) bloqueia mesmo com saída 0. `postTool` e `onEdit` não bloqueiam (a ação já aconteceu); a saída do `onEdit` continua sendo anexada ao resultado.
+
+Na CLI interativa, `/permissions` lista as regras efetivas mostrando a origem (config, agente ativo ou aprovações "Esta sessão") e a precedência `deny > allow > ask`, com o resumo do padrão inteligente. `/permissions allow|ask|deny <regra>` valida a sintaxe (formatos da tabela acima), grava em `permissions` no `config.json` — o mesmo efeito de editar o config à mão — e vale já na próxima ferramenta; `/permissions remove <regra>` tira a regra e `/permissions reset` limpa só as aprovações "Esta sessão". `/hooks` lista os hooks efetivos dos seis eventos com origem (`config.json` tem prioridade sobre o `hooks.json` do workspace/global), marca `preTool`/`onCommand` como capazes de bloquear e avisa quando há um `hooks.json` dentro do repositório (ignorado).
 
 ### /undo e /diff
 

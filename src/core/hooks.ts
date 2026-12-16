@@ -98,6 +98,58 @@ export async function resolveHooks(inline: HookConfig | undefined, cwd: string =
   return Object.keys(merged).length ? merged : undefined;
 }
 
+export interface HookEntry {
+  event: HookEvent;
+  command: string;
+  origin: "config" | "hooks.json";
+  /** File the command came from when `origin` is `hooks.json`. */
+  originPath?: string;
+  /** `preTool` and `onCommand` can block the tool/command (see hookBlockReason). */
+  blocking: boolean;
+}
+
+export interface HooksOverview {
+  entries: HookEntry[];
+  ignoredRepoFile?: string;
+  workspaceFile: string;
+  globalFile: string;
+}
+
+/**
+ * Hooks actually in force, one entry per event with where it comes from (config.json first,
+ * then the workspace hooks.json, else the global one), plus the ignored hooks.json of a repo.
+ */
+export async function hooksOverview(inline: HookConfig | undefined, cwd: string = process.cwd()): Promise<HooksOverview> {
+  const ignoredRepoFile = await ignoredRepoHooksFile(cwd);
+  const workspaceFile = workspaceHooksFile(cwd);
+  const globalFile = join(getGlobalDataDir(), "hooks.json");
+  let fileHooks: HookConfig | undefined;
+  let fileUsed: string | undefined;
+  const fromWorkspace = await readHooksFile(workspaceFile);
+  if (fromWorkspace) {
+    fileHooks = fromWorkspace;
+    fileUsed = workspaceFile;
+  } else {
+    const fromGlobal = await readHooksFile(globalFile);
+    if (fromGlobal) {
+      fileHooks = fromGlobal;
+      fileUsed = globalFile;
+    }
+  }
+  const entries: HookEntry[] = [];
+  for (const event of HOOK_EVENTS) {
+    const blocking = event === "preTool" || event === "onCommand";
+    const inlineCommand = typeof inline?.[event] === "string" && inline[event]!.trim() ? inline[event]!.trim() : undefined;
+    const fileCommand = typeof fileHooks?.[event] === "string" && fileHooks[event]!.trim() ? fileHooks[event]!.trim() : undefined;
+    if (inlineCommand) {
+      entries.push({ event, command: inlineCommand, origin: "config", blocking });
+    } else if (fileCommand) {
+      entries.push({ event, command: fileCommand, origin: "hooks.json", ...(fileUsed ? { originPath: fileUsed } : {}), blocking });
+    }
+  }
+  return { entries, ...(ignoredRepoFile ? { ignoredRepoFile } : {}), workspaceFile, globalFile };
+}
+
 /** The tool's arguments as JSON, short enough to fit in an environment variable. */
 export function hookToolArgs(args: Record<string, unknown>): string {
   const full = JSON.stringify(args);
