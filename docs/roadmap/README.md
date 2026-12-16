@@ -19,7 +19,7 @@
 | 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
 | 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
 | 7 | ✅ mergeada na `main` | `feat/fase-7-*` (apagadas) | #12, #13, #14, #15 |
-| 8 | 🔶 implementada na branch `feat/fase-8` (PR aberto) | `feat/fase-8` | #39 |
+| 8 | ✅ mergeada na `main` | `feat/fase-8` (apagada) | #39 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 

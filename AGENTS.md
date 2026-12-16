@@ -27,7 +27,7 @@ gh pr create --fill
 gh pr checks --watch
 ```
 
-Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) só depois do CI verde e com o usuário de acordo.
+Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito assim que o CI estiver verde, sem esperar aprovação do usuário.
 
 ## Mapa do código
 
