@@ -4,7 +4,7 @@
 >
 > A partir de um único binário Linux enxuto (`siliconflower`), todo o esforço passa a ir para o que realmente faz um coding agent competir com **OpenCode, Claude Code, Codex e AGY**: MCP completo (`anvil-unix`), LSP + diagnósticos pós-edição, execução paralela, contexto semântico, `ripgrep`, multi-provider real, permissões granulares e `/undo`.
 >
-> **Regra de execução (`AGENTS.md`):** 1 branch por fase (`feat/...`), nunca commitar na `main`, manter `bun run typecheck` + `bun test` + `bun run build` verdes e atualizar `CHANGELOG.md` + docs em cada PR.
+> **Regra de execução (`AGENTS.md`):** manter `bun run typecheck` + `bun test` + `bun run build` verdes e atualizar `CHANGELOG.md` + docs em cada entrega (push direto na `main` permitido quando pedido, ou branch `feat/...` + PR).
 
 ---
 

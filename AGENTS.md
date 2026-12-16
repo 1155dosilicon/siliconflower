@@ -18,16 +18,16 @@ bun start           # abre a CLI interativa a partir do código-fonte
 
 Antes de dar uma tarefa por concluída: `bun run typecheck`, `bun test` e `bun run build`.
 
-**Git**: a `main` é protegida e só recebe PR com o CI verde (`linux-x64` e `changelog e docs`). Nunca faça commit nem push na `main`, mesmo que o usuário diga "sobe para o GitHub":
+**Git**: a `main` aceita commit e push direto quando o usuário pedir (sempre com `bun run typecheck`, `bun test` e `bun run build` verdes antes de subir). Quando o usuário pedir PR (ou em fases maiores), use branch (`fix/`, `feat/`, `docs/`, `ci/`) e PR:
 
 ```bash
 git switch -c <tipo>/<assunto>    # fix/, feat/, docs/, ci/
 git push -u origin <branch>
-gh pr create --fill                # preencha o checklist do template
-gh pr checks --watch               # espere o CI; se falhar, corrija na mesma branch
+gh pr create --fill
+gh pr checks --watch
 ```
 
-O merge (`gh pr merge --squash --delete-branch`) só depois do CI verde e com o usuário de acordo.
+Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) só depois do CI verde e com o usuário de acordo.
 
 ## Mapa do código
 
