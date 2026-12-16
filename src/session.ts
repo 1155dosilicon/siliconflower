@@ -124,6 +124,10 @@ export interface SessionState {
   project: ProjectInfo | null;
   skillCount: number;
   toolCount: number;
+  /** Number of active (connected and enabled) MCP servers. */
+  mcpActive?: number;
+  /** Total configured MCP servers in this session. */
+  mcpTotal?: number;
   /** `total_tokens` of the last request: how full the context is. */
   apiTokens: number;
   /** Every request of the running turn summed: what it cost so far (`usage`, not `apiTokens`). */
@@ -295,6 +299,8 @@ export class AgentSession {
       project: findProject(this.cwd),
       skillCount: 0,
       toolCount: builtinToolsAsMcp().length + 1,
+      mcpActive: 0,
+      mcpTotal: 0,
       apiTokens: 0,
       turnTokens: 0,
       cachedTokens: 0,
@@ -518,7 +524,7 @@ export class AgentSession {
     this.unsubscribeMcp = mcp.onChange(() => {
       if (this.closed) return;
       this.toolsRevision++;
-      this.patch({ toolCount: this.allTools().length });
+      this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
     });
 
     const loaded = await loadSkills(this.cwd);
@@ -567,7 +573,7 @@ export class AgentSession {
       const res = await this.runtime.ensureMcp(servers);
       this.mcpReady = true;
       if (this.closed) return;
-      this.patch({ toolCount: this.allTools().length });
+      this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
       await log("ok", `MCP conectado: ${mcp.serverCount()} servidores, ${res.tools} ferramentas${res.connected ? "" : " (runtime quente reutilizado)"}`);
       const failures = res.failures;
       if (failures.length) {
@@ -589,6 +595,13 @@ export class AgentSession {
     return this.mcp && this.mcpReady ? this.mcp.status() : null;
   }
 
+  private mcpCounts(): { mcpActive: number; mcpTotal: number } {
+    const list = this.mcpStatus();
+    if (!list) return { mcpActive: 0, mcpTotal: 0 };
+    const mcpActive = list.filter((s) => !s.disabled && !s.error).length;
+    return { mcpActive, mcpTotal: list.length };
+  }
+
   /** Recent stderr lines from a stdio MCP server. */
   mcpLogs(server: string): string[] {
     return this.mcp ? this.mcp.serverLogs(server) : [];
@@ -604,7 +617,7 @@ export class AgentSession {
     if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
     await this.mcp.reconnectServer(server);
     this.toolsRevision++;
-    this.patch({ toolCount: this.allTools().length });
+    this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
   }
 
   /** `/mcp on|off <servidor>` without closing the session. */
@@ -612,7 +625,7 @@ export class AgentSession {
     if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
     await this.mcp.setServerEnabled(server, enabled);
     this.toolsRevision++;
-    this.patch({ toolCount: this.allTools().length });
+    this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
   }
 
   /** Runs `prompts/get` on a server (`/mcp:<servidor>:<prompt>`). */
@@ -1073,7 +1086,7 @@ export class AgentSession {
     try {
       await this.runtime.ensureMcp(selected);
       this.toolsRevision++;
-      this.patch({ toolCount: this.allTools().length });
+      this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
     } catch (e) {
       await log("error", `MCP do agente não ajustado: ${String(e)}`);
       return ` Falha ao ajustar os servidores MCP: ${e instanceof Error ? e.message : String(e)}.`;

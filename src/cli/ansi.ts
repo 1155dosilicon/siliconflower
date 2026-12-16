@@ -122,18 +122,39 @@ export function divider(columns = process.stdout.columns ?? 80, styler = createS
 export function formatStatusBar(
   state: Pick<
     SessionState,
-    "model" | "reasoning" | "mode" | "toolCount" | "skillCount" | "apiTokens" | "estimatedTokens" | "agent" | "bypassPermissions"
+    | "model"
+    | "reasoning"
+    | "mode"
+    | "toolCount"
+    | "skillCount"
+    | "mcpActive"
+    | "mcpTotal"
+    | "apiTokens"
+    | "estimatedTokens"
+    | "agent"
+    | "bypassPermissions"
   >,
   baseURL: string,
   styler = createStyler()
 ): string {
   const tokens = formatTokenCount(state.apiTokens || state.estimatedTokens);
+  const mcpTotal = state.mcpTotal ?? 0;
+  const mcpActive = state.mcpActive ?? 0;
+  const mcpLabel =
+    mcpTotal === 0
+      ? `${styler.gray("MCP:")} ${styler.gray("0")}`
+      : mcpActive === mcpTotal
+        ? `${styler.green("MCP:")} ${mcpActive}/${mcpTotal}`
+        : mcpActive > 0
+          ? `${styler.yellow("MCP:")} ${mcpActive}/${mcpTotal}`
+          : `${styler.red("MCP:")} 0/${mcpTotal}`;
   const parts = [
     `${styler.green("Model:")} ${state.model}`,
     `${styler.magenta("Reasoning:")} ${reasoningLabel(state.reasoning, baseURL)}`,
     `${styler.blue("Mode:")} ${modeLabel(state.mode)}`,
     ...(state.bypassPermissions ? [styler.bold(styler.yellow("Bypass: ON"))] : []),
     ...(state.agent ? [`${styler.brightMagenta("Agent:")} ${state.agent}`] : []),
+    mcpLabel,
     `${styler.yellow("Tools:")} ${state.toolCount}`,
     `${styler.cyan("Skills:")} ${state.skillCount}`,
     `${styler.red("Tokens:")} ${tokens}`,

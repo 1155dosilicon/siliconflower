@@ -7,6 +7,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 ## [Unreleased]
 
 ### Adicionado
+- **Indicador de servidores MCP na barra de status**: `SessionState` agora expõe `mcpActive` e `mcpTotal` (atualizados na conexão, reconexão, `/mcp on|off` e troca de `/agent`) e a barra de status exibe `MCP: ativos/total` (verde quando todos estão ativos, amarelo quando parcial, vermelho quando nenhum está ativo e `MCP: 0` em cinza sem servidores configurados) (`src/session.ts`, `src/cli/ansi.ts`).
 - **Modo bypass de permissões (`--bypass-permissions`, `/permissions bypass` e `bypassPermissions` no `config.json`)**: pula todas as confirmações e regras de `permissions` (inclusive em subagentes) quando ativado pela flag global `--bypass-permissions`, pela variável de ambiente `SILICONFLOWER_BYPASS_PERMISSIONS=1`, por `bypassPermissions: true` no `config.json` ou em tempo real via `/permissions bypass [on|off|save [on|off]]`; exibe indicador `Bypass: ON` na barra de status e em `/permissions`, mantendo intactas as proteções de modo `plano`, caminhos sensíveis, hooks e aprovação do `.mcp.json` (`src/types.ts`, `src/config.ts`, `src/session.ts`, `src/services/subagent.ts`, `src/index.tsx`, `src/cli/ansi.ts`, `src/cli/commands.ts`).
 
 ## [0.20.1] - 2026-12-16

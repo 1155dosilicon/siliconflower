@@ -75,10 +75,28 @@ describe("cli ansi helpers", () => {
     expect(bar).toContain("Model: mimo-v2.5-pro");
     expect(bar).toContain("Reasoning: high");
     expect(bar).toContain("Mode: PROG");
+    expect(bar).toContain("MCP: 0");
     expect(bar).toContain("Tools: 34");
     expect(bar).toContain("Skills: 3");
     expect(bar).toContain("Tokens: 5.9K");
     expect(divider(40, plain).length).toBe(40);
+
+    const withMcp = formatStatusBar(
+      {
+        model: "mimo-v2.5-pro",
+        reasoning: "high",
+        mode: "programação",
+        mcpActive: 2,
+        mcpTotal: 3,
+        toolCount: 40,
+        skillCount: 1,
+        apiTokens: 1000,
+        estimatedTokens: 100,
+      },
+      "https://api.siliconflow.com/v1",
+      plain
+    );
+    expect(withMcp).toContain("MCP: 2/3");
   });
 });
 
