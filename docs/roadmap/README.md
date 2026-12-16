@@ -18,6 +18,7 @@
 | 4 | ✅ mergeada na `main` | `feat/codigo-fase-4` (apagada) | #5 |
 | 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
 | 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
+| 7 | 📋 planejada (spec pronta) | — | — |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -32,6 +33,7 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 | **Fase 4** | **Inteligência de Código (LSP, Diagnósticos Pós-Edição, `ripgrep`, Skills `SKILL.md`)** | Diagnósticos automáticos anexados no retorno de `edit_file`/`write_file`/`apply_patch`, cliente LSP nativo multi-linguagem (cedendo espaço ao `anvil-unix` quando presente), `grep_content` via `rg` respeitando `.gitignore`, stale-file check + diff unificado, skills `<nome>/SKILL.md` com frontmatter YAML | — |
 | **Fase 5** | **Multi-Provider Real, Permissões Granulares e Snapshots `/undo`** | Adapters nativos (`openai-chat`, `openai-responses`, `anthropic-messages` com `cache_control`, `google-gemini`), catálogo de modelos/janelas/perfis, motor `allow`/`ask`/`deny` + hooks bloqueantes, snapshots Git isolados por turno (`/undo`, `/diff`) | — |
 | **Fase 6** | **Acabamento CLI nível OpenCode / Claude Code** | Autocomplete `@arquivo` e `/comandos`, diff colorido side/unified, streaming de `execute_command` e `notifications/progress`, troca de modelo/MCP em runtime, agentes customizáveis (`~/.siliconflower/agents/*.md`) | — |
+| **Fase 7** | **Distribuição, Confiança e Controle do Usuário** | `siliconflower upgrade` com checksum, aviso de nova versão, testes e2e da CLI em PTY com provedor falso, `/permissions`/`/hooks` e `/tasks` na CLI | [fase-7-distribuicao-controle.md](./fase-7-distribuicao-controle.md) |
 
 ---
 
@@ -145,3 +147,14 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 - [x] **Streaming em tempo real** da saída de `execute_command` (tail de poucas linhas abaixo do spinner, colapsando ao concluir) e de `notifications/progress` de servidores MCP.
 - [x] **Visualizador de diff colorido** aprimorado para `edit_file`, `apply_patch` e `write_file` na CLI.
 - [x] **Agentes customizáveis** em `~/.siliconflower/agents/*.md` e `.siliconflower/agents/*.md` (prompt, modelo, reasoning, permissões e MCPs por agente), trocáveis via `/agent <nome>`.
+
+---
+
+## Fase 7 — Distribuição, Confiança e Controle do Usuário (planejada)
+
+> Especificação completa em [fase-7-distribuicao-controle.md](./fase-7-distribuicao-controle.md).
+
+- [ ] **`siliconflower upgrade`, checksum e aviso de nova versão**: atualização atômica do binário com verificação SHA-256 (`SHA256SUMS` no release), `--check`, cache de checagem passiva (24 h), verificação `update` no `doctor` e recusa quando roda pelo código-fonte.
+- [ ] **Testes end-to-end da CLI real (PTY + provedor falso)**: fluxo interativo de verdade no CI (banner, turno com streaming, saída ao vivo, autocomplete, permissão `[S]im/[N]ão/[E]sta sessão/[P]rojeto`, cancelamento com `Esc`, `/undo`, `/diff`) e fluxos sem TTY (`run --json`, handshake MCP).
+- [ ] **`/permissions` e `/hooks` na CLI**: listar regras/hooks efetivos com origem e adicionar/remover regras no `config.json` sem editá-lo à mão.
+- [ ] **`/tasks` na CLI**: listar comandos e subagentes em background, ver detalhe e encerrar (`/tasks stop <id|all>`).
