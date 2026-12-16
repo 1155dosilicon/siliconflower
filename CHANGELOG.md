@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-16
+
 ### Adicionado
 - **Acabamento da CLI (Fase 6)**: autocomplete de `@arquivo` e `/comando` no prompt (índice do repositório via `rg --files --no-require-git`/`git ls-files`/walk respeitando `.gitignore`, `Tab` aceita, `↑`/`↓` escolhem, `Esc` fecha), streaming em tempo real da saída de `execute_command` com as últimas linhas abaixo do cartão da ferramenta (novos eventos `tool_output`/`tool_progress` na sessão e `onOutput` em `shell.ts`, colapsando no `tool_result`) e progresso de `notifications/progress` do MCP na mesma área, e diff colorido aprimorado com numeração de linhas, cabeçalhos/hunks destacados e corte de linhas longas (`src/cli/prompt.ts`, `src/cli/index.ts`, `src/cli/ansi.ts`, `src/services/completion.ts`, `src/services/file-list.ts`, `src/shell.ts`, `src/tools.ts`, `src/session.ts`).
 - **Agentes customizáveis (Fase 6)**: arquivos Markdown em `~/.siliconflower/agents/*.md` e `<projeto>/.siliconflower/agents/*.md` (o do projeto sobrescreve o do usuário) com YAML frontmatter (`name`, `description`, `model`, `reasoning`, `mode`, `permissions-allow`/`permissions-ask`/`permissions-deny` e `mcp` com nomes de servidores) e o corpo como prompt; `/agent` lista, `/agent <nome>` ativa (aplicando prompt, modelo, raciocínio, modo, regras de permissão mescladas às da config e filtro de MCP por servidor) e `/agent off` restaura o padrão (`src/agents.ts`, `src/modes.ts`, `src/session.ts`, `src/cli/commands.ts`).
