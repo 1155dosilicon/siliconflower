@@ -18,7 +18,10 @@ import { extractSymbols, generateRepoMap } from "../src/services/repomap.js";
 import { GREP_MAX_MATCHES, searchContent } from "../src/grep.js";
 import { getBackgroundTask, killAllBackgroundTasks, startBackgroundCommand } from "../src/services/background-tasks.js";
 import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.js";
+import { EventEmitter } from "node:events";
 import { REPEAT_STOP_AT } from "../src/turn-limits.js";
+import { computePromptLayout, readPrompt, visualRowCount } from "../src/cli/prompt.js";
+import { createStyler } from "../src/cli/ansi.js";
 
 const tmp = join(tmpdir(), `sf_regressions_${Date.now()}`);
 
@@ -2272,5 +2275,152 @@ describe("the reasoning of a tool-call turn", () => {
     const assistant: ChatMessage = { role: "assistant", content: "", reasoning: "pensei" };
     expect("reasoning_content" in (buildOpenAIMessages(cfg("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro"), [assistant])[0] as object)).toBe(true);
     expect("reasoning_content" in (buildOpenAIMessages(cfg("https://api.openai.com/v1", "gpt-5.5"), [assistant])[0] as object)).toBe(false);
+  });
+});
+
+describe("wrapped prompt redraw", () => {
+  // Minimal VT100/xterm screen emulator with deferred wrap to verify `readPrompt` leaves
+  // zero orphan divider lines (`───`) when the prompt or status bar wraps across terminal rows.
+  function createVirtualTerminal(columns: number) {
+    const rows: string[][] = [[]];
+    let row = 0;
+    let col = 0;
+    let pendingWrap = false;
+
+    const ensureRow = (r: number) => {
+      while (rows.length <= r) rows.push([]);
+    };
+
+    const write = (chunk: string) => {
+      let i = 0;
+      while (i < chunk.length) {
+        if (chunk[i] === "\x1b") {
+          const csi = /^\x1b\[([0-9;?]*)([@-~])/.exec(chunk.slice(i));
+          if (csi) {
+            const params = csi[1] ?? "";
+            const cmd = csi[2]!;
+            const n = parseInt(params || "1", 10) || 1;
+            if (cmd === "A") {
+              row = Math.max(0, row - n);
+              pendingWrap = false;
+            } else if (cmd === "C") {
+              col = Math.min(columns - 1, col + n);
+              pendingWrap = false;
+            } else if (cmd === "J") {
+              ensureRow(row);
+              rows[row] = rows[row]!.slice(0, col);
+              rows.length = row + 1;
+              pendingWrap = false;
+            }
+            i += csi[0].length;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        const ch = chunk[i]!;
+        i++;
+        if (ch === "\r") {
+          col = 0;
+          pendingWrap = false;
+          continue;
+        }
+        if (ch === "\n") {
+          row++;
+          col = 0;
+          pendingWrap = false;
+          ensureRow(row);
+          continue;
+        }
+        if (pendingWrap) {
+          row++;
+          col = 0;
+          pendingWrap = false;
+        }
+        ensureRow(row);
+        while (rows[row]!.length < col) rows[row]!.push(" ");
+        rows[row]![col] = ch;
+        if (col + 1 >= columns) {
+          pendingWrap = true;
+        } else {
+          col++;
+        }
+      }
+    };
+
+    const lines = () => rows.map((r) => r.join("").trimEnd());
+    return { write, lines };
+  }
+
+  test("visualRowCount and computePromptLayout account for wrapped prompt and status lines", () => {
+    expect(visualRowCount("", 80)).toBe(1);
+    expect(visualRowCount("a".repeat(80), 80)).toBe(1);
+    expect(visualRowCount("a".repeat(81), 80)).toBe(2);
+    expect(visualRowCount("a".repeat(160), 80)).toBe(2);
+    expect(visualRowCount("a".repeat(161), 80)).toBe(3);
+
+    // 140-col terminal, 191-char message -> "> " + 191 = 193 chars (2 visual rows).
+    const div = "─".repeat(140);
+    const promptLine = `> ${"x".repeat(191)}`;
+    const status = "Model: test  Reasoning: medium  Mode: auto";
+    const layout = computePromptLayout([div, promptLine, div, status], 1, 193, 140);
+    expect(layout.totalRows).toBe(5);
+    expect(layout.cursorRowOffset).toBe(2);
+    expect(layout.upFromBottom).toBe(2);
+    expect(layout.cursorCol).toBe(53);
+
+    // Exact-width prompt line (80 chars on 80-col terminal) keeps cursor on the prompt row, not the bottom divider.
+    const exactLayout = computePromptLayout(["─".repeat(80), `> ${"a".repeat(78)}`, "─".repeat(80), "status"], 1, 80, 80);
+    expect(exactLayout.totalRows).toBe(4);
+    expect(exactLayout.cursorRowOffset).toBe(1);
+    expect(exactLayout.upFromBottom).toBe(2);
+    expect(exactLayout.cursorCol).toBe(79);
+  });
+
+  test("typing a long wrapped message and submitting leaves zero orphan divider lines", async () => {
+    for (const columns of [140, 60]) {
+      const vt = createVirtualTerminal(columns);
+      const input = Object.assign(new EventEmitter(), {
+        isTTY: true,
+        setRawMode: () => {},
+        resume: () => {},
+        pause: () => {},
+      }) as unknown as NodeJS.ReadStream;
+      const output = Object.assign(new EventEmitter(), {
+        isTTY: true,
+        columns,
+        write: (s: string) => {
+          vt.write(s);
+          return true;
+        },
+      }) as unknown as NodeJS.WriteStream;
+
+      const longMessage =
+        "então o mcp tem algum problema certo? as tools são dificeis para voce ou não e o output tá ok ou vem quebrado faça mais testes e em outras linguagens se preciso for depois me dá um relatorio";
+
+      const promise = readPrompt({
+        input,
+        output,
+        styler: createStyler(false),
+        history: [],
+        getStatusBar: () => "Model: claude-sonnet-4-6  Reasoning: medium  Mode: auto  Tools: 34  Skills: 5  Tokens: 12.4k",
+        onCycleMode: () => {},
+        onCycleReasoning: () => {},
+      });
+
+      // Emit in small chunks so the prompt redraws multiple times while wrapped across 2-4 visual rows.
+      for (let i = 0; i < longMessage.length; i += 25) {
+        input.emit("data", Buffer.from(longMessage.slice(i, i + 25), "utf8"));
+      }
+      // Also move cursor left and back right while wrapped, then submit.
+      input.emit("data", Buffer.from("\x1b[D\x1b[D\x1b[C\x1b[C", "utf8"));
+      input.emit("data", Buffer.from("\r", "utf8"));
+
+      const ev = await promise;
+      expect(ev).toEqual({ type: "submit", text: longMessage });
+
+      const remaining = vt.lines().filter((l) => l.length > 0);
+      expect(remaining).toEqual([]);
+    }
   });
 });

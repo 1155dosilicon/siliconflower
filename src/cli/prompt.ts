@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import type { CompletionResult } from "../services/completion.js";
-import { createStyler, divider, type Styler } from "./ansi.js";
+import { createStyler, divider, visibleLength, type Styler } from "./ansi.js";
 
 export type PromptEvent =
   | { type: "submit"; text: string }
@@ -26,6 +26,50 @@ export interface PromptOptions {
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
+
+/** Number of physical terminal rows a single logical line occupies at `columns` width. */
+export function visualRowCount(line: string, columns: number): number {
+  const width = Math.max(1, columns);
+  const len = visibleLength(line);
+  return Math.max(1, Math.ceil(len / width));
+}
+
+export interface PromptCursorLayout {
+  totalRows: number;
+  /** Visual rows from the top of the prompt box (0-indexed) to the cursor row. */
+  cursorRowOffset: number;
+  /** Visual rows to move up from the last rendered row to reach the cursor row. */
+  upFromBottom: number;
+  /** 0-based column offset from the start of the cursor's visual row. */
+  cursorCol: number;
+}
+
+/**
+ * Computes exact visual row offsets for a prompt box (`[topDiv, promptLine, ...rest]`)
+ * so redraws and `clearBox()` erase every wrapped line cleanly without leaving orphan dividers.
+ */
+export function computePromptLayout(
+  lines: readonly string[],
+  promptLineIndex: number,
+  cursorCharPos: number,
+  columns: number
+): PromptCursorLayout {
+  const width = Math.max(1, columns);
+  const rowCounts = lines.map((line) => visualRowCount(line, width));
+  const totalRows = rowCounts.reduce((sum, rows) => sum + rows, 0);
+  const promptStartRow = rowCounts.slice(0, promptLineIndex).reduce((sum, rows) => sum + rows, 0);
+  const promptRows = rowCounts[promptLineIndex] ?? 1;
+
+  const rawSubRow = Math.floor(cursorCharPos / width);
+  const clamped = rawSubRow >= promptRows;
+  const cursorSubRow = clamped ? promptRows - 1 : rawSubRow;
+  const cursorCol = clamped ? width - 1 : cursorCharPos % width;
+
+  const cursorRowOffset = promptStartRow + cursorSubRow;
+  const bottomRow = Math.max(0, totalRows - 1);
+  const upFromBottom = Math.max(0, bottomRow - cursorRowOffset);
+  return { totalRows, cursorRowOffset, upFromBottom, cursorCol };
+}
 
 /**
  * Interactive single/multi-line prompt with dividers and live status bar below it,
@@ -65,7 +109,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     /** Text+cursor state where Esc dismissed the popup (any edit clears the suppression). */
     let suppressedKey: string | null = null;
 
-    const cols = () => Math.max(40, output.columns || 80);
+    const cols = () => Math.max(1, output.columns || 80);
 
     const computeSuggestions = () => {
       const key = `${text}\u0000${cursor}`;
@@ -129,15 +173,17 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       // Top divider, prompt, suggestions (optional), bottom divider, status bar.
       const lines = [lineDiv, promptLine, ...suggestionLines, lineDiv, status];
       output.write(lines.join("\n"));
-      renderedLines = lines.length;
 
-      // Position cursor on line index 1 (the prompt line) at the active character.
-      const upFromBottom = lines.length - 1 - 1; // 2 lines up from status bar
-      output.write(`\x1b[${upFromBottom}A\r`);
+      // Position cursor on the active character inside the (possibly wrapped) prompt line.
       const beforeCursor = text.slice(0, cursor).replace(/\n/g, " ↵ ");
-      const colOffset = 2 + [...beforeCursor].length;
-      if (colOffset > 0) output.write(`\x1b[${colOffset}C`);
-      cursorRowOffset = 1;
+      const cursorCharPos = 2 + [...beforeCursor].length;
+      const layout = computePromptLayout(lines, 1, cursorCharPos, width);
+      renderedLines = layout.totalRows;
+
+      if (layout.upFromBottom > 0) output.write(`\x1b[${layout.upFromBottom}A`);
+      output.write("\r");
+      if (layout.cursorCol > 0) output.write(`\x1b[${layout.cursorCol}C`);
+      cursorRowOffset = layout.cursorRowOffset;
     };
 
     const cleanup = () => {
