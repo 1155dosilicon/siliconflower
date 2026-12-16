@@ -17,7 +17,7 @@
 | 3 | ✅ mergeada na `main` | `feat/motor-fase-3` (apagada) | #4 |
 | 4 | ✅ mergeada na `main` | `feat/codigo-fase-4` (apagada) | #5 |
 | 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
-| 6 | 🔄 em revisão | `feat/cli-fase-6` | #8 |
+| 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -123,23 +123,23 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 
 ---
 
-## Fase 5 — Multi-Provider Real, Permissões Granulares e Snapshots `/undo` (PR #7 em revisão — branch `feat/codigo-fase-5`, base `main`)
+## Fase 5 — Multi-Provider Real, Permissões Granulares e Snapshots `/undo` (mergeada no PR #7)
 
-- [ ] **Adapters de Provedor + Catálogo de Modelos** (`src/providers/`, `src/llm.ts`, `src/config.ts`):
+- [x] **Adapters de Provedor + Catálogo de Modelos** (`src/providers/`, `src/llm.ts`, `src/config.ts`):
   - `openai-chat`, `openai-responses`, `anthropic-messages` (com `cache_control` explícito), `google-gemini`;
   - catálogo de janelas de contexto/limites de saída por modelo (acabando com o teto fixo de 90K);
   - perfis de modelo (`main`, `subagent`, `compaction`) e troca via `/model` em tempo real.
-- [ ] **Motor de Permissões Granulares + Hooks Bloqueantes** (`src/tool-policy.ts`, `src/core/hooks.ts`, `src/session.ts`):
+- [x] **Motor de Permissões Granulares + Hooks Bloqueantes** (`src/tool-policy.ts`, `src/core/hooks.ts`, `src/session.ts`):
   - regras `allow` / `ask` / `deny` por tool, comando shell, caminho e MCP (default inteligente via `readOnlyHint`/`destructiveHint`);
   - prompt inline na CLI: `[S]im / [N]ão / [E]sta sessão / [P]rojeto`;
   - `preTool` e `onCommand` capazes de bloquear a execução com motivo retornado ao modelo.
-- [ ] **Snapshots Git isolados por turno (`/undo` e `/diff`)** (`src/services/snapshot.ts`, `src/session.ts`):
+- [x] **Snapshots Git isolados por turno (`/undo` e `/diff`)** (`src/services/snapshot.ts`, `src/session.ts`):
   - capturar estado em árvore/índice temporário sem poluir `git status` nem `git stash`;
   - `/undo` desfaz as alterações de arquivo do último turno junto com o histórico; `/diff` mostra o diff acumulado colorido no terminal.
 
 ---
 
-## Fase 6 — Acabamento CLI Nível OpenCode / Claude Code (PR #8 em revisão — branch `feat/cli-fase-6`, base `main`)
+## Fase 6 — Acabamento CLI Nível OpenCode / Claude Code (mergeada no PR #8)
 
 - [x] **Autocomplete `@arquivo` e `/comando`** no prompt da CLI (busca rápida de arquivos do repositório respeitando `.gitignore`).
 - [x] **Streaming em tempo real** da saída de `execute_command` (tail de poucas linhas abaixo do spinner, colapsando ao concluir) e de `notifications/progress` de servidores MCP.
