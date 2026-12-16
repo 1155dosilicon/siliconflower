@@ -9,8 +9,8 @@ O projeto é pequeno e focado. As contribuições costumam ser de três tipos:
 ## Ambiente
 
 ```bash
-git clone https://github.com/1155dosilicon/siliconflower-linux.git
-cd siliconflower-linux
+git clone https://github.com/1155dosilicon/siliconflower.git
+cd siliconflower
 bun install
 bun run typecheck
 bun test

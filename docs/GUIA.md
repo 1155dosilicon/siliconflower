@@ -18,10 +18,10 @@ Requisitos de plataforma: [PLATAFORMAS.md](PLATAFORMAS.md).
 
 ### Binário standalone (Linux x86_64)
 
-Baixe `siliconflower-linux-x64` e `SHA256SUMS` da [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest), confira o checksum e instale:
+Baixe `siliconflower-linux-x64` e `SHA256SUMS` da [última versão](https://github.com/1155dosilicon/siliconflower/releases/latest), confira o checksum e instale:
 
 ```bash
-base=https://github.com/1155dosilicon/siliconflower-linux/releases/latest/download
+base=https://github.com/1155dosilicon/siliconflower/releases/latest/download
 curl -fLO "$base/siliconflower-linux-x64" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing
 chmod +x siliconflower-linux-x64
@@ -45,8 +45,8 @@ Na CLI interativa, o boot consulta o cache de 24 h (`~/.siliconflower/update-che
 Requer [Bun >= 1.3](https://bun.sh):
 
 ```bash
-git clone https://github.com/1155dosilicon/siliconflower-linux.git
-cd siliconflower-linux
+git clone https://github.com/1155dosilicon/siliconflower.git
+cd siliconflower
 bun install
 bun start                # abre a CLI interativa (assistente de configuração na 1ª vez)
 

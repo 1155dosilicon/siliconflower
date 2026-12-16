@@ -5,7 +5,7 @@ import { ensureDir, getGlobalDataDir } from "./fs-util.js";
 import { log } from "./logger.js";
 import { APP_VERSION, compareVersions } from "./version.js";
 
-export const RELEASES_API_URL = "https://api.github.com/repos/1155dosilicon/siliconflower-linux/releases/latest";
+export const RELEASES_API_URL = "https://api.github.com/repos/1155dosilicon/siliconflower/releases/latest";
 export const BINARY_ASSET = "siliconflower-linux-x64";
 export const CHECKSUM_ASSET = "SHA256SUMS";
 /** The passive check asks GitHub at most once a day. */

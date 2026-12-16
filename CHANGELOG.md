@@ -6,6 +6,9 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- Repositório oficial consolidado em `1155dosilicon/siliconflower` (`src/update.ts`, `package.json`, `README.md`, `docs/GUIA.md`, `CONTRIBUTING.md`, `SECURITY.md`).
+
 ### Corrigido
 - **Prompt interativo com quebra de linha (wrap)**: `draw()` e `clearBox()` agora calculam as linhas visuais reais de cada item do prompt (incluindo linha de entrada longa, barra de status e sugestões) usando a largura real do terminal, evitando que separadores `─` órfãos fiquem empilhados acima do `voce>` ao redigitar ou enviar mensagens longas (`src/cli/prompt.ts`, `tests/regressions.test.ts`).
 

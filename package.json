@@ -11,13 +11,13 @@
   "type": "module",
   "license": "MIT",
   "author": "1155dosilicon",
-  "homepage": "https://github.com/1155dosilicon/siliconflower-linux#readme",
+  "homepage": "https://github.com/1155dosilicon/siliconflower#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/1155dosilicon/siliconflower-linux.git"
+    "url": "https://github.com/1155dosilicon/siliconflower.git"
   },
   "bugs": {
-    "url": "https://github.com/1155dosilicon/siliconflower-linux/issues"
+    "url": "https://github.com/1155dosilicon/siliconflower/issues"
   },
   "keywords": [
     "ai",

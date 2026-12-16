@@ -5,12 +5,12 @@
 **Um agente de IA na linha de comando para Linux (x86_64).**<br>
 CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o modelo que você escolher.
 
-[![Versão](https://img.shields.io/badge/version-0.20.0-e879a9.svg)](https://github.com/1155dosilicon/siliconflower-linux/releases/latest)
+[![Versão](https://img.shields.io/badge/version-0.20.0-e879a9.svg)](https://github.com/1155dosilicon/siliconflower/releases/latest)
 [![Plataforma](https://img.shields.io/badge/platform-Linux%20x86__64-0078D6.svg)](docs/PLATAFORMAS.md)
 [![MCP](https://img.shields.io/badge/MCP-cliente%20e%20servidor-8A63D2.svg)](#-junto-com-o-claude-code)
 [![Licença](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[**Baixar**](https://github.com/1155dosilicon/siliconflower-linux/releases/latest) · [Guia de uso](docs/GUIA.md) · [Segurança](SECURITY.md) · [Novidades](CHANGELOG.md)
+[**Baixar**](https://github.com/1155dosilicon/siliconflower/releases/latest) · [Guia de uso](docs/GUIA.md) · [Segurança](SECURITY.md) · [Novidades](CHANGELOG.md)
 
 <br>
 
@@ -40,10 +40,10 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 
 ### Binário pronto (Linux x86_64)
 
-Baixe `siliconflower-linux-x64` e `SHA256SUMS` da [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest), confira o checksum, dê permissão de execução e coloque no seu `PATH`:
+Baixe `siliconflower-linux-x64` e `SHA256SUMS` da [última versão](https://github.com/1155dosilicon/siliconflower/releases/latest), confira o checksum, dê permissão de execução e coloque no seu `PATH`:
 
 ```bash
-base=https://github.com/1155dosilicon/siliconflower-linux/releases/latest/download
+base=https://github.com/1155dosilicon/siliconflower/releases/latest/download
 curl -fLO "$base/siliconflower-linux-x64" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing
 chmod +x siliconflower-linux-x64
@@ -57,8 +57,8 @@ Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `sili
 Requer [Bun >= 1.3](https://bun.sh):
 
 ```bash
-git clone https://github.com/1155dosilicon/siliconflower-linux.git
-cd siliconflower-linux
+git clone https://github.com/1155dosilicon/siliconflower.git
+cd siliconflower
 bun install
 bun start                # abre a CLI interativa (assistente de configuração na 1ª vez)
 bun run build            # gera dist/siliconflower
