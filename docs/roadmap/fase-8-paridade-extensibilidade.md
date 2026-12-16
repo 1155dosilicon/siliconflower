@@ -1,6 +1,6 @@
 # Fase 8 — Paridade MCP, Mídia Nativa e Extensibilidade
 
-> **Status:** implementada na branch `feat/fase-8` (aguardando merge do PR).
+> **Status:** implementada na branch `feat/fase-8` (PR #39, aguardando merge).
 >
 > **Tema:** as fases 0–7 fecharam o núcleo (CLI, MCP, LSP, multi-provider, permissões, snapshots, distribuição). O que separa o Siliconflower dos concorrentes hoje são pontos específicos de paridade e extensibilidade: o cliente MCP ainda só anuncia `roots`, os adaptadores nativos só mandam imagens, os comandos `/` são fixos, agentes customizáveis só valem como agente principal e os hooks cobrem só ferramentas e sessão.
 
