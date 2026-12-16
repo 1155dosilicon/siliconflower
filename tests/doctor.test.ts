@@ -8,6 +8,7 @@ import { workspaceHooksFile } from "../src/core/hooks.js";
 import { getGlobalDataDir, getWorkspaceDataDir } from "../src/fs-util.js";
 import { log, logFile } from "../src/logger.js";
 import { updateCacheFile } from "../src/update.js";
+import { APP_VERSION } from "../src/version.js";
 
 const isWin = process.platform === "win32";
 const ENV_NAMES = ["SILICONFLOWER_API_KEY", "SILICONFLOWER_BASE_URL", "SILICONFLOWER_MODEL"];
@@ -328,7 +329,7 @@ describe("siliconflower doctor", () => {
     const check = find(available, "update");
     expect(check.status).toBe("warn");
     expect(check.detail).toContain("9.9.9");
-    expect(check.version).toEqual({ current: "0.19.0", latest: "9.9.9" });
+    expect(check.version).toEqual({ current: APP_VERSION, latest: "9.9.9" });
     expect(JSON.stringify(available)).toContain("9.9.9");
     expect(available.ok).toBe(true);
 
