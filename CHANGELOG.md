@@ -7,8 +7,15 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 ## [Unreleased]
 
 ### Adicionado
+- **Progresso parcial (`partialOutput`) para subagentes em background**: `BackgroundTasks.updatePartial` agora registra chamadas de ferramentas e texto streamed de subagentes rodando com `runInBackground=true`, expostos em `partialOutput` no `manage_background_task` (`action='status'`) e preservados ao encerrar (`src/services/background-tasks.ts`, `src/services/subagent.ts`, `src/tools.ts`, `tests/background.test.ts`).
 - **Indicador de servidores MCP na barra de status**: `SessionState` agora expõe `mcpActive` e `mcpTotal` (atualizados na conexão, reconexão, `/mcp on|off` e troca de `/agent`) e a barra de status exibe `MCP: ativos/total` (verde quando todos estão ativos, amarelo quando parcial, vermelho quando nenhum está ativo e `MCP: 0` em cinza sem servidores configurados) (`src/session.ts`, `src/cli/ansi.ts`).
 - **Modo bypass de permissões (`--bypass-permissions`, `/permissions bypass` e `bypassPermissions` no `config.json`)**: pula todas as confirmações e regras de `permissions` (inclusive em subagentes) quando ativado pela flag global `--bypass-permissions`, pela variável de ambiente `SILICONFLOWER_BYPASS_PERMISSIONS=1`, por `bypassPermissions: true` no `config.json` ou em tempo real via `/permissions bypass [on|off|save [on|off]]`; exibe indicador `Bypass: ON` na barra de status e em `/permissions`, mantendo intactas as proteções de modo `plano`, caminhos sensíveis, hooks e aprovação do `.mcp.json` (`src/types.ts`, `src/config.ts`, `src/session.ts`, `src/services/subagent.ts`, `src/index.tsx`, `src/cli/ansi.ts`, `src/cli/commands.ts`).
+
+### Alterado
+- **Ergonomia do harness de ferramentas**: `execute_command` passa a exibir `Código de saída: 0` também em execuções bem-sucedidas; `repo_map` explica explicitamente quando o diretório não tem arquivos de código suportados ou símbolos extraíveis; `write_file` marca sobrescritas no retorno (`sobrescrito, N bytes`) e as descrições de `write_file`/`edit_file`/`apply_patch` documentam o anexo automático de diagnósticos pós-edição; notificações de tarefas em background usam o prefixo `[Mensagem automática do siliconflower, não do usuário — tarefa em background ...]` (`src/tools.ts`, `src/services/repomap.ts`, `src/session.ts`, `tests/tools.test.ts`, `tests/repomap.test.ts`, `tests/motor-fase-3.test.ts`).
+
+### Corrigido
+- **Autocomplete de comandos `/xx` no prompt interativo**: `rankCommands` agora compara o prefixo sem a barra inicial (`bare.startsWith(q)`), priorizando corretamente comandos que começam com o texto digitado (ex.: `/p` sugere `/permissions` antes de `/help`), e pressionar `Enter` com o menu de `/comando` aberto agora aceita e envia o item destacado em vez de submeter o texto parcial (`src/services/completion.ts`, `src/cli/prompt.ts`, `src/cli/commands.ts`, `tests/cli-fase-6.test.ts`, `tests/regressions.test.ts`).
 
 ## [0.20.1] - 2026-12-16
 

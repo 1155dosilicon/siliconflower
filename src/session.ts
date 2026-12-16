@@ -719,7 +719,7 @@ export class AgentSession {
     }
     if (this.closed) return;
     const text =
-      `[tarefa em background ${label}] ${task.id} — ${task.description}\n` +
+      `[Mensagem automática do siliconflower, não do usuário — tarefa em background ${label}] ${task.id} — ${task.description}\n` +
       `status: ${task.status}\n` +
       `resultado:\n${clip(output, 8000)}`;
     await log("info", `Wakeup de tarefa em background: ${task.id} (${task.status})`);

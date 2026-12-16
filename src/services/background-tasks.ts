@@ -91,6 +91,13 @@ export class BackgroundTasks {
     this.notifyChange();
   }
 
+  /** Updates the in-progress partial output of a running task (command or subagent). */
+  updatePartial(id: string, text: string): void {
+    const task = this.tasks.get(id);
+    if (!task || task.status !== "running") return;
+    task.result = text.slice(-MAX_PARTIAL_CHARS);
+  }
+
   settle(id: string, status: Extract<BackgroundTaskStatus, "completed" | "failed">, result: string): void {
     const task = this.tasks.get(id);
     if (!task || task.status !== "running") return;
@@ -223,7 +230,7 @@ export class BackgroundTasks {
 
     task.status = "killed";
     task.completedAt = new Date().toISOString();
-    const partial = task.type === "command" && task.result ? `\n${task.result}` : "";
+    const partial = task.result ? `\n${task.result}` : "";
     task.result = `(Processo em background interrompido pelo usuário)${partial}`;
     this.pruneFinishedTasks();
     this.notifyChange();

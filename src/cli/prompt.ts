@@ -331,6 +331,9 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
         data = data.slice(1);
 
         if (ch === "\r" || ch === "\n") {
+          if (suggestions?.kind === "command" && suggestions.items.length) {
+            acceptSuggestion();
+          }
           finish({ type: "submit", text });
           return;
         }

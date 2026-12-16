@@ -252,7 +252,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/clear")}                        limpa a tela (${s.yellow("Ctrl+L")})`,
           `  ${s.cyan("/exit")}                         encerra o siliconflower (${s.yellow("Ctrl+D")})`,
           s.gray("Durante uma resposta: Esc ou Ctrl+C cancela o turno atual."),
-          s.gray("No prompt: Tab aceita a sugestão de @arquivo ou /comando; ↑/↓ escolhem na lista."),
+          s.gray("No prompt: Tab/Enter aceita /comando; Tab aceita @arquivo; ↑/↓ escolhem na lista."),
           "",
         ].join("\n")
       );

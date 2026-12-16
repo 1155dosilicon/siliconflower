@@ -2423,4 +2423,41 @@ describe("wrapped prompt redraw", () => {
       expect(remaining).toEqual([]);
     }
   });
+
+  test("readPrompt accepts highlighted slash command when pressing Enter in suggestion popup", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { getCompletion } = await import("../src/services/completion.js");
+    const { SLASH_COMMANDS } = await import("../src/cli/commands.js");
+
+    const input = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      setRawMode: () => {},
+      resume: () => {},
+      pause: () => {},
+    }) as unknown as NodeJS.ReadStream;
+    const output = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      columns: 100,
+      write: () => true,
+    }) as unknown as NodeJS.WriteStream;
+
+    const promise = readPrompt({
+      input,
+      output,
+      styler: createStyler(false),
+      history: [],
+      getStatusBar: () => "status",
+      onCycleMode: () => {},
+      onCycleReasoning: () => {},
+      getSuggestions: (text, cursor) => getCompletion(text, cursor, { commands: SLASH_COMMANDS, files: [] }),
+    });
+
+    // Type "/", move down once to highlight /mode, then press Enter.
+    input.emit("data", Buffer.from("/", "utf8"));
+    input.emit("data", Buffer.from("\x1b[B", "utf8"));
+    input.emit("data", Buffer.from("\r", "utf8"));
+
+    const ev = await promise;
+    expect(ev).toEqual({ type: "submit", text: "/mode " });
+  });
 });

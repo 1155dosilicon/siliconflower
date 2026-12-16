@@ -46,13 +46,13 @@ export function rankFiles(files: readonly string[], query: string, limit = 8): s
 
 /** Matches slash commands by prefix (or substring), keeping the declaration order. */
 export function rankCommands(commands: readonly SlashCommandInfo[], query: string, limit = 8): SlashCommandInfo[] {
-  const q = query.toLowerCase();
+  const q = query.toLowerCase().replace(/^\/+/, "");
   const prefix: SlashCommandInfo[] = [];
   const rest: SlashCommandInfo[] = [];
   for (const cmd of commands) {
-    const name = cmd.name.toLowerCase();
-    if (!q || name.startsWith(q)) prefix.push(cmd);
-    else if (name.slice(1).includes(q)) rest.push(cmd);
+    const bare = cmd.name.toLowerCase().replace(/^\/+/, "");
+    if (!q || bare.startsWith(q)) prefix.push(cmd);
+    else if (bare.includes(q)) rest.push(cmd);
   }
   return [...prefix, ...rest].slice(0, limit);
 }

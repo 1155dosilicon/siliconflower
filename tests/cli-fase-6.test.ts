@@ -189,6 +189,9 @@ describe("Fase 6 — autocomplete de @arquivo e /comando", () => {
 
   test("rankCommands e getCompletion completam /comando e @arquivo no token certo", () => {
     expect(rankCommands(SLASH_COMMANDS, "ag")[0]?.name).toBe("/agent");
+    // Prefix matches come before substring matches (e.g. "p" -> /permissions before /help).
+    expect(rankCommands(SLASH_COMMANDS, "p")[0]?.name).toBe("/permissions");
+    expect(rankCommands(SLASH_COMMANDS, "c")[0]?.name).toBe("/compact");
     expect(SLASH_COMMANDS.some((c) => c.name === "/help")).toBe(true);
 
     const files = ["src/cli/prompt.ts", "src/cli/index.ts", "docs/GUIA.md"];

@@ -292,7 +292,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "write_file",
     description:
-      "Cria ou sobrescreve um arquivo de texto. Cria diretórios pai se necessário. CUIDADO: sobrescreve arquivos existentes sem aviso.",
+      "Cria ou sobrescreve um arquivo de texto. Cria diretórios pai se necessário. CUIDADO: sobrescreve arquivos existentes sem aviso (retorna diff quando sobrescreve). Quando há LSP/MCP ativo e surgem novos erros no arquivo, diagnósticos pós-edição são anexados automaticamente ao retorno.",
     inputSchema: {
       type: "object",
       properties: {
@@ -327,7 +327,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         await log("info", `write_file: ${path} (${bytes} bytes)`);
         // Overwrites carry a compact diff (new files are already the whole content in the call).
         const diff = previous !== undefined ? unifiedDiff(previous, a.content, path) : "";
-        return { result: `Arquivo escrito: ${path} (${bytes} bytes)${diff ? `\n\nDiff:\n${diff}` : ""}`, isError: false };
+        const label = previous !== undefined ? `sobrescrito, ${bytes} bytes` : `${bytes} bytes`;
+        return { result: `Arquivo escrito: ${path} (${label})${diff ? `\n\nDiff:\n${diff}` : ""}`, isError: false };
       } catch (e) {
         return { result: `Erro ao escrever ${path}: ${String(e)}`, isError: true };
       }
@@ -336,7 +337,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "edit_file",
     description:
-      "Substitui a primeira ocorrência de oldText por newText; com replaceAll=true, todas. Sem correspondência exata, tenta ignorar diferenças de quebra de linha e de espaços, e dá erro se isso deixar o trecho ambíguo.",
+      "Substitui a primeira ocorrência de oldText por newText; com replaceAll=true, todas. Sem correspondência exata, tenta ignorar diferenças de quebra de linha e de espaços, e dá erro se isso deixar o trecho ambíguo. Quando há LSP/MCP ativo e surgem novos erros no arquivo, diagnósticos pós-edição são anexados automaticamente ao retorno.",
     inputSchema: {
       type: "object",
       properties: {
@@ -365,7 +366,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "apply_patch",
     description:
-      "Aplica vários blocos oldText/newText a um arquivo, em ordem. Cada bloco troca a primeira ocorrência exata (só a quebra de linha é ajustada). Se um bloco falhar, nada é gravado. Não aceita formato diff.",
+      "Aplica vários blocos oldText/newText a um arquivo, em ordem. Cada bloco troca a primeira ocorrência exata (só a quebra de linha é ajustada). Se um bloco falhar, nada é gravado. Não aceita formato diff. Quando há LSP/MCP ativo e surgem novos erros no arquivo, diagnósticos pós-edição são anexados automaticamente ao retorno.",
     inputSchema: {
       type: "object",
       properties: {
@@ -561,7 +562,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "manage_background_task",
-    description: "Gerencia tarefas rodando em background (subagentes ou comandos). Permite listar, verificar status e detalhes ou encerrar um processo. O status de um comando ainda em execução traz em partialOutput o que ele já imprimiu (os últimos 16 mil caracteres).",
+    description: "Gerencia tarefas rodando em background (subagentes ou comandos). Permite listar, verificar status e detalhes ou encerrar um processo. O status de uma tarefa ainda em execução traz em partialOutput o progresso/saída acumulada até o momento (os últimos 16 mil caracteres).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1271,7 +1272,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "execute_command",
-    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos.`,
+    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -1324,10 +1325,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const errStr = res.stderr.trim();
       const failure = describeFailure(res, timeout);
       if (!failure) {
-        let output = "";
-        if (outStr) output += outStr;
-        if (errStr) output += (output ? "\n--- STDERR ---\n" : "") + errStr;
-        if (!output) output = "(comando executado com sucesso sem saída de texto)";
+        let output = "Código de saída: 0";
+        if (outStr) output += `\n${outStr}`;
+        if (errStr) output += `\n--- STDERR ---\n${errStr}`;
+        if (!outStr && !errStr) output += "\n(comando executado com sucesso sem saída de texto)";
         return { result: await processToolOutput(output), isError: false };
       }
       let errMsg = `Erro ao executar comando (${failure})`;

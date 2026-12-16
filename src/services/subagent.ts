@@ -256,7 +256,8 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     runSubagentExecution(
       { ...opts, cwd, backgroundTasks, subagents, signal: controller.signal },
       systemPrompt,
-      session
+      session,
+      (partial) => backgroundTasks.updatePartial(sessionId, partial)
     )
       .then((res) => {
         backgroundTasks.settle(sessionId, "completed", res);
@@ -343,7 +344,12 @@ export async function sendSubagentMessage(
   }
 }
 
-async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string, session: SubagentSession): Promise<string> {
+async function runSubagentExecution(
+  opts: SubagentOptions,
+  systemPrompt: string,
+  session: SubagentSession,
+  onProgress?: (partial: string) => void
+): Promise<string> {
   const role = session.role;
   const mcp = opts.mcp ?? session.mcp;
   const cwd = opts.cwd ?? session.cwd ?? process.cwd();
@@ -360,6 +366,15 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
   let accumulatedContent = "";
   // Text of the step being received: dropped if the step is requested again ("retry").
   let stepTextLength = 0;
+  // Tool calls observed so far, shown in partialOutput when the subagent runs in background.
+  const toolLog: string[] = [];
+  const emitProgress = () => {
+    if (!onProgress) return;
+    const parts: string[] = [];
+    if (toolLog.length > 0) parts.push(toolLog.join("\n"));
+    if (accumulatedContent.trim()) parts.push(accumulatedContent.trim());
+    if (parts.length > 0) onProgress(parts.join("\n\n"));
+  };
   let turnMessages: ChatMessage[] = [];
   // Full history handed back by llm.ts when semantic compaction rewrote it during this run.
   let doneHistory: ChatMessage[] | undefined;
@@ -479,9 +494,14 @@ async function runSubagentExecution(opts: SubagentOptions, systemPrompt: string,
       if (ev.type === "text") {
         accumulatedContent += ev.text;
         stepTextLength += ev.text.length;
+        emitProgress();
+      } else if (ev.type === "tool_call") {
+        toolLog.push(`[ferramenta] ${ev.name}`);
+        emitProgress();
       } else if (ev.type === "retry") {
         accumulatedContent = accumulatedContent.slice(0, accumulatedContent.length - stepTextLength);
         stepTextLength = 0;
+        emitProgress();
       } else if (ev.type === "step") {
         stepTextLength = 0;
         steps.push(...ev.messages);

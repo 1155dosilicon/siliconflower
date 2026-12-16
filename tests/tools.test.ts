@@ -53,7 +53,19 @@ describe("tools", () => {
       : "echo 'hello siliconflower'";
     const res = await runBuiltin("execute_command", { command: cmd });
     expect(res.isError).toBe(false);
+    expect(res.result).toContain("Código de saída: 0");
     expect(res.result).toContain("hello siliconflower");
+  });
+
+  test("write_file indicates overwrite in its confirmation message", async () => {
+    const file = join(tmpdir(), `sf-overwrite-${Date.now()}.txt`);
+    const created = await runBuiltin("write_file", { path: file, content: "linha 1\n" });
+    expect(created.isError).toBe(false);
+    expect(created.result).not.toContain("sobrescrito");
+    const overwritten = await runBuiltin("write_file", { path: file, content: "linha 2\n" });
+    expect(overwritten.isError).toBe(false);
+    expect(overwritten.result).toContain("sobrescrito");
+    expect(overwritten.result).toContain("Diff:");
   });
 
   test("edit_file rejects empty oldText", async () => {

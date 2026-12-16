@@ -70,4 +70,16 @@ export function calculateTotal(items: number[]): number {
     expect(map.fileCount).toBe(0);
     expect(map.mapText).toContain("fora do repositório");
   });
+
+  test("explains when directory has no supported code files or no symbols", async () => {
+    await mkdir(testDir, { recursive: true });
+    const emptyMap = await generateRepoMap(testDir);
+    expect(emptyMap.fileCount).toBe(0);
+    expect(emptyMap.mapText).toContain("Nenhum arquivo de código suportado encontrado");
+
+    await writeFile(join(testDir, "empty.ts"), "// only comments\n", "utf8");
+    const noSymMap = await generateRepoMap(testDir);
+    expect(noSymMap.fileCount).toBe(0);
+    expect(noSymMap.mapText).toContain("1 arquivo(s) analisado(s), mas nenhum símbolo estrutural foi encontrado");
+  });
 });

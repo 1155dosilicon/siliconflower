@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { startBackgroundCommand, listBackgroundTasks, getBackgroundTask, killBackgroundTask, registerBackgroundTask, settleBackgroundTask } from "../src/services/background-tasks.js";
+import { BackgroundTasks, startBackgroundCommand, listBackgroundTasks, getBackgroundTask, killBackgroundTask, registerBackgroundTask, settleBackgroundTask } from "../src/services/background-tasks.js";
+import { runBuiltin } from "../src/tools.js";
 
 describe("background tasks service", () => {
   test("starts, queries status, and lists background command task", async () => {
@@ -37,5 +38,28 @@ describe("background tasks service", () => {
     settleBackgroundTask(id, "completed", "late result");
     expect(cancelled).toBe(true);
     expect(getBackgroundTask(id)?.status).toBe("killed");
+  });
+
+  test("subagent background task exposes partialOutput via manage_background_task while running", async () => {
+    const tasks = new BackgroundTasks();
+    tasks.register({
+      id: "sub_partial_1",
+      type: "subagent",
+      description: "pesquisa longa",
+      role: "research",
+      status: "running",
+      startedAt: new Date().toISOString(),
+    });
+    tasks.updatePartial("sub_partial_1", "[ferramenta] read_file\n\nAnalisando arquivos...");
+
+    const statusRes = await runBuiltin("manage_background_task", { action: "status", taskId: "sub_partial_1" }, { backgroundTasks: tasks });
+    expect(statusRes.isError).toBe(false);
+    const parsed = JSON.parse(statusRes.result);
+    expect(parsed.status).toBe("running");
+    expect(parsed.partialOutput).toContain("[ferramenta] read_file");
+    expect(parsed.partialOutput).toContain("Analisando arquivos...");
+
+    tasks.kill("sub_partial_1");
+    expect(tasks.get("sub_partial_1")?.result).toContain("Analisando arquivos...");
   });
 });

@@ -270,6 +270,12 @@ export async function generateRepoMap(
   // Format RepoMap text
   let mapText = `=== RepoMap: ${resultMap.length} arquivos, ${totalSymbols} símbolos ===\n\n`;
 
+  if (resultMap.length === 0) {
+    mapText += files.length === 0
+      ? "Nenhum arquivo de código suportado encontrado neste diretório.\n"
+      : `${files.length} arquivo(s) analisado(s), mas nenhum símbolo estrutural foi encontrado.\n`;
+  }
+
   for (const item of resultMap) {
     mapText += `📁 ${item.relPath}\n`;
     for (const sym of item.symbols) {

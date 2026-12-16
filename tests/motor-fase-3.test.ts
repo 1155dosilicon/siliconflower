@@ -311,6 +311,7 @@ describe("Fase 3: steering e wakeup", () => {
       tasks.register({ id: "t1", type: "subagent", description: "build", status: "running", startedAt: new Date().toISOString() });
       tasks.settle("t1", "completed", "resultado-42");
       expect(await until(() => wakeups.length > 0)).toBe(true);
+      expect(wakeups[0]).toContain("Mensagem automática do siliconflower, não do usuário");
       expect(wakeups[0]).toContain("resultado-42");
       expect(wakeups[0]).toContain("concluída");
       expect(session.getState().backgroundTasks).toEqual([]);
