@@ -10,7 +10,7 @@ import {
   type McpServerStatus,
 } from "./mcp.js";
 import { resolveProjectMcpServers, type ProjectMcpProposal } from "./mcp-project.js";
-import { builtinToolsAsMcp, isBuiltin, runBuiltin } from "./tools.js";
+import { BUILTIN_TOOLS, builtinToolsAsMcp, isBuiltin, runBuiltin } from "./tools.js";
 import { loadSkills, readSkillContent, SKILL_TOOL, type Skill } from "./skills.js";
 import { buildSystemPrompt, nextMode, type Mode } from "./modes.js";
 import { buildMemorySystemPrompt } from "./services/memory.js";
@@ -40,14 +40,16 @@ import {
   needsSemanticCompaction,
   splitHistoryForCompaction,
 } from "./context.js";
-import { knownSecrets, redactKnownSecrets } from "./config.js";
+import { knownSecrets, loadStoredConfig, redactKnownSecrets, saveConfig } from "./config.js";
 import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
 import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
-import { hasReadOnlyUse, isToolAllowedInMode } from "./tool-policy.js";
-import { resolveHooks, runHook } from "./core/hooks.js";
+import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
+import { resolveHooks, runHook, hookBlockReason } from "./core/hooks.js";
 import { isXiaomiMimoEndpoint, reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { findProject, type ProjectInfo } from "./project.js";
+import { resolveProfileModel, type ModelRole } from "./providers/profiles.js";
+import { SnapshotManager, type SnapshotInfo } from "./services/snapshot.js";
 
 export interface SessionOverrides {
   model?: string;
@@ -81,6 +83,8 @@ const EMPTY_RESPONSE_NOTE = "[O modelo encerrou a resposta sem escrever nada. En
 export interface SessionQuestion {
   question: string;
   options?: string[];
+  /** One-key answers for the terminal: `[S]im / [N]ão / [E]sta sessão / [P]rojeto`. */
+  shortcuts?: { key: string; value: string }[];
 }
 
 /** Everything a front end needs to draw the session. Replaced (never mutated) on each change. */
@@ -210,11 +214,21 @@ export class AgentSession {
   private schemaTokens?: { toolCount: number; revision: number; tokens: number };
   private toolIndexCache?: { revision: number; mode: Mode; text: string | undefined };
   private abort: AbortController | null = null;
-  private pending: { resolve: (answer: string) => void; reject: (err: Error) => void; options?: string[] } | null = null;
+  private pending: {
+    resolve: (answer: string) => void;
+    reject: (err: Error) => void;
+    options?: string[];
+    shortcuts?: { key: string; value: string }[];
+  } | null = null;
+  /** Calls approved for the whole session ("Esta sessão" in the permission prompt). */
+  private sessionAllowed = new Set<string>();
   private statusTimer: ReturnType<typeof setTimeout> | undefined;
   private unsubscribeTodos: (() => void) | undefined;
   private unsubscribeTasks: (() => void) | undefined;
   private unsubscribeSettled: (() => void) | undefined;
+  /** Per-turn file snapshots (Git tree objects) for /undo and /diff. */
+  private readonly snapshots: SnapshotManager;
+  private turnSnapshots: { before: SnapshotInfo }[] = [];
   /** Messages sent while a turn is running, injected at the next step (steering). */
   private steering: string[] = [];
   private readonly wakeupListeners = new Set<(text: string) => void>();
@@ -236,9 +250,10 @@ export class AgentSession {
     this.store = deps.store;
     this.interactive = deps.interactive ?? true;
     this.confirmProjectMcp = deps.confirmProjectMcp;
+    this.snapshots = new SnapshotManager(this.cwd);
     const mode = overrides.mode ?? config.mode ?? "programação";
     this.state = {
-      model: overrides.model ?? config.model,
+      model: overrides.model ?? resolveProfileModel(config, "main"),
       reasoning: overrides.reasoning ?? config.reasoning,
       mode,
       messages: [],
@@ -377,6 +392,7 @@ export class AgentSession {
 
   private showConversation(id: string | null, body: { history: ChatMessage[]; messages: UIMessage[]; activities: ToolActivity[]; todos: TodoItem[] }): void {
     this.clearStatusTimer();
+    this.turnSnapshots = [];
     this.history = body.history;
     this.activities = body.activities;
     this.nextActivityKey = Math.max(0, ...body.activities.map((a) => a.key)) + 1;
@@ -695,7 +711,7 @@ export class AgentSession {
     const split = splitHistoryForCompaction(this.history, budget);
     if (!split) return undefined;
     const summary = await this.summarize({
-      config: this.runtimeConfig(),
+      config: this.runtimeConfig(undefined, "compaction"),
       messages: split.oldMessages,
       plan: this.context.todos.get(),
       inputBudget: Math.min(budget, 60_000),
@@ -793,6 +809,22 @@ export class AgentSession {
     };
   }
 
+  /** `/model <id>`: switches the main model in real time for the next request. */
+  setModel(model: string): boolean {
+    const next = model.trim();
+    if (!next || this.state.streaming || this.sending || this.closed) return false;
+    if (next === this.state.model) return true;
+    this.patch({ model: next });
+    this.flashStatus(`modelo: ${next}`);
+    return true;
+  }
+
+  /** Model used by a role: `main` is the live model; the others follow their profile or it. */
+  modelFor(role: ModelRole): string {
+    if (role === "main") return this.state.model;
+    return this.config.modelProfiles?.[role] || this.state.model;
+  }
+
   setMode(mode: Mode): void {
     if (this.state.streaming || mode === this.state.mode) return;
     this.patch({ mode });
@@ -824,11 +856,14 @@ export class AgentSession {
     if (!pending) return false;
     const text = raw.replace(/[\x00-\x1F\x7F]/g, "").trim();
     if (!text) return false;
-    // A bare number selects the corresponding option.
+    // A bare number selects the corresponding option; a shortcut letter (S/N/E/P) its value.
     const n = Number(text);
-    const answer = pending.options && Number.isInteger(n) && n >= 1 && n <= pending.options.length
-      ? pending.options[n - 1]
-      : text;
+    const shortcut = pending.shortcuts?.find((s) => s.key.toLowerCase() === text.toLowerCase());
+    const answer = shortcut
+      ? shortcut.value
+      : pending.options && Number.isInteger(n) && n >= 1 && n <= pending.options.length
+        ? pending.options[n - 1]
+        : text;
     pending.resolve(answer);
     return true;
   }
@@ -875,6 +910,63 @@ export class AgentSession {
     const turn = this.runTurn(cleanText, [], media).finally(() => { this.sending = false; });
     this.turn = turn;
     return turn;
+  }
+
+  /**
+   * `/undo`: restores the files to the snapshot captured before the last turn and drops that
+   * turn from the API history, the shown messages and its tool cards. The edits of a turn that
+   * ran in a Git repo are reverted with Git plumbing (no stash, no index changes).
+   */
+  async undoLastTurn(): Promise<{ ok: boolean; detail: string; restored?: string[]; deleted?: string[] }> {
+    if (this.state.streaming || this.sending || this.closed) {
+      return { ok: false, detail: "Há um turno em andamento; espere terminar ou cancele." };
+    }
+    const entry = this.turnSnapshots.pop();
+    if (!entry) return { ok: false, detail: "Nenhum turno para desfazer nesta sessão." };
+    let restored: string[];
+    let deleted: string[];
+    try {
+      const result = await this.snapshots.restore(entry.before);
+      restored = result.restored;
+      deleted = result.deleted;
+    } catch (e) {
+      this.turnSnapshots.push(entry);
+      return { ok: false, detail: `Não consegui restaurar os arquivos: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    const lastIndex = <T>(list: T[], match: (item: T) => boolean) => {
+      for (let i = list.length - 1; i >= 0; i--) if (match(list[i]!)) return i;
+      return -1;
+    };
+    const shownIndex = lastIndex(this.state.messages, (m) => m.role === "user");
+    const historyIndex = lastIndex(this.history, (m) => m.role === "user" && !isToolMediaMessage(m));
+    if (historyIndex !== -1) this.history = this.history.slice(0, historyIndex);
+    if (shownIndex !== -1) {
+      this.activities = this.activities.filter((a) => a.afterMessage <= shownIndex);
+      this.patch({ messages: this.state.messages.slice(0, shownIndex), error: null });
+    }
+    await this.saveConversation();
+    const files = [...restored, ...deleted];
+    const detail = files.length
+      ? `Arquivos restaurados: ${restored.join(", ") || "nenhum"}${deleted.length ? `; removidos: ${deleted.join(", ")}` : ""}.`
+      : "Nenhum arquivo tinha mudado neste turno.";
+    await log("info", `Turno desfeito: ${detail}`);
+    return { ok: true, detail, restored, deleted };
+  }
+
+  /**
+   * `/diff`: unified diff of the changes accumulated in this session (from the state before the
+   * first turn, or from HEAD when there is no turn yet) against the current working tree.
+   */
+  async diffSession(): Promise<{ ok: boolean; detail?: string; diff?: string }> {
+    if (this.state.streaming || this.sending || this.closed) {
+      return { ok: false, detail: "Há um turno em andamento; espere terminar ou cancele." };
+    }
+    const current = await this.snapshots.capture();
+    if (!current) return { ok: false, detail: "Não é um repositório Git (ou o git não está disponível)." };
+    const baseline = this.turnSnapshots[0]?.before.tree ?? (await this.snapshots.headTree());
+    if (!baseline) return { ok: false, detail: "O repositório ainda não tem commit nem turnos nesta sessão." };
+    const diff = await this.snapshots.diffTrees(baseline, current.tree);
+    return { ok: true, diff };
   }
 
   /**
@@ -941,6 +1033,22 @@ export class AgentSession {
 
     let accText = "";
     let accThinking = "";
+    // Captured in parallel with the model stream; awaited before the first tool runs (and at the
+    // end of the turn) so the snapshot always reflects the state before any tool edit while the
+    // network wait is not delayed by git.
+    const snapshotPromise = this.snapshots
+      .capture()
+      .catch((e) => {
+        void log("warn", `Snapshot do turno não capturado: ${String(e)}`);
+        return undefined;
+      });
+    let snapshotRecorded = false;
+    const recordSnapshot = async (): Promise<void> => {
+      if (snapshotRecorded) return;
+      snapshotRecorded = true;
+      const beforeSnapshot = await snapshotPromise;
+      if (beforeSnapshot && !this.closed) this.turnSnapshots.push({ before: beforeSnapshot });
+    };
     // Text since the last finished step: what came before is already in `steps`.
     let stepText = "";
     let stepThinking = "";
@@ -990,7 +1098,10 @@ export class AgentSession {
         signal: controller.signal,
         // Read at turn start: the plan is what survives a compaction, so it must be current.
         plan: this.context.todos.get(),
-        executeTool: (name, args) => this.executeTool(name, args),
+        executeTool: async (name, args) => {
+          await recordSnapshot();
+          return this.executeTool(name, args);
+        },
         takeSteering: () => this.takeSteering(),
         confirmContinue: !this.interactive ? undefined : async (hit) => {
           const answer = await this.askUser(
@@ -1111,14 +1222,18 @@ export class AgentSession {
       if (controller.signal.aborted) this.steering = [];
       this.patch({ question: null, streaming: false, liveText: "" });
     }
+    await recordSnapshot();
     await this.saveConversation();
   }
 
-  private runtimeConfig(system?: string): AppConfig {
+  private runtimeConfig(system?: string, role: ModelRole = "main"): AppConfig {
     return {
       ...this.config,
       ...(system !== undefined ? { system } : {}),
-      model: this.state.model,
+      model: this.modelFor(role),
+      // The live main model (switched by /model) becomes the `main` profile, so a compaction
+      // call inside llm.ts that resolves the role from this config follows the switch too.
+      modelProfiles: { ...(this.config.modelProfiles ?? {}), main: this.state.model },
       ...(this.effectiveMcpServers ? { mcpServers: this.effectiveMcpServers } : {}),
     };
   }
@@ -1152,6 +1267,8 @@ export class AgentSession {
         isError: true,
       };
     }
+    const permissionDenied = await this.checkToolPermission(name, args, mcpTool);
+    if (permissionDenied) return permissionDenied;
 
     if (name === SKILL_TOOL.name) {
       try {
@@ -1162,9 +1279,10 @@ export class AgentSession {
       }
     }
     if (isBuiltin(name)) {
+      const configRole: ModelRole = name === "run_task" || name === "send_subagent_message" ? "subagent" : "main";
       return runBuiltin(name, args, {
         // Carry CLI overrides (e.g. --model) so subagents use the same model, reasoning and MCP.
-        config: this.runtimeConfig(),
+        config: this.runtimeConfig(undefined, configRole),
         mode,
         reasoning,
         mcp: this.mcp,
@@ -1191,7 +1309,9 @@ export class AgentSession {
       const hooks = mode !== "plano" ? await resolveHooks(this.config.hooks, this.cwd) : undefined;
       const hookCtx = { toolName: mcpTool.name, toolArgs: args, cwd: this.cwd };
       if (hooks) {
-        await runHook("preTool", hooks, hookCtx, signal);
+        const preHook = await runHook("preTool", hooks, hookCtx, signal);
+        const blocked = hookBlockReason(preHook);
+        if (blocked) return { result: `[BLOQUEADO PELO HOOK preTool] ${blocked}`, isError: true };
         if (signal?.aborted) return { result: `Execução de ${mcpTool.name} cancelada pelo usuário.`, isError: true };
       }
       try {
@@ -1211,7 +1331,116 @@ export class AgentSession {
     return { result: toolNotFoundMessage(name, this.allTools().map((t) => t.name)), isError: true };
   }
 
-  private askUser(question: string, options: string[] | undefined, signal?: AbortSignal): Promise<string> {
+  /**
+   * Permission engine: allow/ask/deny rules by tool, command, path and MCP server. Denied calls
+   * never run (reason goes back to the model as a tool error); `ask` shows the inline prompt in
+   * interactive sessions and "Esta sessão" caches the approval; "Projeto" saves a rule in
+   * config.json. Without a terminal, ask becomes a denial explaining how to allow it.
+   */
+  private async checkToolPermission(
+    name: string,
+    args: Record<string, unknown>,
+    mcpTool?: Pick<McpTool, "server" | "name" | "originalName" | "annotations">
+  ): Promise<ToolResult | undefined> {
+    const builtin = isBuiltin(name) ? BUILTIN_TOOLS.find((t) => t.name === name) : undefined;
+    const request: PermissionRequest = {
+      toolName: name,
+      args,
+      cwd: this.cwd,
+      ...(mcpTool ? { mcpTool } : {}),
+      ...(builtin?.destructive ? { destructive: true } : {}),
+    };
+    const evaluation = evaluateToolPermission(this.config.permissions, request);
+    if (evaluation.decision === "allow") return undefined;
+    const key = permissionRequestKey(request);
+    if (evaluation.decision === "ask" && this.sessionAllowed.has(key)) return undefined;
+    if (evaluation.decision === "deny") {
+      return {
+        result: `[PERMISSÃO NEGADA] Execução de ${name} bloqueada${evaluation.rule ? ` pela regra "${evaluation.rule}"` : ""}.`,
+        isError: true,
+      };
+    }
+    if (!this.interactive) {
+      return {
+        result: `[PERMISSÃO NECESSÁRIA] Execução de ${name} precisa de aprovação, mas não há terminal interativo. Adicione uma regra em permissions.allow no config.json.`,
+        isError: true,
+      };
+    }
+    let answer: "yes" | "no" | "session" | "project";
+    try {
+      answer = await this.askPermission(request, evaluation);
+    } catch {
+      return { result: `Execução de ${name} cancelada pelo usuário.`, isError: true };
+    }
+    if (answer === "yes") return undefined;
+    if (answer === "session") {
+      this.sessionAllowed.add(key);
+      return undefined;
+    }
+    if (answer === "project") {
+      await this.rememberProjectPermission(request, key);
+      return undefined;
+    }
+    return { result: `[PERMISSÃO NEGADA] O usuário negou a execução de ${name}.`, isError: true };
+  }
+
+  private async askPermission(request: PermissionRequest, evaluation: PermissionEvaluation): Promise<"yes" | "no" | "session" | "project"> {
+    const lines = [`Permitir a execução de ${request.toolName}?`];
+    if (request.toolName === "execute_command") lines.push(`comando: ${String(request.args.command ?? "")}`);
+    else {
+      const target = request.args.path ?? request.args.destination ?? request.args.source;
+      if (typeof target === "string") lines.push(`caminho: ${target}`);
+    }
+    if (request.mcpTool) lines.push(`MCP: ${request.mcpTool.server}/${request.mcpTool.originalName ?? request.mcpTool.name}`);
+    if (evaluation.rule) lines.push(`regra: ${evaluation.rule} (${evaluation.decision})`);
+    const raw = await this.askUser(
+      lines.join("\n"),
+      ["Sim", "Não", "Esta sessão", "Projeto"],
+      this.abort?.signal,
+      [
+        { key: "S", value: "Sim" },
+        { key: "N", value: "Não" },
+        { key: "E", value: "Esta sessão" },
+        { key: "P", value: "Projeto" },
+      ]
+    );
+    const answer = raw.trim().toLowerCase();
+    if (answer === "esta sessão" || answer === "esta sessao") return "session";
+    if (answer === "projeto") return "project";
+    if (answer === "sim" || answer === "s") return "yes";
+    return "no";
+  }
+
+  /** Saves an allow rule in config.json ("Projeto") and applies it to the running session. */
+  private async rememberProjectPermission(request: PermissionRequest, key: string): Promise<void> {
+    const rule = rememberedPermissionRule(request);
+    this.sessionAllowed.add(key);
+    try {
+      const stored = await loadStoredConfig();
+      if (!stored) {
+        await log("warn", "Sem config.json salvo: permissão de projeto vale só nesta sessão.");
+        return;
+      }
+      const permissions = stored.permissions ?? {};
+      const allow = [...(permissions.allow ?? [])];
+      if (!allow.includes(rule)) allow.push(rule);
+      await saveConfig({ ...stored, permissions: { ...permissions, allow } });
+      const current = this.config.permissions ?? {};
+      if (!(current.allow ?? []).includes(rule)) {
+        this.config.permissions = { ...current, allow: [...(current.allow ?? []), rule] };
+      }
+      await log("info", `Permissão de projeto salva: ${rule}`);
+    } catch (e) {
+      await log("error", `Não consegui salvar a permissão de projeto: ${String(e)}`);
+    }
+  }
+
+  private askUser(
+    question: string,
+    options: string[] | undefined,
+    signal?: AbortSignal,
+    shortcuts?: { key: string; value: string }[]
+  ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       if (signal?.aborted) return reject(new Error("operação cancelada"));
       const onAbort = () => {
@@ -1222,6 +1451,7 @@ export class AgentSession {
       signal?.addEventListener("abort", onAbort, { once: true });
       this.pending = {
         options,
+        shortcuts,
         resolve: (answer) => {
           signal?.removeEventListener("abort", onAbort);
           this.pending = null;
@@ -1230,7 +1460,7 @@ export class AgentSession {
         },
         reject,
       };
-      this.patch({ question: { question, options }, status: "aguardando sua resposta..." });
+      this.patch({ question: { question, options, ...(shortcuts ? { shortcuts } : {}) }, status: "aguardando sua resposta..." });
     });
   }
 

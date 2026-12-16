@@ -24,11 +24,12 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 
 - 💻 **CLI interativa limpa**: fluxo contínuo de terminal (scroll nativo preservado, funciona em tmux e SSH), Markdown colorido, `thinking:` discreto, barra de status ao vivo e comandos `/`.
 - ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
-- 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, com controle de raciocínio (`none` a `ultra`).
+- 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, além de adaptadores nativos para Anthropic Messages (com `cache_control`), Google Gemini e OpenAI Responses; catálogo de janelas/limites por modelo, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
 - 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
 - 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo.
 - 🧠 **Inteligência de código**: diagnósticos LSP automáticos depois de cada edição (via `lsp_diagnostics` do MCP conectado ou cliente LSP nativo com `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright` e `gopls`), edição segura com stale check e mini-diff colorido, `grep_content` via ripgrep respeitando `.gitignore` e `repo_map` com C/C++.
-- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda), comandos disparados por eventos e skills em `~/.siliconflower/skills/*.md`, `skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md` com YAML frontmatter (`name`/`description`).
+- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda), comandos disparados por eventos (inclusive hooks `preTool`/`onCommand` capazes de bloquear a ação) e skills em `~/.siliconflower/skills/*.md`, `skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md` com YAML frontmatter (`name`/`description`).
+- 🛡️ **Permissões e snapshots**: regras `allow`/`ask`/`deny` por ferramenta, comando, caminho e MCP, com prompt inline (`[S]im / [N]ão / [E]sta sessão / [P]rojeto`); `/diff` mostra o diff acumulado e `/undo` desfaz os arquivos e o histórico do último turno com snapshots Git isolados.
 - 🤝 **Junto com o Claude Code**: `siliconflower mcp` vira um servidor MCP, e o Claude delega tarefas ou pede uma segunda opinião a outro modelo.
 - 📦 **Binário único Linux x86_64**, feito com o Bun: não precisa de Node.js instalado.
 
@@ -73,6 +74,8 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning` |
+| Trocar o modelo | `/model [id]` |
+| Desfazer o último turno / ver o diff | `/undo` / `/diff` |
 | Conversas salvas | `/conversations`, `/resume <n|id>`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |

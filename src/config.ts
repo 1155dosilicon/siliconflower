@@ -3,8 +3,8 @@ import { chmod, readFile, realpath, rename, rm, stat, writeFile, access } from "
 import { ensureDir, getGlobalDataDir } from "./fs-util.js";
 import { contextBudget } from "./context.js";
 import { DEFAULT_WEIGHTS, type TokenWeights } from "./turn-limits.js";
-import type { AppConfig, McpServerConfig, Mode } from "./types.js";
-import { REASONING_LEVELS } from "./types.js";
+import type { AppConfig, McpServerConfig, Mode, ModelProfiles, PermissionRules, ProviderId } from "./types.js";
+import { PROVIDER_IDS, REASONING_LEVELS } from "./types.js";
 
 const CONFIG_DIR = getGlobalDataDir();
 const CONFIG_FILE = join(CONFIG_DIR, "config.json");
@@ -96,11 +96,13 @@ async function restrictConfigAccess(): Promise<void> {
 
 /** Applies the SILICONFLOWER_* environment overrides to an already normalized config. */
 export function applyEnvOverrides(config: AppConfig): AppConfig {
+  const provider = process.env.SILICONFLOWER_PROVIDER?.trim().toLowerCase();
   return {
     ...config,
     apiKey: process.env.SILICONFLOWER_API_KEY?.trim() || config.apiKey,
     baseURL: process.env.SILICONFLOWER_BASE_URL?.trim() || config.baseURL,
     model: process.env.SILICONFLOWER_MODEL?.trim() || config.model,
+    ...(provider && PROVIDER_IDS.includes(provider as ProviderId) ? { provider: provider as ProviderId } : {}),
   };
 }
 
@@ -221,12 +223,54 @@ export function askAfterMinutes(value: unknown): number {
   return boundedCount(value, DEFAULT_ASK_AFTER_MINUTES, MAX_ASK_AFTER_MINUTES);
 }
 
+/** `provider` of config.json (or SILICONFLOWER_PROVIDER), only when it is a known adapter id. */
+function parseProvider(raw: unknown): ProviderId | undefined {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return PROVIDER_IDS.includes(value as ProviderId) ? (value as ProviderId) : undefined;
+}
+
+/** Model profiles from config.json: only the three known roles, non-empty strings. */
+function parseModelProfiles(value: unknown): ModelProfiles | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const data = value as Record<string, unknown>;
+  const out: ModelProfiles = {};
+  for (const role of ["main", "subagent", "compaction"] as const) {
+    const name = text(data[role]).trim();
+    if (name) out[role] = name;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function ruleList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return out.length ? [...new Set(out)].slice(0, 500) : undefined;
+}
+
+/** Permission rules from config.json (`allow`/`ask`/`deny`), empty lists dropped. */
+function parsePermissions(value: unknown): PermissionRules | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const data = value as Record<string, unknown>;
+  const out: PermissionRules = {};
+  for (const decision of ["allow", "ask", "deny"] as const) {
+    const list = ruleList(data[decision]);
+    if (list) out[decision] = list;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean } = {}): AppConfig {
   const applyEnv = opts.applyEnv ?? true;
   const env = (name: string) => (applyEnv ? process.env[name]?.trim() : undefined);
   const apiKey = (env("SILICONFLOWER_API_KEY") || text(data.apiKey)).trim();
   const baseURL = (env("SILICONFLOWER_BASE_URL") || text(data.baseURL)).trim();
   const model = (env("SILICONFLOWER_MODEL") || text(data.model)).trim();
+  const provider = parseProvider(env("SILICONFLOWER_PROVIDER") || data.provider);
+  const modelProfiles = parseModelProfiles(data.modelProfiles);
+  const permissions = parsePermissions(data.permissions);
   const reasoning = data.reasoning && REASONING_LEVELS.includes(data.reasoning) ? data.reasoning : "high";
 
   let mode: Mode = "programação";
@@ -246,6 +290,9 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
     baseURL,
     apiKey,
     model,
+    ...(provider ? { provider } : {}),
+    ...(modelProfiles ? { modelProfiles } : {}),
+    ...(permissions ? { permissions } : {}),
     reasoning,
     mode,
     system: text(data.system).trim() || undefined,
@@ -270,5 +317,5 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
 }
 
 export function isValid(config: AppConfig): boolean {
-  return Boolean(config.baseURL && config.apiKey && config.model);
+  return Boolean(config.baseURL && config.apiKey && (config.model || config.modelProfiles?.main));
 }

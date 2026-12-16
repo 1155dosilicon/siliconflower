@@ -183,10 +183,15 @@ async function askAtTerminal(question: SessionQuestion): Promise<string> {
   rl.on("SIGINT", () => abort.abort());
   try {
     process.stderr.write(`\n❓ ${question.question}\n`);
-    question.options?.forEach((option, i) => process.stderr.write(`   ${i + 1}. ${option}\n`));
+    question.options?.forEach((option, i) => {
+      const shortcut = question.shortcuts?.find((s) => s.value === option);
+      process.stderr.write(shortcut ? `   [${shortcut.key}]${option.slice(1)}\n` : `   ${i + 1}. ${option}\n`);
+    });
     for (;;) {
-      const answer = (await rl.question("> ", { signal: abort.signal })).trim();
-      if (answer) return answer;
+      const raw = (await rl.question("> ", { signal: abort.signal })).trim();
+      if (!raw) continue;
+      const shortcut = question.shortcuts?.find((s) => s.key.toLowerCase() === raw.toLowerCase());
+      return shortcut ? shortcut.value : raw;
     }
   } finally {
     rl.close();

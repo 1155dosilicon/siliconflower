@@ -52,11 +52,15 @@ async function askInlineQuestion(question: SessionQuestion, styler = createStyle
   try {
     process.stdout.write(`\n${styler.bold(styler.yellow("?"))} ${question.question}\n`);
     question.options?.forEach((option, i) => {
-      process.stdout.write(`  ${styler.cyan(`${i + 1}.`)} ${option}\n`);
+      const shortcut = question.shortcuts?.find((s) => s.value === option);
+      const label = shortcut ? `[${shortcut.key}]${option.slice(1)}` : `${i + 1}. ${option}`;
+      process.stdout.write(`  ${styler.cyan(label)}\n`);
     });
     for (;;) {
-      const answer = (await rl.question(`${styler.magenta(">")} `, { signal: abort.signal })).trim();
-      if (answer) return answer;
+      const raw = (await rl.question(`${styler.magenta(">")} `, { signal: abort.signal })).trim();
+      if (!raw) continue;
+      const shortcut = question.shortcuts?.find((s) => s.key.toLowerCase() === raw.toLowerCase());
+      return shortcut ? shortcut.value : raw;
     }
   } finally {
     rl.close();

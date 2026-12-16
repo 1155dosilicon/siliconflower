@@ -51,6 +51,8 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Ajustar o rumo durante a resposta | digite e tecle `Enter` (entra no próximo passo do turno) |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode [prog\|sistema\|plano]` |
+| Trocar o modelo em tempo real | `/model [id]` (sem argumento mostra principal, perfis e catálogo) |
+| Desfazer o último turno / ver o diff acumulado | `/undo` / `/diff` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
@@ -79,6 +81,12 @@ Exemplo completo do `config.json`:
   "baseURL": "https://api.siliconflow.com/v1",
   "apiKey": "sk-...",
   "model": "deepseek-ai/DeepSeek-V4-Pro",
+  "provider": "openai-chat",
+  "modelProfiles": {
+    "main": "deepseek-ai/DeepSeek-V4-Pro",
+    "subagent": "deepseek-ai/DeepSeek-V4-Flash",
+    "compaction": "deepseek-ai/DeepSeek-V4-Flash"
+  },
   "reasoning": "high",
   "mode": "programação",
   "system": "prompt personalizado (opcional)",
@@ -100,23 +108,54 @@ Exemplo completo do `config.json`:
   "hooks": {
     "onEdit": "bun x tsc --noEmit",
     "postTool": "git status --short"
+  },
+  "permissions": {
+    "allow": ["read_file", "grep_content", "command:git status*", "path:src/**"],
+    "ask": ["command:*", "mcp:github/*"],
+    "deny": ["command:rm -rf *", "delete_path"]
   }
 }
 ```
 
 ### Variáveis de ambiente e chaves
 
-- `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem os campos do `config.json` sem serem gravadas nele.
+- `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL`, `SILICONFLOWER_MODEL` e `SILICONFLOWER_PROVIDER` substituem os campos do `config.json` sem serem gravadas nele.
 - A chave de API e as chaves de MCP aparecem como `***` em tudo que as ferramentas devolvem ao modelo, até num `cat` do `config.json`. O que isso cobre e o que não cobre está no [SECURITY.md](../SECURITY.md).
 
 ### Contexto
 
-`contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. O padrão é 90 mil; aumente em modelos com janela maior (de 8 mil a 2 milhões). Nos modelos DeepSeek V4 (janela de 1M) o padrão já é 800 mil, para não derrubar o cache do provedor.
+`contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. Quando ausente, o padrão segue o catálogo de modelos: 80% da janela documentada (Claude 200K → 160 mil; Gemini 2.5 1M → ~838 mil; GPT-5 400K → 320 mil; DeepSeek V4 1M → 800 mil) e 90 mil para modelos desconhecidos. Um valor explícito no `config.json` sempre vence.
 
 - Ao atingir ~80% do orçamento efetivo (histórico, descontados prompt e ferramentas), o agente pede ao próprio modelo um resumo estruturado do começo da conversa (objetivo, decisões, arquivos modificados, testes, pendências) e mantém os turnos recentes. Se o provedor falhar nessa hora, a compactação determinística (`compressHistory`) assume. `/compact` força a compactação na hora.
 - Os resultados que o modelo ainda não viu são os últimos a encolher: se não couberem inteiros, cada um mostra o começo e diz como ler o resto.
 - O plano aberto (`todowrite`) entra na nota de compactação, então continua valendo depois de um histórico descartado.
 - Se o provedor recusar o pedido por tamanho, o histórico é cortado pela metade e o pedido repetido, até três vezes; `429` e `5xx` são repetidos com espera exponencial, respeitando o `Retry-After`.
+
+### Provedores, catálogo e perfis
+
+- **`provider`**: `openai-chat` (padrão; qualquer API compatível com Chat Completions — SiliconFlow, OpenRouter, DeepSeek, Xiaomi MiMo, OpenAI...), `openai-responses`, `anthropic-messages` (Messages API, com `cache_control: { type: "ephemeral" }` explícito no system, na última ferramenta e no último bloco da conversa) ou `google-gemini`. Sem o campo, o host decide: `api.anthropic.com` vira `anthropic-messages` e `generativelanguage.googleapis.com` vira `google-gemini`; o resto é `openai-chat`, inclusive gateways que hospedam modelos Claude/DeepSeek. A chave vai em `x-api-key` (Anthropic), `x-goog-api-key` (Gemini) ou `Authorization: Bearer` (OpenAI).
+- **Catálogo de modelos**: janela de contexto e limite de saída vêm de `src/providers/catalog.ts` (DeepSeek V4, Claude 4/3.7/3.5, Gemini 2.5/2.0, GPT-5, GPT-4.1/4o, o3/o4). O limite de saída é o teto catalogado (DeepSeek V4 continua 393216; Claude 4: 64000; Gemini 2.5: 65536; GPT-5: 128000) e um modelo fora do catálogo mantém 32768. Se o provedor recusar o valor, o adaptador repete com 16384.
+- **Perfis (`modelProfiles`)**: `main`, `subagent` e `compaction`; os dois últimos herdam `main`, que herda `model`. O resumo de compactação e os subagentes usam o modelo do perfil, então dá para usar um modelo barato para resumir/explorar sem trocar o principal.
+- **`/model`**: sem argumento mostra o modelo atual, os perfis resolvidos e os ids do catálogo; com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
+
+### Permissões e hooks bloqueantes
+
+`permissions` tem três listas de regras (`allow`, `ask`, `deny`). Uma regra pode ser:
+
+| Formato | Casa com | Exemplos |
+| :--- | :--- | :--- |
+| `nome` ou `tool:<glob>` | ferramenta nativa ou MCP | `read_file`, `write_*`, `mcp_*` |
+| `mcp:<servidor>/<ferramenta>` | servidor e/ou ferramenta MCP (qualquer lado pode ser `*` ou omitido) | `mcp:anvil/lsp_*`, `mcp:github` |
+| `command:<glob>` ou `shell:<glob>` | comando do `execute_command` (`*` cruza `/`); prefixo `=` exige o texto exato | `command:git status*`, `command:=rm x` |
+| `path:<glob>` | caminhos de `path`/`destination`/`source` (relativos ao cwd; `**` cruza pastas; começando por `/` compara com o absoluto) | `path:src/**`, `deny: path:*.env` |
+
+Precedência: `deny` > `allow` > `ask`. Sem regra que case, o padrão é inteligente: ferramentas destrutivas (`delete_path`, MCP com `destructiveHint: true`) perguntam; o resto roda. Uma chamada `ask` pede na CLI `[S]im / [N]ão / [E]sta sessão / [P]rojeto` (números também funcionam): `E` aprova aquela ferramenta/alvo pelo resto da sessão, `P` grava uma regra em `permissions.allow` no `config.json` (comando exato para shell, nome da ferramenta nos demais). Sem terminal interativo (`run` em pipe, `siliconflower mcp`), `ask` vira recusa com instrução para liberar no config. Subagentes herdam as mesmas regras e, sem terminal, também tratam `ask` como recusa.
+
+Hooks `preTool` e `onCommand` podem bloquear a ação: sair com código diferente de zero **bloqueia** e a saída (stdout/stderr) vira o motivo devolvido ao modelo; imprimir uma linha `block: <motivo>` (ou `bloquear: <motivo>`) bloqueia mesmo com saída 0. `postTool` e `onEdit` não bloqueiam (a ação já aconteceu); a saída do `onEdit` continua sendo anexada ao resultado.
+
+### /undo e /diff
+
+Antes de cada turno, a CLI captura a árvore de trabalho como um objeto Git (`GIT_INDEX_FILE` temporário + `git write-tree`), incluindo arquivos não rastreados que não estejam no `.gitignore`. O índice real, o HEAD, as branches e o stash não são tocados, então `git status` continua como você deixou. `/diff` mostra o diff unificado colorido acumulado da sessão (do estado anterior ao primeiro turno até agora; sem turnos ainda, compara com o HEAD). `/undo` restaura os arquivos do último turno — remove os criados, recupera modificados e apagados e os modos — e tira o turno do histórico e da tela; chamadas repetidas desfazem os turnos anteriores. Fora de um repositório Git os dois avisam que não há snapshot. Os snapshots vivem na memória da sessão (não são gravados em disco).
 
 ### Limites por resposta
 

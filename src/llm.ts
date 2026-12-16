@@ -24,7 +24,31 @@ import {
   isExtendedReasoning,
   isXiaomiMimoEndpoint,
 } from "./reasoning.js";
-import { hasMediaData, mediaNote, pruneMedia, rejectMedia, userContent } from "./services/media.js";
+import { hasMediaData, mediaNote, pruneMedia, rejectMedia } from "./services/media.js";
+import { adapterForConfig, completeViaAdapter, providerForConfig } from "./providers/index.js";
+import { configForRole } from "./providers/profiles.js";
+import { buildOpenAIMessages, buildOpenAITools, isOfficialOpenAIEndpoint } from "./providers/openai-chat.js";
+import { maxOutputFor } from "./providers/catalog.js";
+import {
+  ContextOverflowError,
+  describeApiError,
+  isConnectionDrop,
+  isContextOverflow,
+  isOutputLimitRejection,
+  isPayloadRejection,
+  isTransientFailure,
+  retryAfterMs,
+} from "./providers/errors.js";
+import {
+  STREAM_CONNECT_TIMEOUT_MS,
+  withConnectTimeout,
+  withIdleTimeout,
+} from "./providers/http.js";
+
+export { buildOpenAIMessages, buildOpenAITools, isOfficialOpenAIEndpoint } from "./providers/openai-chat.js";
+export type { BuildMessagesOptions } from "./providers/openai-chat.js";
+export { isConnectionDrop, isContextOverflow } from "./providers/errors.js";
+export { withIdleTimeout, STREAM_IDLE_TIMEOUT_MS } from "./providers/http.js";
 
 export interface ChatOptions {
   config: AppConfig;
@@ -87,134 +111,6 @@ export function enrichError(err: unknown, config: AppConfig): string {
 
 /* ----------------------------- OpenAI-compatible ----------------------------- */
 
-export interface BuildMessagesOptions {
-  /**
-   * Send `reasoning_content` back. On by default for MiMo and for any DeepSeek model, including
-   * one hosted by a gateway (the name is what identifies it there); a gateway that refuses the
-   * field gets the request again without it (see `streamOpenAI`).
-   */
-  echoReasoning?: boolean;
-}
-
-export function buildOpenAIMessages(
-  config: AppConfig,
-  messages: ChatMessage[],
-  opts: BuildMessagesOptions = {}
-): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
-  // MiMo and DeepSeek both need the reasoning of an earlier turn sent back. DeepSeek sends it
-  // on every assistant message: in a request with `tools`, that is what keeps the reasoning in
-  // its context (see reasoning.ts). A gateway that hosts a DeepSeek model follows the same rule.
-  const isDeepSeek = isDeepSeekEndpoint(config.baseURL) || isDeepSeekModel(config.model);
-  const echoReasoning = opts.echoReasoning ?? (isXiaomiMimoEndpoint(config.baseURL) || isDeepSeek);
-  // A message whose thinking we dropped (an old conversation, a step that only thought) still
-  // carries the field, empty.
-  const reasoningField = (reasoning: string | undefined) =>
-    isDeepSeek ? { reasoning_content: reasoning ?? "" } : reasoning !== undefined ? { reasoning_content: reasoning } : {};
-  const out: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
-  if (config.system) out.push({ role: "system", content: config.system });
-  // compressHistory may drop the assistant(tool_calls) message that a tool result answers;
-  // an orphan tool message makes the API reject the request, so skip those.
-  const knownCallIds = new Set<string>();
-  for (const m of messages) {
-    if (m.role === "assistant" && m.toolCalls) for (const c of m.toolCalls) knownCallIds.add(c.id);
-    if (m.role === "tool" && m.toolCallId && !knownCallIds.has(m.toolCallId)) continue;
-    if (m.role === "user") {
-      out.push({
-        role: "user",
-        // Audio and video are MiMo's; images go to every provider.
-        content: m.media ? userContent(m, isXiaomiMimoEndpoint(config.baseURL)) : m.content,
-      } as OpenAI.Chat.Completions.ChatCompletionUserMessageParam);
-    } else if (m.role === "assistant") {
-      if (m.toolCalls && m.toolCalls.length > 0) {
-        out.push({
-          role: "assistant",
-          content: m.content || "",
-          tool_calls: m.toolCalls,
-          ...(echoReasoning ? reasoningField(m.reasoning) : {}),
-        } as OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam);
-      } else {
-        out.push({
-          role: "assistant",
-          content: m.content,
-          ...(echoReasoning ? reasoningField(m.reasoning) : {}),
-        } as OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam);
-      }
-    } else if (m.role === "tool") {
-      out.push({
-        role: "tool",
-        content: m.content,
-        tool_call_id: m.toolCallId ?? m.toolName ?? "call",
-      });
-    }
-  }
-  return out;
-}
-
-export function buildOpenAITools(tools: McpTool[]): OpenAI.Chat.Completions.ChatCompletionTool[] {
-  return tools.map((t) => ({
-    type: "function",
-    function: {
-      name: t.name,
-      description: t.description ?? `MCP tool from "${t.server}"`,
-      parameters: t.inputSchema as Record<string, unknown>,
-    },
-  }));
-}
-
-const STREAM_CONNECT_TIMEOUT_MS = 300_000;
-/** Time without any data in an open stream: the provider or the network stopped answering. */
-export const STREAM_IDLE_TIMEOUT_MS = 300_000;
-
-const connectTimeoutMessage = () => `Sem resposta da API após ${STREAM_CONNECT_TIMEOUT_MS / 1000}s (timeout de conexão)`;
-
-async function withConnectTimeout<T>(
-  promise: Promise<T>,
-  signal?: AbortSignal,
-  onTimeout?: () => void,
-  ms = STREAM_CONNECT_TIMEOUT_MS,
-  message: () => string = connectTimeoutMessage
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      onTimeout?.();
-      reject(new Error(message()));
-    }, ms);
-
-    const onAbort = () => {
-      cleanup();
-      reject(new DOMException("Abortado", "AbortError"));
-    };
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-
-    if (signal?.aborted) {
-      cleanup();
-      reject(new DOMException("Abortado", "AbortError"));
-      return;
-    }
-
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    promise.then(
-      (v) => { cleanup(); resolve(v); },
-      (e) => { cleanup(); reject(e); }
-    );
-  });
-}
-
-/** Official OpenAI endpoints reject `max_tokens` for reasoning models (o-series, gpt-5). */
-export function isOfficialOpenAIEndpoint(baseURL: string): boolean {
-  try {
-    return new URL(baseURL).hostname.toLowerCase() === "api.openai.com";
-  } catch {
-    return false;
-  }
-}
-
 // Enough for a large file in one call, even with reasoning on. A higher value only makes a
 // runaway response cost more: 16k tokens already took 4.5 minutes on MiMo.
 const MAX_OUTPUT_TOKENS = 32768;
@@ -240,7 +136,9 @@ export function thinkingParam(reasoning: ReasoningLevel, lowered = false): { thi
  * refuses the value, and the request is repeated with a smaller one.
  */
 export function outputBudget(baseURL: string, model = ""): number {
-  return isDeepSeekEndpoint(baseURL) || isDeepSeekModel(model) ? DEEPSEEK_MAX_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS;
+  if (isDeepSeekEndpoint(baseURL) || isDeepSeekModel(model)) return DEEPSEEK_MAX_OUTPUT_TOKENS;
+  // Catalog models (Claude, Gemini, GPT-5...) have their own documented output ceiling.
+  return maxOutputFor(model) ?? MAX_OUTPUT_TOKENS;
 }
 
 /**
@@ -284,16 +182,35 @@ const SUMMARY_INSTRUCTION = `Resuma a conversa abaixo como contexto para o agent
 Liste caminhos de arquivo e comandos quando aparecerem na conversa. Destaque o que ainda falta fazer.`;
 
 export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<string | undefined> {
-  const { config, messages, signal } = opts;
+  const { messages, signal } = opts;
+  const config = configForRole(opts.config, "compaction");
   if (!messages.length) return undefined;
   try {
-    const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
     const context = contextBudget(config.contextTokens, config.model);
     const summaryTokens = Math.min(4096, Math.max(512, Math.floor(context * 0.2)));
     // Leave room for the instruction, the summary output and a safety margin.
     const inputBudget = Math.max(1000, Math.min(opts.inputBudget ?? 60_000, context - summaryTokens - 1500));
     const bounded = compressHistory(messages, inputBudget, { plan: opts.plan });
     const transcript = buildCompactionTranscript(bounded);
+    const transcriptMessage = `${SUMMARY_INSTRUCTION}\n\n--- INÍCIO DA CONVERSA ---\n${transcript}\n--- FIM DA CONVERSA ---`;
+    const adapter = adapterForConfig(config);
+    if (adapter) {
+      const text = await completeViaAdapter(adapter, {
+        config,
+        model: config.model,
+        system: SUMMARY_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: transcriptMessage }],
+        reasoning: "none",
+        outputLimit: summaryTokens,
+        signal,
+      });
+      if (!text) {
+        void log("warn", "Compactação semântica: o modelo não escreveu resumo; usando a compactação determinística");
+        return undefined;
+      }
+      return text;
+    }
+    const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
     const tokenParam: "max_tokens" | "max_completion_tokens" = isOfficialOpenAIEndpoint(config.baseURL)
       ? "max_completion_tokens"
       : "max_tokens";
@@ -302,7 +219,7 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
         model: config.model,
         messages: [
           { role: "system", content: SUMMARY_SYSTEM_PROMPT },
-          { role: "user", content: `${SUMMARY_INSTRUCTION}\n\n--- INÍCIO DA CONVERSA ---\n${transcript}\n--- FIM DA CONVERSA ---` },
+          { role: "user", content: transcriptMessage },
         ],
         stream: false,
         [tokenParam]: summaryTokens,
@@ -345,89 +262,12 @@ function cachedInputTokens(usage: {
 const GENERIC_RETRY_DELAY_MS = 1000;
 
 /**
- * The chunks of a stream, failing when none arrives for `idleMs`: without this, a provider
- * that stops in the middle of an answer leaves the turn waiting forever.
- */
-export async function* withIdleTimeout<T>(
-  source: AsyncIterable<T>,
-  signal: AbortSignal | undefined,
-  onTimeout: () => void,
-  idleMs = STREAM_IDLE_TIMEOUT_MS
-): AsyncGenerator<T> {
-  const iterator = source[Symbol.asyncIterator]();
-  const message = () => `A API parou de enviar dados por ${Math.round(idleMs / 1000)}s no meio da resposta (stream travado).`;
-  try {
-    while (true) {
-      const next = await withConnectTimeout(iterator.next(), signal, onTimeout, idleMs, message);
-      if (next.done) return;
-      yield next.value;
-    }
-  } finally {
-    // Not awaited: on a stalled stream the provider's iterator may never answer.
-    void iterator.return?.()?.catch?.(() => {});
-  }
-}
-
-/**
  * Xiaomi MiMo sometimes answers a valid request with HTTP 400 and only "Request failed"
  * (the same request works right after). Any 400 that explains itself is a real error.
  */
 function isGenericRejection(err: unknown): boolean {
   const e = err as { status?: number; error?: { message?: string } };
   return e?.status === 400 && /^request failed\.?$/i.test(e.error?.message?.trim() ?? "");
-}
-
-/** Statuses a provider uses for a payload it cannot take: unsupported file, too large, invalid. */
-function isPayloadRejection(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  return status === 400 || status === 413 || status === 415 || status === 422;
-}
-
-/** The token parameter was understood but its value is above what the model accepts. */
-function isOutputLimitRejection(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return isPayloadRejection(err)
-    && /max_(completion_)?tokens/i.test(msg)
-    && /too large|exceed|maximum|less than|at most|range|between/i.test(msg);
-}
-
-function describeApiError(err: unknown): string {
-  const e = err as { status?: number; error?: unknown; message?: string };
-  return `HTTP ${e?.status}: ${JSON.stringify(e?.error ?? e?.message ?? String(err)).slice(0, 500)}`;
-}
-
-/** Rate limit or a provider-side failure: the same request usually works again a moment later. */
-function isTransientFailure(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  return status === 408 || status === 429 || (typeof status === "number" && status >= 500);
-}
-
-/**
- * The provider's own limit on the request size, not the model's: our budget (90K by default) is
- * only an estimate, and a model with a smaller window than it says, or with different token
- * accounting, refuses the request instead of answering it. Compacting harder is the only way out.
- *
- * A bare 413 is not enough: it is also what a provider says about a file that is too large, and
- * that has its own recovery (the media is dropped from the request). The message has to be about
- * the context; without one, the payload case wins.
- */
-export function isContextOverflow(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  const e = err as { error?: { message?: string; code?: string } };
-  const text = `${e?.error?.message ?? ""} ${e?.error?.code ?? ""} ${msg}`;
-  return /context_length|context length|maximum context|context window|prompt is too long|too many tokens|reduce the length|input is too long|exceeds the (model'?s )?(maximum )?context/i.test(text);
-}
-
-/** How long the provider asked us to wait, bounded to what a turn can afford. */
-function retryAfterMs(err: unknown): number | undefined {
-  const headers = (err as { headers?: { get?: (name: string) => string | null } })?.headers;
-  const raw = headers?.get?.("retry-after") ?? undefined;
-  if (!raw) return undefined;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, TRANSIENT_RETRY_MAX_DELAY_MS);
-  const date = Date.parse(raw);
-  if (Number.isFinite(date)) return Math.min(Math.max(date - Date.now(), 0), TRANSIENT_RETRY_MAX_DELAY_MS);
-  return undefined;
 }
 
 /** Null when the arguments are not a JSON object: usually a response cut off mid tool call. */
@@ -472,25 +312,7 @@ const STREAM_DROP_RETRIES = 2;
 /** A rate limit or a provider failure: how many times the same request is sent again. */
 const TRANSIENT_RETRIES = 3;
 const TRANSIENT_RETRY_BASE_DELAY_MS = 1_000;
-const TRANSIENT_RETRY_MAX_DELAY_MS = 30_000;
 const STREAM_DROP_RETRY_DELAY_MS = 1000;
-const CONNECTION_DROP_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET", "ERR_STREAM_PREMATURE_CLOSE"]);
-
-/**
- * A connection lost while the response was coming (Bun: ECONNRESET, "The socket connection was
- * closed unexpectedly"; undici: "terminated"). HTTP errors come with a status and are not this.
- */
-export function isConnectionDrop(err: unknown): boolean {
-  let e = err as { code?: unknown; message?: unknown; status?: unknown; cause?: unknown } | undefined;
-  for (let depth = 0; e && typeof e === "object" && depth < 4; depth++) {
-    if (e.status !== undefined) return false;
-    if (typeof e.code === "string" && CONNECTION_DROP_CODES.has(e.code)) return true;
-    const msg = typeof e.message === "string" ? e.message : "";
-    if (/ECONNRESET|ETIMEDOUT|EPIPE|socket connection was closed|socket hang up|other side closed|^terminated$/i.test(msg)) return true;
-    e = e.cause as typeof e;
-  }
-  return false;
-}
 
 /** Waits `ms`, or less if the turn is cancelled meanwhile. */
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
@@ -508,6 +330,7 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
 
 async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan, getTools, takeSteering } = opts;
+  const provider = providerForConfig(config);
   // Retries are ours (`isTransientFailure`): the SDK's own would multiply them and ignore the
   // `Retry-After` the provider sends.
   const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
@@ -587,11 +410,41 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   }
 
   /**
+   * Non-OpenAI provider stopped at a limit: the summary is written through its adapter, with
+   * no tools, and the turn ends the same way (limit event, then done).
+   */
+  async function* wrapUpAdapter(hit: LimitHit): AsyncGenerator<StreamEvent> {
+    const header = limitHeader(hit);
+    yield* appendText(`${header}\n\n`);
+    const adapter = adapterForConfig(config)!;
+    const compressed = compressHistory(pruneMedia(history), historyBudget, { plan });
+    const summary = await completeViaAdapter(adapter, {
+      config,
+      model: config.model,
+      messages: [...compressed, { role: "user", content: wrapUpPrompt(hit) }],
+      reasoning: "low",
+      outputLimit,
+      signal,
+    });
+    const text = summary ?? "[Não consegui escrever o resumo.]";
+    yield* appendText(text);
+    turn.push({ role: "assistant", content: `${header}\n\n${text}` });
+    history.push({ role: "assistant", content: `${header}\n\n${text}` });
+    const { reason, steps, elapsedMs, detail } = hit;
+    yield { type: "limit", reason, steps, tokens: budget.tokens, elapsedMs, ...(detail ? { detail } : {}) };
+    yield doneEvent(finalContent, finalThinking);
+  }
+
+  /**
    * The last request of a turn stopped at a limit, with nobody to ask: no tools, only a report
    * of what was done and what is left, so whoever called gets something to work with. If it
    * fails, the turn still ends with the note saying where it stopped.
    */
   async function* wrapUp(hit: LimitHit): AsyncGenerator<StreamEvent> {
+    if (provider !== "openai-chat") {
+      yield* wrapUpAdapter(hit);
+      return;
+    }
     const header = limitHeader(hit);
     yield* appendText(`${header}\n\n`);
     const request = buildOpenAIMessages(
@@ -768,13 +621,6 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         return;
       }
     }
-    const buildRequest = () =>
-      buildOpenAIMessages(
-        config,
-        compressHistory(pruneMedia(history), historyBudget, { keepToolCallReasoning: isXiaomiMimo, keepAssistantReasoning, plan }),
-        { echoReasoning }
-      );
-    let working = buildRequest();
     let content = "";
     let thinking = "";
     const pendingCalls: {
@@ -782,15 +628,30 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       name: string;
       args: string;
     }[] = [];
-    let argBuffers = new Map<number, { id?: string; name?: string; args: string }>();
     let finishReason: string | null = null;
+    let thinkingSignature: string | undefined;
+    // Set by the OpenAI-only retry with less thinking (the notice names it).
+    let lowered = false;
+    let argBuffersDebug = "";
+    // What earlier steps wrote: a step requested again starts from here.
+    const stepPriorContent = finalContent;
+    const stepPriorThinking = finalThinking;
+    if (provider === "openai-chat") {
+    const buildRequest = () =>
+      buildOpenAIMessages(
+        config,
+        compressHistory(pruneMedia(history), historyBudget, { keepToolCallReasoning: isXiaomiMimo, keepAssistantReasoning, plan }),
+        { echoReasoning }
+      );
+    let working = buildRequest();
+    let argBuffers = new Map<number, { id?: string; name?: string; args: string }>();
     let toolCallChunkCount = 0;
     // What earlier steps wrote: a step requested again starts from here.
     const contentBefore = finalContent;
     const thinkingBefore = finalThinking;
     let drops = 0;
     // The step spent the whole output limit thinking: it is requested again with less thinking.
-    let lowered = false;
+    lowered = false;
     const thinkingField = () =>
       sendThinking ? thinkingParam(reasoning, lowered) : {};
     const canLowerReasoning = () =>
@@ -1017,6 +878,52 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     for (const [, buf] of argBuffers) {
       if (buf.name) pendingCalls.push({ id: buf.id ?? `call_${Math.random().toString(36).slice(2)}`, name: buf.name, args: buf.args });
     }
+    argBuffersDebug = JSON.stringify(Object.fromEntries(argBuffers));
+    } else {
+      // Fetch-based adapters (Anthropic, Gemini, OpenAI Responses): the adapter owns the wire
+      // format, retries and streaming; the outer loop here owns compaction, budgets and tools.
+      const adapter = adapterForConfig(config)!;
+      const offered = getTools ? getTools() : tools;
+      let overflowRetries = 0;
+      for (;;) {
+        try {
+          const compressed = compressHistory(pruneMedia(history), historyBudget, { keepToolCallReasoning: isXiaomiMimo, keepAssistantReasoning, plan });
+          const result = yield* adapter.streamStep({
+            config,
+            model: config.model,
+            messages: compressed,
+            tools: offered,
+            reasoning,
+            outputLimit,
+            signal,
+            priorContent: stepPriorContent,
+            priorThinking: stepPriorThinking,
+            onUsage: (promptTokens, completionTokens, cachedTokens) => budget.addUsage(promptTokens, completionTokens, cachedTokens),
+          });
+          content = result.content;
+          thinking = result.thinking;
+          pendingCalls.push(...result.toolCalls);
+          finishReason = result.finishReason;
+          thinkingSignature = result.thinkingSignature;
+          break;
+        } catch (err) {
+          if (err instanceof ContextOverflowError && overflowRetries < MAX_CONTEXT_OVERFLOW_RETRIES) {
+            overflowRetries++;
+            const next = Math.max(MIN_HISTORY_TOKENS, Math.floor(historyBudget * CONTEXT_OVERFLOW_SHRINK));
+            if (next >= historyBudget) throw err;
+            historyBudget = next;
+            void log("warn", `Provedor recusou o tamanho do pedido; reduzindo o histórico para ${next} tokens e repetindo: ${describeApiError(err)}`);
+            yield {
+              type: "retry",
+              message: `⚠️ o pedido passou do contexto do modelo; compactando o histórico e repetindo (${overflowRetries}/${MAX_CONTEXT_OVERFLOW_RETRIES})...`,
+            };
+            continue;
+          }
+          throw err;
+        }
+      }
+      void log("info", `LLM step ${step}: finish_reason=${finishReason}, provedor=${adapter.id}`);
+    }
 
     finalContent += content;
     finalThinking += thinking;
@@ -1045,7 +952,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       }
       if (finishReason === "tool_calls") {
         // O modelo sinalizou tool_calls mas nenhum foi parseado — log para diagnóstico
-        void log("warn", `LLM step ${step}: finish_reason=tool_calls mas 0 calls parseados. argBuffers raw: ${JSON.stringify(Object.fromEntries(argBuffers))}`);
+        void log("warn", `LLM step ${step}: finish_reason=tool_calls mas 0 calls parseados. argBuffers raw: ${argBuffersDebug}`);
       }
       if (finishReason === "length" && !content && thinking) {
         // The thinking stays out of the history: it led to nothing.
@@ -1095,8 +1002,10 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         function: { name: c.name, arguments: parseToolArgs(c.args) ? c.args : "{}" },
       })),
       // MiMo and DeepSeek require reasoning_content on the assistant message preceding tool
-      // results: their API refuses the next request without it.
-      ...(storeToolCallReasoning ? { reasoning: thinking } : {}),
+      // results: their API refuses the next request without it. Anthropic needs the thinking
+      // block with its signature on the assistant tool_use message of the next request.
+      ...(storeToolCallReasoning || thinkingSignature ? { reasoning: thinking } : {}),
+      ...(thinkingSignature ? { thinkingSignature } : {}),
     };
     const stepMessages: ChatMessage[] = [];
     const record = (message: ChatMessage) => {

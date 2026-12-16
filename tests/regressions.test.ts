@@ -2093,7 +2093,9 @@ describe("DeepSeek support", () => {
 
   test("the window and the output limit follow a DeepSeek model", () => {
     expect(contextBudget(undefined, "deepseek-v4.1-flash")).toBe(800_000);
-    expect(contextBudget(undefined, "gpt-5.5")).toBe(90_000);
+    // Catalog models use 80% of their documented window (gpt-5: 400K); unknown ones keep 90K.
+    expect(contextBudget(undefined, "gpt-5.5")).toBe(320_000);
+    expect(contextBudget(undefined, "modelo-desconhecido")).toBe(90_000);
     // The 800K is for the 1M-window models (the V4 family and its `flash` name).
     expect(contextBudget(undefined, "deepseek-flash")).toBe(800_000);
     expect(contextBudget(undefined, "deepseek-ai/DeepSeek-V4-Pro")).toBe(800_000);

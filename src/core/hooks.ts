@@ -120,6 +120,20 @@ function capEnv(value: string): string {
 }
 
 /**
+ * Why a hook blocked the action, or undefined when it allows it. A hook blocks by exiting with
+ * a non-zero status (its stdout/stderr is the reason shown to the model) or by printing a line
+ * starting with `block:` / `bloquear:` (exit 0, custom reason). `preTool` and `onCommand`
+ * consult this before the tool runs.
+ */
+export function hookBlockReason(result: HookResult | undefined): string | undefined {
+  if (!result?.executed) return undefined;
+  const output = (result.output ?? "").trim();
+  if (result.error) return output || result.error;
+  const match = /^\s*(?:block|bloquear)\s*:\s*(.+)$/im.exec(result.output ?? "");
+  return match?.[1]?.trim() || undefined;
+}
+
+/**
  * Runs a configured hook shell command for a given event. `signal` is the turn's: cancelling
  * it stops the hook too.
  */

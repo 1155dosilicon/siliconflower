@@ -1,4 +1,6 @@
-import type { McpTool, Mode } from "./types.js";
+import { isAbsolute, relative, resolve } from "node:path";
+import type { McpTool, Mode, PermissionRules } from "./types.js";
+import { globToRegex } from "./glob-util.js";
 
 const PLAN_READ_ONLY_TOOLS = new Set([
   "read_file",
@@ -87,4 +89,141 @@ export function isConcurrencySafeTool(
   if (tool.server === "builtin") return BUILTIN_CONCURRENCY_SAFE.has(tool.name);
   if (tool.server === "skill") return true;
   return isReadOnlyMcpTool(tool);
+}
+
+export type PermissionDecision = "allow" | "ask" | "deny";
+
+/** What a permission rule is evaluated against. */
+export interface PermissionRequest {
+  toolName: string;
+  args: Record<string, unknown>;
+  cwd?: string;
+  mcpTool?: Pick<McpTool, "server" | "name" | "originalName" | "annotations">;
+  /** Builtin marked destructive (e.g. delete_path). */
+  destructive?: boolean;
+}
+
+export interface PermissionEvaluation {
+  decision: PermissionDecision;
+  /** Rule that decided; absent when the default decided. */
+  rule?: string;
+  /** True when no rule matched and the smart default decided. */
+  defaulted: boolean;
+}
+
+/** Glob for names and shell commands: `*` crosses `/` too (a command has paths in it). */
+function wildcardRegex(pattern: string): RegExp {
+  let re = "";
+  for (const ch of pattern) {
+    if (ch === "*") re += ".*";
+    else if (ch === "?") re += ".";
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`, "i");
+}
+
+function matchesWildcard(pattern: string, value: string): boolean {
+  if (pattern === "=") return value === "";
+  if (pattern.startsWith("=")) return value === pattern.slice(1);
+  return wildcardRegex(pattern).test(value);
+}
+
+function pathCandidates(value: string, cwd: string): { abs: string; rel: string } {
+  const abs = isAbsolute(value) ? resolve(value) : resolve(cwd, value);
+  const rel = relative(cwd, abs).replace(/\\/g, "/");
+  return { abs: abs.replace(/\\/g, "/"), rel };
+}
+
+function matchesPath(pattern: string, value: string, cwd: string): boolean {
+  const { abs, rel } = pathCandidates(value, cwd);
+  if (pattern.startsWith("=")) return pattern.slice(1) === abs || pattern.slice(1) === rel;
+  const re = globToRegex(pattern.replace(/\\/g, "/"));
+  return re.test(pattern.startsWith("/") ? abs : rel);
+}
+
+function pathArguments(args: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const key of ["path", "destination", "source"]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) out.push(value);
+  }
+  return out;
+}
+
+/** Whether `rule` applies to the request, by tool, MCP server/tool, command or path. */
+function ruleMatches(rule: string, req: PermissionRequest): boolean {
+  const cwd = req.cwd ?? process.cwd();
+  if (rule === "*" || rule === "all") return true;
+  if (rule.startsWith("mcp:")) {
+    if (!req.mcpTool) return false;
+    const rest = rule.slice(4);
+    const slash = rest.indexOf("/");
+    const serverPattern = slash === -1 ? rest : rest.slice(0, slash);
+    const toolPattern = slash === -1 ? "*" : rest.slice(slash + 1);
+    if (!matchesWildcard(serverPattern || "*", req.mcpTool.server)) return false;
+    const names = [req.toolName, req.mcpTool.name, req.mcpTool.originalName].filter((n): n is string => Boolean(n));
+    return names.some((name) => matchesWildcard(toolPattern || "*", name));
+  }
+  if (rule.startsWith("command:") || rule.startsWith("shell:")) {
+    if (req.toolName !== "execute_command") return false;
+    const pattern = rule.replace(/^(command|shell):/, "");
+    const command = typeof req.args.command === "string" ? req.args.command.trim() : "";
+    return matchesWildcard(pattern, command);
+  }
+  if (rule.startsWith("path:")) {
+    const pattern = rule.slice(5);
+    return pathArguments(req.args).some((value) => matchesPath(pattern, value, cwd));
+  }
+  const toolPattern = rule.startsWith("tool:") ? rule.slice(5) : rule;
+  const names = [req.toolName, req.mcpTool?.originalName, req.mcpTool?.name].filter((n): n is string => Boolean(n));
+  return names.some((name) => matchesWildcard(toolPattern, name));
+}
+
+/**
+ * Smart default when no rule matches: destructive tools (builtin `destructive` or MCP
+ * `destructiveHint`) ask; read-only and ordinary tools run. MCP tools marked `readOnlyHint`
+ * are always allowed by default; an unannotated MCP tool is not destructive by declaration.
+ */
+export function defaultPermission(req: PermissionRequest): PermissionDecision {
+  if (req.mcpTool) {
+    const annotations = req.mcpTool.annotations;
+    if (annotations?.destructiveHint === true) return "ask";
+    return "allow";
+  }
+  return req.destructive ? "ask" : "allow";
+}
+
+/**
+ * Evaluates allow/ask/deny rules for a tool call. Precedence: `deny` (never runs), then `allow`
+ * (explicitly permitted, even if a broader `ask` rule also matches), then `ask`. Rules match:
+ * - tool name globs (`edit_file`, `mcp_*`), or `tool:<glob>`;
+ * - `mcp:<servidor>/<ferramenta>` (either side may be `*` or omitted);
+ * - `command:<glob>` / `shell:<glob>` against `execute_command` (prefix `=` for exact text);
+ * - `path:<glob>` against file arguments (relative to cwd; absolute when starting with `/`).
+ */
+export function evaluateToolPermission(rules: PermissionRules | undefined, req: PermissionRequest): PermissionEvaluation {
+  for (const [decision, list] of [
+    ["deny", rules?.deny],
+    ["allow", rules?.allow],
+    ["ask", rules?.ask],
+  ] as const) {
+    for (const rule of list ?? []) {
+      if (ruleMatches(rule, req)) return { decision, rule, defaulted: false };
+    }
+  }
+  return { decision: defaultPermission(req), defaulted: true };
+}
+
+/** Identity of one permission decision as the model asked it, for the session cache. */
+export function permissionRequestKey(req: PermissionRequest): string {
+  if (req.mcpTool) return `mcp:${req.mcpTool.server}:${req.mcpTool.originalName ?? req.mcpTool.name}`;
+  if (req.toolName === "execute_command") return `command:${String(req.args.command ?? "")}`;
+  const target = req.args.path ?? req.args.destination ?? req.args.source ?? "";
+  return `${req.toolName}:${String(target)}`;
+}
+
+/** Rule saved when the user answers "Projeto": exact command for shell, tool name otherwise. */
+export function rememberedPermissionRule(req: PermissionRequest): string {
+  if (req.toolName === "execute_command") return `command:=${String(req.args.command ?? "").trim()}`;
+  return req.toolName;
 }

@@ -15,20 +15,9 @@
 | 0 + 1 | ✅ mergeada na `main` | `feat/cli-rollback` (apagada) | #1 |
 | 2 | ✅ mergeada na `main` | `feat/mcp-fase-2` (apagada) | #3 (#2 foi fechado: base errada) |
 | 3 | ✅ mergeada na `main` | `feat/motor-fase-3` (apagada) | #4 |
-| 4 | 🔄 em revisão | `feat/codigo-fase-4` | #5 |
-| 5 | 🔄 rascunho, empilhada sobre a Fase 4 | `feat/codigo-fase-5` | #7 (rascunho, base `feat/codigo-fase-4`) |
+| 4 | ✅ mergeada na `main` | `feat/codigo-fase-4` (apagada) | #5 |
+| 5 | 🔄 em revisão | `feat/codigo-fase-5` | #7 |
 | 6 | ⏳ não iniciada | — | — |
-
-> [!IMPORTANT]
-> **Fase 5 empilhada.** Os PRs entram com *squash*, então depois que o #5 for mergeado o commit da Fase 4 continua no histórico da `feat/codigo-fase-5`. Rebase antes de seguir:
->
-> ```bash
-> git fetch origin
-> git rebase --onto origin/main feat/codigo-fase-4 feat/codigo-fase-5
-> git push --force-with-lease
-> gh pr edit 7 --base main   # se o GitHub não trocar a base sozinho
-> git branch -D feat/codigo-fase-4
-> ```
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -116,25 +105,25 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 
 ---
 
-## Fase 4 — Inteligência de Código: LSP, Diagnósticos Pós-Edição, `ripgrep` e Skills `SKILL.md` (PR #5 aberto — branch `feat/codigo-fase-4`)
+## Fase 4 — Inteligência de Código: LSP, Diagnósticos Pós-Edição, `ripgrep` e Skills `SKILL.md` (mergeada no PR #5)
 
-- [ ] **Feedback automático de diagnósticos pós-edição** (`src/services/diagnostics.ts`, `src/tools.ts`):
+- [x] **Feedback automático de diagnósticos pós-edição** (`src/services/diagnostics.ts`, `src/tools.ts`):
   - após `edit_file`/`write_file`/`apply_patch`, consultar rapidamente (timeout 3–5 s) `lsp_diagnostics` do MCP conectado (ex.: `anvil-unix` para Rust/C/C++) **ou** o cliente LSP nativo, anexando erros novos diretamente na resposta da edição.
-- [ ] **Cliente LSP nativo multi-linguagem** (`src/services/lsp.ts`):
+- [x] **Cliente LSP nativo multi-linguagem** (`src/services/lsp.ts`):
   - lazy spawn sob demanda (`typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright`, `gopls`) com `didOpen`/`didChange`/`didSave`;
   - desativa automaticamente para linguagens já cobertas por um servidor MCP conectado (sem duplicar `clangd`/`rust-analyzer`).
-- [ ] **`grep_content` com `ripgrep` (`rg`) + `.gitignore`** (`src/grep.ts`):
+- [x] **`grep_content` com `ripgrep` (`rg`) + `.gitignore`** (`src/grep.ts`):
   - usar `rg --json` quando instalado, respeitando `.gitignore`, com fallback em JS (também respeitando `.gitignore`), adicionando `contextLines`, `caseSensitive` e `filesOnly`.
-- [ ] **Edição segura + mini-diff unificado + C/C++ no `repomap`** (`src/services/smart-edit.ts`, `src/tools.ts`, `src/services/repomap.ts`):
+- [x] **Edição segura + mini-diff unificado + C/C++ no `repomap`** (`src/services/smart-edit.ts`, `src/tools.ts`, `src/services/repomap.ts`):
   - verificar se o arquivo foi modificado externamente desde a última leitura (`mtime`/hash);
   - retornar diff unificado compacto na resposta de `edit_file`/`apply_patch` (renderizado com cores verde/vermelho na CLI);
   - adicionar `.c/.h/.cc/.cpp/.hpp` no `repomap.ts`.
-- [ ] **Skills no padrão moderno (`<nome>/SKILL.md` + YAML frontmatter + escopo projeto)** (`src/skills.ts`):
+- [x] **Skills no padrão moderno (`<nome>/SKILL.md` + YAML frontmatter + escopo projeto)** (`src/skills.ts`):
   - ler `~/.siliconflower/skills/*.md` (retrocompatível), `~/.siliconflower/skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md`, expondo `name` + `description` no índice do prompt.
 
 ---
 
-## Fase 5 — Multi-Provider Real, Permissões Granulares e Snapshots `/undo` (PR #7 em rascunho — branch `feat/codigo-fase-5`, empilhada sobre a Fase 4)
+## Fase 5 — Multi-Provider Real, Permissões Granulares e Snapshots `/undo` (PR #7 em revisão — branch `feat/codigo-fase-5`, base `main`)
 
 - [ ] **Adapters de Provedor + Catálogo de Modelos** (`src/providers/`, `src/llm.ts`, `src/config.ts`):
   - `openai-chat`, `openai-responses`, `anthropic-messages` (com `cache_control` explícito), `google-gemini`;

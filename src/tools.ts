@@ -20,7 +20,7 @@ import { saveMemory, recallMemories, forgetMemory } from "./services/memory.js";
 import { loadMedia } from "./services/media.js";
 import { isXiaomiMimoEndpoint } from "./reasoning.js";
 import { enterWorktree, exitWorktree, listWorktrees } from "./services/worktree.js";
-import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile } from "./core/hooks.js";
+import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile, hookBlockReason } from "./core/hooks.js";
 import { processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
 import { getShellLabel } from "./platform.js";
@@ -1285,7 +1285,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       // config.json first, then hooks.json (workspace -> global; never one inside the
       // repository, see core/hooks.ts).
       const hooks = await resolveHooks(ctx?.config?.hooks, baseCwd);
-      if (hooks) await runHook("onCommand", hooks, { command: cmd, cwd: workDir }, ctx?.signal);
+      if (hooks) {
+        const hook = await runHook("onCommand", hooks, { command: cmd, cwd: workDir }, ctx?.signal);
+        const blocked = hookBlockReason(hook);
+        if (blocked) return { result: `[BLOQUEADO PELO HOOK onCommand] ${blocked}`, isError: true };
+      }
       // Cancelled while the hook ran: a background command would otherwise still start.
       if (ctx?.signal?.aborted) return cancelled("Execução do comando");
 
@@ -1355,7 +1359,9 @@ export async function runBuiltin(
 
   // Pre-tool hook
   if (hooks) {
-    await runHook("preTool", hooks, hookCtx, turnSignal);
+    const preHook = await runHook("preTool", hooks, hookCtx, turnSignal);
+    const blocked = hookBlockReason(preHook);
+    if (blocked) return { result: `[BLOQUEADO PELO HOOK preTool] ${blocked}`, isError: true };
     // Cancelled during the hook: the tool must not run after it (a write would still happen).
     if (turnSignal?.aborted) return cancelled(`Execução de ${name}`);
   }

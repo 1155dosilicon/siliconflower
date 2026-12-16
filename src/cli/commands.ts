@@ -3,10 +3,11 @@ import { formatTokenCount } from "../context.js";
 import { tailLogs } from "../logger.js";
 import { MODES, type Mode } from "../modes.js";
 import { reasoningLabel, reasoningOptions } from "../reasoning.js";
+import { catalogSummary } from "../providers/catalog.js";
 import type { AgentSession } from "../session.js";
 import { loadSkills } from "../skills.js";
 import { REASONING_LEVELS, type ReasoningLevel } from "../types.js";
-import { createStyler, type Styler } from "./ansi.js";
+import { createStyler, formatUnifiedDiff, type Styler } from "./ansi.js";
 
 export interface SlashCommandContext {
   session: AgentSession;
@@ -116,9 +117,12 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         [
           s.bold(s.blue("Comandos disponíveis:")),
           `  ${s.cyan("/mode")} [prog|sistema|plano]   alterna o modo (atalho: ${s.yellow("Shift+Tab")})`,
+          `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
           `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
           `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
+          `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
+          `  ${s.cyan("/diff")}                         mostra o diff acumulado desta sessão`,
           `  ${s.cyan("/conversations")}                lista conversas salvas do projeto`,
           `  ${s.cyan("/resume")} <n|id>                reabre uma conversa salva`,
           `  ${s.cyan("/mcp")}                          status dos servidores MCP e ferramentas`,
@@ -134,6 +138,31 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         ].join("\n")
       );
       return "handled";
+
+    case "/model": {
+      if (!arg) {
+        const current = session.getState().model;
+        const profiles = session.config.modelProfiles ?? {};
+        write(`${s.gray("Modelo atual:")} ${s.bold(current)}\n`);
+        if (profiles.main || profiles.subagent || profiles.compaction) {
+          write(`${s.blue("Perfis:")}\n`);
+          for (const role of ["main", "subagent", "compaction"] as const) {
+            const model = session.modelFor(role);
+            write(`  ${s.cyan(role.padEnd(11))} ${model}${profiles[role] ? s.gray(" (perfil)") : s.gray(" (herda o principal)")}\n`);
+          }
+        }
+        write(`${s.gray("Catálogo: ")}${catalogSummary().map((m) => m.id).join(", ")}\n`);
+        write(s.gray("Use /model <id> para trocar o modelo principal."));
+        write("\n");
+        return "handled";
+      }
+      if (session.setModel(arg)) {
+        write(s.green(`Modelo atual: ${session.getState().model}\n`));
+      } else {
+        write(s.red("Não foi possível trocar o modelo agora (turno em andamento ou id vazio).\n"));
+      }
+      return "handled";
+    }
 
     case "/mode": {
       if (!arg) {
@@ -186,6 +215,25 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         )
       );
       if (res.detail) write(s.gray(`${res.detail}\n`));
+      return "handled";
+    }
+
+    case "/undo": {
+      const res = await session.undoLastTurn();
+      if (!res.ok) write(s.yellow(`${res.detail}\n`));
+      else write(s.green(`Último turno desfeito. ${res.detail}\n`));
+      return "handled";
+    }
+
+    case "/diff": {
+      const res = await session.diffSession();
+      if (!res.ok) {
+        write(s.yellow(`${res.detail ?? "Não foi possível calcular o diff."}\n`));
+      } else if (!res.diff?.trim()) {
+        write(s.gray("Sem alterações acumuladas nesta sessão.\n"));
+      } else {
+        write(`${formatUnifiedDiff(res.diff, s, "")}\n`);
+      }
       return "handled";
     }
 

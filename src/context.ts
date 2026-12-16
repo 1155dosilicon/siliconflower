@@ -5,6 +5,7 @@ import type { ChatMessage, TodoItem } from "./types.js";
 import { log } from "./logger.js";
 import { isToolMediaMessage } from "./services/media.js";
 import { isDeepSeekWideWindow } from "./reasoning.js";
+import { contextWindowFor } from "./providers/catalog.js";
 
 function outputDir(): string {
   return join(getGlobalDataDir(), "outputs");
@@ -85,14 +86,24 @@ export function needsSemanticCompaction(messages: ChatMessage[], historyBudget: 
   return historyBudget > 0 && estimateMessagesTokens(messages) >= historyBudget * SEMANTIC_COMPACTION_THRESHOLD;
 }
 
+/**
+ * Default budget when `contextTokens` is absent: 80% of the model's catalog window, so a
+ * 200K Claude or a 1M Gemini no longer compacts at the old fixed 90K. Unknown models (and the
+ * older DeepSeek models hosted on gateways, whose window is not the V4 one) keep 90K.
+ */
+export function defaultContextBudget(model = ""): number {
+  if (isDeepSeekWideWindow(model)) return DEEPSEEK_CONTEXT_TOKEN_BUDGET;
+  const window = contextWindowFor(model);
+  if (window) return Math.min(MAX_CONTEXT_TOKENS, Math.max(MIN_CONTEXT_TOKENS, Math.floor(window * 0.8)));
+  return CONTEXT_TOKEN_BUDGET;
+}
+
 /** `contextTokens` of config.json, bounded; the default when absent or not a number. */
 export function contextBudget(value: unknown, model = ""): number {
   const n = Number(value);
   return value !== undefined && value !== null && Number.isFinite(n)
     ? Math.min(MAX_CONTEXT_TOKENS, Math.max(MIN_CONTEXT_TOKENS, Math.floor(n)))
-    : isDeepSeekWideWindow(model)
-      ? DEEPSEEK_CONTEXT_TOKEN_BUDGET
-      : CONTEXT_TOKEN_BUDGET;
+    : defaultContextBudget(model);
 }
 /**
  * Estimates token count for text.

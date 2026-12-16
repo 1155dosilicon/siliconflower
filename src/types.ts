@@ -2,6 +2,24 @@ export type ReasoningLevel = "none" | "low" | "medium" | "high" | "max" | "ultra
 export type Mode = "programação" | "sistema" | "plano";
 import type { TokenWeights } from "./turn-limits.js";
 
+/** Wire protocol used to talk to the provider. */
+export type ProviderId = "openai-chat" | "openai-responses" | "anthropic-messages" | "google-gemini";
+export const PROVIDER_IDS: ProviderId[] = ["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"];
+
+/** Model used by each role: the main loop, subagents and semantic compaction. */
+export interface ModelProfiles {
+  main?: string;
+  subagent?: string;
+  compaction?: string;
+}
+
+/** Permission rules (allow/ask/deny) matched by tool, shell command, path or MCP server. */
+export interface PermissionRules {
+  allow?: string[];
+  ask?: string[];
+  deny?: string[];
+}
+
 export type McpTransport = "stdio" | "http" | "sse";
 
 /** Basic OAuth for remote MCP servers: a static token or the client-credentials grant. */
@@ -49,6 +67,12 @@ export interface AppConfig {
   baseURL: string;
   apiKey: string;
   model: string;
+  /** Wire protocol; inferred from the baseURL/model when absent. */
+  provider?: ProviderId;
+  /** Per-role model overrides (`main`, `subagent`, `compaction`). */
+  modelProfiles?: ModelProfiles;
+  /** Granular tool permissions (`allow`/`ask`/`deny`). */
+  permissions?: PermissionRules;
   reasoning: ReasoningLevel;
   mode?: Mode;
   system?: string;
@@ -95,6 +119,8 @@ export interface ChatMessage {
   role: "user" | "assistant" | "tool";
   content: string;
   reasoning?: string;
+  /** Anthropic thinking signature, sent back with the thinking block of a tool-loop turn. */
+  thinkingSignature?: string;
   toolName?: string;
   toolCallId?: string;
   toolCalls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];
