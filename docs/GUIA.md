@@ -74,6 +74,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
 | Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`) e `/hooks` (hooks efetivos por evento, origem e quais podem bloquear) |
+| Tarefas em background | `/tasks` (lista comandos e subagentes com id, tipo, status, tempo e descrição), `/tasks <id>` (detalhe com cwd e últimas linhas de saída) e `/tasks stop <id\|all>` (encerra a árvore de processos) |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
 
 **Modos:** `programação` e `sistema` mudam o foco do prompt e não restringem ferramentas. `plano` é somente leitura: bloqueia edições, comandos e subagentes; ferramentas MCP só entram quando o servidor as marca com `annotations.readOnlyHint: true`.
@@ -209,7 +210,7 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 - **Acabamento do terminal:** enquanto uma ferramenta roda, `execute_command` mostra as últimas linhas da saída abaixo do cartão (sem na CLI fora de TTY) e servidores MCP enviam `notifications/progress` para a mesma área; ao terminar, a área é apagada e só o cartão/resultado fica no scroll.
 - **Projeto:** uma pasta com `SILICONFLOWER.md` ou `AGENTS.md` vira projeto; o arquivo traz suas instruções e liga a memória do projeto, guardada fora do repositório. `siliconflower init` cria o `SILICONFLOWER.md` na pasta atual. Sem esse arquivo na pasta ou acima dela, a memória de projeto fica desligada.
 - **Git worktrees:** ficam em `<repo>/.worktrees/<branch>`, sem mexer na sua área de trabalho. `run_task` aceita `cwd` (por exemplo, o caminho do worktree) para o subagente trabalhar isolado de verdade.
-- **Tarefas em background:** quando um comando ou subagente em background termina sozinho, o agente é avisado automaticamente para continuar o trabalho (na CLI, o aviso vira um novo turno; com o turno em andamento, entra no próximo passo).
+- **Tarefas em background:** quando um comando ou subagente em background termina sozinho, o agente é avisado automaticamente para continuar o trabalho (na CLI, o aviso vira um novo turno; com o turno em andamento, entra no próximo passo). Na CLI, `/tasks` lista as tarefas e sessões de subagente da sessão (id, tipo, status, tempo decorrido e comando/descrição), `/tasks <id>` mostra o detalhe (comando, cwd, descrição e últimas linhas de saída disponíveis) e `/tasks stop <id>` ou `/tasks stop all` encerra pelos mesmos caminhos de `manage_background_task` (`BackgroundTasks.kill`/`killAll`, com a árvore de processos inteira via `src/shell.ts`), sem interferir no aviso automático de tarefa concluída.
 
 ### Provedores
 

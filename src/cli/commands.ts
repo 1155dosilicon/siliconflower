@@ -27,6 +27,7 @@ export const SLASH_COMMANDS: { name: string; hint: string }[] = [
   { name: "/agent", hint: "lista ou troca o agente customizado" },
   { name: "/permissions", hint: "regras efetivas (allow|ask|deny|remove|reset)" },
   { name: "/hooks", hint: "hooks efetivos por evento e origem" },
+  { name: "/tasks", hint: "tarefas em background e subagentes (detalhe, stop)" },
   { name: "/new", hint: "nova conversa" },
   { name: "/compact", hint: "compacta o histórico" },
   { name: "/undo", hint: "desfaz o último turno" },
@@ -91,6 +92,92 @@ function parseReasoning(raw: string): ReasoningLevel | undefined {
   return (REASONING_LEVELS as readonly string[]).includes(lower) ? (lower as ReasoningLevel) : undefined;
 }
 
+interface TaskRow {
+  id: string;
+  type: "command" | "subagent";
+  status: "running" | "completed" | "failed" | "killed" | "idle";
+  description: string;
+  command?: string;
+  cwd?: string;
+  role?: string;
+  startedAt: string;
+  completedAt?: string;
+  result?: string;
+}
+
+const TASK_STATUS_LABEL: Record<TaskRow["status"], string> = {
+  running: "rodando",
+  completed: "concluída",
+  failed: "falhou",
+  killed: "encerrada",
+  idle: "ociosa",
+};
+
+/** Background tasks of the session plus subagent sessions that are not in that registry. */
+function taskRows(session: AgentSession): TaskRow[] {
+  const background = session.context.backgroundTasks.list();
+  const rows: TaskRow[] = background.map((task) => ({
+    id: task.id,
+    type: task.type,
+    status: task.status,
+    description: task.description,
+    ...(task.command ? { command: task.command } : {}),
+    ...(task.cwd ? { cwd: task.cwd } : {}),
+    ...(task.role ? { role: task.role } : {}),
+    startedAt: task.startedAt,
+    ...(task.completedAt ? { completedAt: task.completedAt } : {}),
+    ...(task.result ? { result: task.result } : {}),
+  }));
+  const known = new Set(rows.map((row) => row.id));
+  for (const sub of session.context.subagents.list()) {
+    if (known.has(sub.id)) continue;
+    const last = [...sub.history].reverse().find((message) => message.role === "assistant" && message.content.trim());
+    rows.push({
+      id: sub.id,
+      type: "subagent",
+      status: sub.running ? "running" : "idle",
+      description: sub.description,
+      ...(sub.cwd ? { cwd: sub.cwd } : {}),
+      role: sub.role,
+      startedAt: sub.createdAt,
+      ...(last?.content ? { result: last.content } : {}),
+    });
+  }
+  return rows;
+}
+
+function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m ${total % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+function taskElapsed(row: TaskRow, now: number): string {
+  const start = Date.parse(row.startedAt);
+  if (!Number.isFinite(start)) return "—";
+  const end = row.completedAt ? Date.parse(row.completedAt) : row.status === "running" ? now : NaN;
+  return Number.isFinite(end) ? formatElapsed(end - start) : "—";
+}
+
+function taskStatusLabel(status: TaskRow["status"]): string {
+  return TASK_STATUS_LABEL[status] ?? status;
+}
+
+/** Last lines of a task's output, with control sequences removed and lines clipped. */
+function taskOutputTail(text: string, maxLines = 8, maxWidth = 200): string[] {
+  const clean = text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
+  const lines = clean.split("\n").map((line) => (line.length > maxWidth ? `${line.slice(0, maxWidth - 1)}…` : line));
+  while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
+  return lines.slice(-maxLines);
+}
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
 export async function handleSlashCommand(raw: string, ctx: SlashCommandContext): Promise<SlashResult> {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("/")) return "not_command";
@@ -149,6 +236,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
           `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset]  regras de permissão efetivas e ajustes`,
           `  ${s.cyan("/hooks")}                        hooks efetivos por evento e origem`,
+          `  ${s.cyan("/tasks")} [id | stop <id|all>]   tarefas em background e subagentes da sessão`,
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
           `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
           `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
@@ -306,6 +394,82 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         );
       }
       write(s.gray("Origens: config.json (prioridade) > hooks.json do workspace/global. preTool e onCommand podem bloquear.\n"));
+      return "handled";
+    }
+
+    case "/tasks": {
+      const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(arg);
+      const first = match ? match[1]! : "";
+      const second = (match?.[2] ?? "").trim();
+      const rows = taskRows(session);
+
+      if (!first) {
+        if (!rows.length) {
+          write(s.gray("Nenhuma tarefa em background nem sessão de subagente nesta sessão.\n"));
+          return "handled";
+        }
+        const now = Date.now();
+        write(`${s.bold(s.blue("Tarefas e subagentes da sessão:"))}\n`);
+        for (const row of rows) {
+          const mark =
+            row.status === "running"
+              ? s.yellow("▶")
+              : row.status === "failed"
+                ? s.red("✗")
+                : row.status === "completed"
+                  ? s.green("✓")
+                  : s.gray("○");
+          write(
+            `  ${mark} ${s.cyan(row.id)} ${s.gray(`${row.type} · ${taskStatusLabel(row.status)} · ${taskElapsed(row, now)}`)} — ${oneLine(row.description, 100)}\n`
+          );
+        }
+        write(s.gray("Use /tasks <id> para detalhes ou /tasks stop <id|all> para encerrar.\n"));
+        return "handled";
+      }
+
+      if (first.toLowerCase() === "stop") {
+        if (!second) {
+          write(s.red("Informe o que parar: /tasks stop <id|all>.\n"));
+          return "handled";
+        }
+        if (second.toLowerCase() === "all") {
+          const running = rows.filter((row) => row.status === "running").length;
+          await session.context.backgroundTasks.killAll();
+          write(s.green(running ? `${running} tarefa(s) em background encerrada(s).` : "Nenhuma tarefa em background rodando.") + "\n");
+          return "handled";
+        }
+        const target = rows.find((row) => row.id === second);
+        if (!target) {
+          write(s.red(`Tarefa "${second}" não encontrada. Use /tasks para listar.\n`));
+          return "handled";
+        }
+        if (!session.context.backgroundTasks.get(second)) {
+          write(s.yellow(`A sessão de subagente "${second}" não é uma tarefa em background; não há processo para encerrar.\n`));
+          return "handled";
+        }
+        const res = session.context.backgroundTasks.kill(second);
+        write(`${res.success ? s.green(res.message) : s.yellow(res.message)}\n`);
+        return "handled";
+      }
+
+      const row = rows.find((item) => item.id === first);
+      if (!row) {
+        write(s.red(`Tarefa "${first}" não encontrada. Use /tasks para listar.\n`));
+        return "handled";
+      }
+      write(`${s.bold(row.id)} ${s.gray(`(${row.type} · ${taskStatusLabel(row.status)} · ${taskElapsed(row, Date.now())})`)}\n`);
+      if (row.role) write(`  ${s.blue("papel:")} ${row.role}\n`);
+      write(`  ${s.blue("descrição:")} ${row.description}\n`);
+      if (row.command) write(`  ${s.blue("comando:")} ${row.command}\n`);
+      if (row.cwd) write(`  ${s.blue("cwd:")} ${row.cwd}\n`);
+      if (row.completedAt) write(`  ${s.blue("terminou:")} ${row.completedAt}\n`);
+      if (row.result) {
+        const lines = taskOutputTail(row.result);
+        write(`  ${s.blue("últimas linhas de saída disponíveis:")}\n`);
+        for (const line of lines) write(`    ${s.gray(line)}\n`);
+      } else {
+        write(`  ${s.gray("sem saída disponível ainda")}\n`);
+      }
       return "handled";
     }
 

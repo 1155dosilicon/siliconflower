@@ -10,6 +10,8 @@ export interface BackgroundTaskRecord {
   type: BackgroundTaskType;
   description: string;
   command?: string;
+  /** Working directory the command/subagent runs in. */
+  cwd?: string;
   role?: string;
   status: BackgroundTaskStatus;
   result?: string;
@@ -109,6 +111,7 @@ export class BackgroundTasks {
       type: "command",
       description: `Comando: ${command}`,
       command,
+      cwd,
       status: "running",
       startedAt: new Date().toISOString(),
     };

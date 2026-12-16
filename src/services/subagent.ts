@@ -72,6 +72,11 @@ export class SubagentRegistry {
     return this.sessions.get(id);
   }
 
+  /** Every session kept in this registry, in creation order. */
+  list(): SubagentSession[] {
+    return [...this.sessions.values()];
+  }
+
   set(session: SubagentSession): void {
     this.sessions.set(session.id, session);
     this.pruneOldSessions();
@@ -240,6 +245,7 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
       id: sessionId,
       type: "subagent",
       description: opts.description,
+      cwd,
       role,
       status: "running",
       startedAt: new Date().toISOString(),

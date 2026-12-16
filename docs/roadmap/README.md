@@ -18,7 +18,7 @@
 | 4 | ✅ mergeada na `main` | `feat/codigo-fase-4` (apagada) | #5 |
 | 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
 | 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
-| 7 | 📋 planejada (spec pronta) | — | — |
+| 7 | ✅ mergeada na `main` | `feat/fase-7-*` (apagadas) | #12, #13, #14, #15 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -150,11 +150,11 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 
 ---
 
-## Fase 7 — Distribuição, Confiança e Controle do Usuário (planejada)
+## Fase 7 — Distribuição, Confiança e Controle do Usuário (mergeada nos PRs #12–#15)
 
 > Especificação completa em [fase-7-distribuicao-controle.md](./fase-7-distribuicao-controle.md).
 
-- [ ] **`siliconflower upgrade`, checksum e aviso de nova versão**: atualização atômica do binário com verificação SHA-256 (`SHA256SUMS` no release), `--check`, cache de checagem passiva (24 h), verificação `update` no `doctor` e recusa quando roda pelo código-fonte.
-- [ ] **Testes end-to-end da CLI real (PTY + provedor falso)**: fluxo interativo de verdade no CI (banner, turno com streaming, saída ao vivo, autocomplete, permissão `[S]im/[N]ão/[E]sta sessão/[P]rojeto`, cancelamento com `Esc`, `/undo`, `/diff`) e fluxos sem TTY (`run --json`, handshake MCP).
-- [ ] **`/permissions` e `/hooks` na CLI**: listar regras/hooks efetivos com origem e adicionar/remover regras no `config.json` sem editá-lo à mão.
-- [ ] **`/tasks` na CLI**: listar comandos e subagentes em background, ver detalhe e encerrar (`/tasks stop <id|all>`).
+- [x] **`siliconflower upgrade`, checksum e aviso de nova versão**: atualização atômica do binário com verificação SHA-256 (`SHA256SUMS` no release), `--check`, cache de checagem passiva (24 h), verificação `update` no `doctor` e recusa quando roda pelo código-fonte.
+- [x] **Testes end-to-end da CLI real (PTY + provedor falso)**: fluxo interativo de verdade no CI (banner, turno com streaming, saída ao vivo, autocomplete, permissão `[S]im/[N]ão/[E]sta sessão/[P]rojeto`, cancelamento com `Esc`, `/undo`, `/diff`) e fluxos sem TTY (`run --json`, handshake MCP).
+- [x] **`/permissions` e `/hooks` na CLI**: listar regras/hooks efetivos com origem e adicionar/remover regras no `config.json` sem editá-lo à mão.
+- [x] **`/tasks` na CLI**: listar comandos e subagentes em background, ver detalhe e encerrar (`/tasks stop <id|all>`).
