@@ -7,9 +7,11 @@ import { ConversationStore } from "../services/conversations.js";
 import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
 import type { AppConfig } from "../types.js";
 import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, formatUnifiedDiff } from "./ansi.js";
-import { handleSlashCommand } from "./commands.js";
+import { handleSlashCommand, SLASH_COMMANDS } from "./commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
 import { readPrompt } from "./prompt.js";
+import { getCompletion } from "../services/completion.js";
+import { listWorkspaceFiles } from "../services/file-list.js";
 import type { ProjectMcpProposal } from "../mcp-project.js";
 
 export interface StartCliOptions {
@@ -117,6 +119,17 @@ export async function startCli(
   await session.start();
   out.write("\x1b[2K\r");
 
+  // Repository file index for `@arquivo` autocomplete (respects .gitignore; refreshed after turns).
+  let repoFiles: string[] = [];
+  const refreshFiles = () => {
+    void listWorkspaceFiles(process.cwd())
+      .then((files) => {
+        repoFiles = files;
+      })
+      .catch(() => {});
+  };
+  refreshFiles();
+
   const startError = session.getState().error;
   if (startError) {
     out.write(`${s.yellow(`Aviso: ${startError}`)}\n`);
@@ -148,6 +161,7 @@ export async function startCli(
         onCycleMode: () => session.cycleMode(),
         onCycleReasoning: () => session.cycleReasoning(),
         subscribeWakeup: (emit) => session.onWakeup(emit),
+        getSuggestions: (text, cursor) => getCompletion(text, cursor, { commands: SLASH_COMMANDS, files: repoFiles }),
       });
 
       if (ev.type === "eof") break;
@@ -159,6 +173,7 @@ export async function startCli(
         out.write(`${s.bold(s.magenta("🔔"))} ${s.gray(oneLine(ev.text, 240))}\n`);
         await runInteractiveTurn(session, ev.text, s);
         out.write("\n");
+        refreshFiles();
         continue;
       }
 
@@ -179,12 +194,14 @@ export async function startCli(
         out.write(`${s.bold(s.cyan("voce>"))} ${s.gray(`[${slash.label}]`)} ${s.gray(preview)}\n\n`);
         await runInteractiveTurn(session, slash.text, s);
         out.write("\n");
+        refreshFiles();
         continue;
       }
 
       out.write(`${s.bold(s.cyan("voce>"))}\n${raw}\n\n`);
       await runInteractiveTurn(session, raw, s);
       out.write("\n");
+      refreshFiles();
     }
   } finally {
     process.off("SIGTERM", onTerminate);
@@ -194,10 +211,48 @@ export async function startCli(
   }
 }
 
+/** Rewritable block of a few lines drawn under the tool card (live command tail/progress). */
+class LiveRegion {
+  private drawn: string[] = [];
+  private readonly enabled: boolean;
+
+  constructor(private readonly out: NodeJS.WriteStream) {
+    this.enabled = Boolean(out.isTTY);
+  }
+
+  render(lines: string[]): void {
+    if (!this.enabled) return;
+    this.clear();
+    if (!lines.length) return;
+    this.out.write(lines.join("\n"));
+    this.drawn = lines;
+  }
+
+  clear(): void {
+    if (!this.enabled || !this.drawn.length) return;
+    this.out.write("\r");
+    if (this.drawn.length > 1) this.out.write(`\x1b[${this.drawn.length - 1}A`);
+    this.out.write("\r\x1b[J");
+    this.drawn = [];
+  }
+}
+
+const LIVE_TAIL_LINES = 3;
+
+/** Last few non-empty lines of a command's live output, clipped to the terminal width. */
+export function tailLines(text: string, maxLines: number, maxWidth: number): string[] {
+  const lines = text.split(/\r?\n/).map((line) => line.replace(/\r/g, ""));
+  const trimmed = lines.map((line) => (line.length > maxWidth ? `${line.slice(0, maxWidth - 1)}…` : line));
+  while (trimmed.length && trimmed[trimmed.length - 1]!.trim() === "") trimmed.pop();
+  return trimmed.slice(-maxLines);
+}
+
 async function runInteractiveTurn(session: AgentSession, prompt: string, s = createStyler()): Promise<void> {
   const out = process.stdout;
   const input = process.stdin;
   const md = new StreamingMarkdownRenderer(s);
+  const live = new LiveRegion(out);
+  let outputTail = "";
   let printedHeader = false;
   let thinkingBuf = "";
   let thinkingShown = false;
@@ -239,24 +294,50 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
       case "tool_call": {
         const flushed = md.flush();
         if (flushed) out.write(flushed);
+        live.clear();
+        outputTail = "";
         out.write(`${s.gray(`  🔨 ${ev.name} ${oneLine(ev.args, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
         break;
       }
-      case "tool_result":
+      case "tool_output": {
+        if (!out.isTTY) break;
+        outputTail = (outputTail + ev.text).slice(-4000);
+        const width = Math.max(24, (out.columns ?? 80) - 12);
+        const lines = tailLines(outputTail, LIVE_TAIL_LINES, width).map((line) => s.gray(`     │ ${line}`));
+        live.render(lines);
+        break;
+      }
+      case "tool_progress": {
+        if (!out.isTTY) break;
+        const detail = ev.message
+          ? ev.message
+          : ev.total !== undefined
+            ? `${ev.progress}/${ev.total}`
+            : `${ev.progress}`;
+        live.render([s.gray(`     ⋯ ${ev.name}: ${oneLine(detail, 100)}`)]);
+        break;
+      }
+      case "tool_result": {
+        live.clear();
+        outputTail = "";
         if (ev.isError) {
           out.write(`${s.red(`     ✗ ${oneLine(ev.result, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
-        } else if (ev.name === "edit_file" || ev.name === "apply_patch") {
+        } else if (ev.name === "edit_file" || ev.name === "apply_patch" || ev.name === "write_file") {
           const diff = extractDiffFromToolResult(ev.result);
           if (diff) out.write(`${formatUnifiedDiff(diff, s)}\n`);
         }
         break;
+      }
       case "retry":
+        live.clear();
         out.write(`${s.yellow(`  [${ev.message}]`)}\n`);
         break;
       case "error":
+        live.clear();
         out.write(`${s.red(`\n[Erro: ${ev.message}]`)}\n`);
         break;
       case "done": {
+        live.clear();
         const flushed = md.flush();
         if (flushed) out.write(flushed);
         flushThinking();

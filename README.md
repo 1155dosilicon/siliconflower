@@ -23,6 +23,7 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 ## ✨ Recursos
 
 - 💻 **CLI interativa limpa**: fluxo contínuo de terminal (scroll nativo preservado, funciona em tmux e SSH), Markdown colorido, `thinking:` discreto, barra de status ao vivo e comandos `/`.
+- 🎨 **Acabamento de terminal**: autocomplete de `@arquivo` e `/comando` no prompt (`Tab` aceita, `↑`/`↓` escolhem), saída de `execute_command` e progresso MCP aparecendo em tempo real abaixo do cartão da ferramenta, diff colorido com numeração de linhas (inclusive em `write_file`) e **agentes customizáveis** em `~/.siliconflower/agents/*.md` ou `.siliconflower/agents/*.md` (`/agent <nome>`).
 - ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
 - 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, além de adaptadores nativos para Anthropic Messages (com `cache_control`), Google Gemini e OpenAI Responses; catálogo de janelas/limites por modelo, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
 - 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
@@ -74,7 +75,8 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning` |
-| Trocar o modelo | `/model [id]` |
+| Autocompletar arquivo ou comando | digite `@` ou `/` e use `Tab` (aceita) / `↑` `↓` (escolhe) / `Esc` (fecha) |
+| Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
 | Desfazer o último turno / ver o diff | `/undo` / `/diff` |
 | Conversas salvas | `/conversations`, `/resume <n|id>`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |

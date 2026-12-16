@@ -54,6 +54,8 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Trocar o modelo em tempo real | `/model [id]` (sem argumento mostra principal, perfis e catálogo) |
 | Desfazer o último turno / ver o diff acumulado | `/undo` / `/diff` |
 | Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
+| Autocompletar arquivo ou comando | digite `@` ou `/` no prompt e use `Tab` (aceita a sugestão), `↑`/`↓` (escolhe na lista) ou `Esc` (fecha); a lista de `@arquivo` respeita o `.gitignore` |
+| Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
 | Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
@@ -70,6 +72,7 @@ Tudo fica em `~/.siliconflower/` (ou em `SILICONFLOWER_DATA_DIR`, se definida):
 | :--- | :--- |
 | Configuração | `config.json` |
 | Skills | `skills/` |
+| Agentes customizados | `agents/` (projeto: `.siliconflower/agents/`) |
 | Memórias e artefatos globais | `memory/`, `artifacts/` |
 | Dados do projeto (memórias, artefatos, hooks, conversas em texto puro, arquivos anexados em `uploads/`) | `workspaces/<workspace-id>/` |
 | Logs e saídas longas truncadas (apagadas depois de 7 dias) | `logs/`, `outputs/` |
@@ -181,8 +184,10 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
   - **Diagnósticos pós-edição:** depois de `edit_file`, `write_file` ou `apply_patch` bem-sucedidos, o agente consulta rapidamente (timeout de 4 s) o `lsp_diagnostics` de um MCP conectado (como o `anvil-unix` para Rust/C/C++) ou o cliente LSP nativo, e anexa à resposta só os erros novos em relação à última consulta do arquivo.
   - **LSP nativo:** sobe sob demanda apenas o servidor da linguagem editada — `typescript-language-server` (TS/JS), `rust-analyzer` (Rust), `clangd` (C/C++), `pyright`/`basedpyright` (Python) e `gopls` (Go) — enviando `didOpen`/`didChange`/`didSave`. Se um MCP conectado já cobre aquela linguagem, o servidor nativo correspondente não é iniciado (sem `clangd`/`rust-analyzer` duplicados).
   - **`grep_content`:** usa `rg --json` quando o ripgrep está instalado (com fallback em JS) e respeita `.gitignore` nos dois caminhos; aceita `contextLines`, `caseSensitive` e `filesOnly`.
-  - **Edição segura:** o agente guarda a impressão digital (`mtime`/hash) dos arquivos que leu ou escreveu e recusa editar um arquivo modificado externamente até que ele o leia de novo; `edit_file` e `apply_patch` devolvem um mini-diff unificado compacto, exibido com cores verde/vermelho na CLI.
+  - **Edição segura:** o agente guarda a impressão digital (`mtime`/hash) dos arquivos que leu ou escreveu e recusa editar um arquivo modificado externamente até que ele o leia de novo; `edit_file`, `apply_patch` e `write_file` (em sobrescrita) devolvem um mini-diff unificado compacto, exibido colorido na CLI com números de linha e corte para diffs longos.
   - **`repo_map`:** também extrai símbolos de C/C++ (`.c`, `.h`, `.cc`, `.cpp`, `.hpp`).
+- **Agentes customizáveis:** arquivos Markdown em `~/.siliconflower/agents/*.md` e `<projeto>/.siliconflower/agents/*.md` (o do projeto sobrescreve o do usuário com o mesmo nome). O YAML frontmatter opcional aceita `name`, `description`, `model`, `reasoning`, `mode`, `permissions-allow`, `permissions-ask`, `permissions-deny` (listas separadas por vírgula) e `mcp` (nomes dos servidores MCP visíveis ao agente); o corpo do arquivo vira a persona no prompt de sistema. `/agent` lista os agentes, `/agent <nome>` aplica prompt, modelo, raciocínio, modo, regras de permissão mescladas às da config (as do agente primeiro, precedência sempre `deny` > `allow` > `ask`) e o filtro de servidores MCP, e `/agent off` restaura a persona e os valores anteriores.
+- **Acabamento do terminal:** enquanto uma ferramenta roda, `execute_command` mostra as últimas linhas da saída abaixo do cartão (sem na CLI fora de TTY) e servidores MCP enviam `notifications/progress` para a mesma área; ao terminar, a área é apagada e só o cartão/resultado fica no scroll.
 - **Projeto:** uma pasta com `SILICONFLOWER.md` ou `AGENTS.md` vira projeto; o arquivo traz suas instruções e liga a memória do projeto, guardada fora do repositório. `siliconflower init` cria o `SILICONFLOWER.md` na pasta atual. Sem esse arquivo na pasta ou acima dela, a memória de projeto fica desligada.
 - **Git worktrees:** ficam em `<repo>/.worktrees/<branch>`, sem mexer na sua área de trabalho. `run_task` aceita `cwd` (por exemplo, o caminho do worktree) para o subagente trabalhar isolado de verdade.
 - **Tarefas em background:** quando um comando ou subagente em background termina sozinho, o agente é avisado automaticamente para continuar o trabalho (na CLI, o aviso vira um novo turno; com o turno em andamento, entra no próximo passo).

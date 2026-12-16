@@ -112,6 +112,13 @@ function contextSections(
   return parts;
 }
 
+/** Custom agent persona: prompt body + optional description, switched with `/agent <nome>`. */
+export interface AgentPersona {
+  name: string;
+  description?: string;
+  prompt: string;
+}
+
 export function buildSystemPrompt(
   mode: Mode,
   userSystem: string | undefined,
@@ -119,14 +126,17 @@ export function buildSystemPrompt(
   memoryPrompt?: string,
   mcpInstructions?: McpServerInstructions[],
   mcpToolIndex?: string,
-  cwd: string = process.cwd()
+  cwd: string = process.cwd(),
+  agent?: AgentPersona
 ): string {
-  return [
+  const parts = [
     IDENTITY,
     `# Modo atual\n${MODE_FOCUS[mode]}`,
+    ...(agent ? [`# Agente: ${agent.name}${agent.description ? ` — ${agent.description}` : ""}\n${agent.prompt}`] : []),
     MAIN_RULES,
     ...contextSections(userSystem, skills, memoryPrompt, mcpInstructions, mcpToolIndex, cwd),
-  ].join("\n\n");
+  ];
+  return parts.join("\n\n");
 }
 
 /** A subagent replaces the main prompt entirely, so it needs its own copy of the shared context. */

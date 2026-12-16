@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import type { CompletionResult } from "../services/completion.js";
 import { createStyler, divider, type Styler } from "./ansi.js";
 
 export type PromptEvent =
@@ -19,6 +20,8 @@ export interface PromptOptions {
   onCycleReasoning: () => void;
   /** Registers the wakeup source; `emit` resolves the idle prompt with `{ type: "wakeup" }`. */
   subscribeWakeup?: (emit: (text: string) => void) => () => void;
+  /** Autocomplete for `@arquivo` and `/comando` (Tab accepts, ↑/↓ select, Esc closes). */
+  getSuggestions?: (text: string, cursor: number) => CompletionResult | undefined;
 }
 
 const PASTE_START = "\x1b[200~";
@@ -57,8 +60,40 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     let cursorRowOffset = 0;
     let unsubscribeWakeup: (() => void) | undefined;
     let finished = false;
+    let suggestions: CompletionResult | undefined;
+    let suggestIndex = 0;
+    /** Text+cursor state where Esc dismissed the popup (any edit clears the suppression). */
+    let suppressedKey: string | null = null;
 
     const cols = () => Math.max(40, output.columns || 80);
+
+    const computeSuggestions = () => {
+      const key = `${text}\u0000${cursor}`;
+      if (suppressedKey === key || !opts.getSuggestions) {
+        suggestions = undefined;
+        return;
+      }
+      const next = opts.getSuggestions(text, cursor);
+      if (!next || next.items.length === 0) {
+        suggestions = undefined;
+        return;
+      }
+      if (!suggestions || suggestions.kind !== next.kind || suggestions.query !== next.query || suggestions.from !== next.from || suggestions.to !== next.to) {
+        suggestIndex = 0;
+      }
+      suggestions = next;
+      if (suggestIndex >= next.items.length) suggestIndex = 0;
+    };
+
+    const acceptSuggestion = (): boolean => {
+      if (!suggestions || !suggestions.items.length) return false;
+      const item = suggestions.items[Math.min(suggestIndex, suggestions.items.length - 1)]!;
+      text = text.slice(0, suggestions.from) + item.insert + text.slice(suggestions.to);
+      cursor = suggestions.from + item.insert.length;
+      suggestions = undefined;
+      suggestIndex = 0;
+      return true;
+    };
 
     const clearBox = () => {
       if (renderedLines === 0) return;
@@ -77,8 +112,22 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       const promptLine = `${s.bold(s.magenta(">"))} ${display}`;
       const status = opts.getStatusBar();
 
-      // Render 4 compact lines: top divider, prompt, bottom divider, status bar.
-      const lines = [lineDiv, promptLine, lineDiv, status];
+      computeSuggestions();
+      const suggestionLines: string[] = [];
+      if (suggestions) {
+        const maxLabel = Math.max(10, width - 10);
+        suggestions.items.forEach((item, index) => {
+          const selected = index === suggestIndex;
+          const label = item.label.length > maxLabel ? `${item.label.slice(0, maxLabel - 1)}…` : item.label;
+          const hint = item.hint ? s.gray(` — ${item.hint}`) : "";
+          const marker = selected ? s.magenta("▸") : s.gray(" ");
+          const shownLabel = selected ? s.bold(s.cyan(label)) : label;
+          suggestionLines.push(`  ${marker} ${shownLabel}${hint}`);
+        });
+      }
+
+      // Top divider, prompt, suggestions (optional), bottom divider, status bar.
+      const lines = [lineDiv, promptLine, ...suggestionLines, lineDiv, status];
       output.write(lines.join("\n"));
       renderedLines = lines.length;
 
@@ -146,6 +195,16 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
 
         // Escape sequences
         if (data[0] === "\x1b") {
+          if (data === "\x1b") {
+            // Bare Esc dismisses the suggestion popup without cancelling the prompt.
+            if (suggestions) {
+              suppressedKey = `${text}\u0000${cursor}`;
+              suggestions = undefined;
+              draw();
+            }
+            data = "";
+            continue;
+          }
           if (data.startsWith("\x1b[Z")) {
             // Shift+Tab -> cycle mode
             opts.onCycleMode();
@@ -153,7 +212,13 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
             continue;
           }
           if (data.startsWith("\x1b[A")) {
-            // Up arrow -> history previous
+            // Up arrow -> suggestion previous when open, otherwise history previous
+            if (suggestions && suggestions.items.length) {
+              suggestIndex = (suggestIndex - 1 + suggestions.items.length) % suggestions.items.length;
+              data = data.slice(3);
+              draw();
+              return;
+            }
             if (historyIndex > 0) {
               if (historyIndex === opts.history.length) draft = text;
               historyIndex--;
@@ -164,7 +229,13 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
             continue;
           }
           if (data.startsWith("\x1b[B")) {
-            // Down arrow -> history next
+            // Down arrow -> suggestion next when open, otherwise history next
+            if (suggestions && suggestions.items.length) {
+              suggestIndex = (suggestIndex + 1) % suggestions.items.length;
+              data = data.slice(3);
+              draw();
+              return;
+            }
             if (historyIndex < opts.history.length) {
               historyIndex++;
               text = historyIndex === opts.history.length ? draft : (opts.history[historyIndex] ?? "");
@@ -287,7 +358,12 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
           }
           continue;
         }
-        if (ch >= " " || ch === "\t") {
+        if (ch === "\t") {
+          // Tab accepts the highlighted completion (no-op when the popup is closed).
+          if (acceptSuggestion()) draw();
+          continue;
+        }
+        if (ch >= " ") {
           insert(ch);
         }
       }

@@ -149,6 +149,10 @@ export type StreamEvent =
   | { type: "text"; text: string }
   | { type: "tool_call"; id: string; name: string; args: string }
   | { type: "tool_result"; id: string; name: string; result: string; isError: boolean }
+  /** Live output of a running tool (e.g. `execute_command` stdout/stderr tail). */
+  | { type: "tool_output"; name: string; text: string }
+  /** Progress notification of a running tool (e.g. MCP `notifications/progress`). */
+  | { type: "tool_progress"; name: string; progress: number; total?: number; message?: string }
   | { type: "usage"; totalTokens?: number; promptTokens?: number; completionTokens?: number; cachedTokens?: number }
   | { type: "error"; message: string }
   /**

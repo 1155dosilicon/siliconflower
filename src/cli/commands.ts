@@ -17,6 +17,27 @@ export interface SlashCommandContext {
   doctor?: typeof runDoctor;
 }
 
+/** Slash commands offered by the prompt autocomplete (`@arquivo` and `/comando`). */
+export const SLASH_COMMANDS: { name: string; hint: string }[] = [
+  { name: "/help", hint: "lista os comandos" },
+  { name: "/mode", hint: "alterna o modo (prog|sistema|plano)" },
+  { name: "/model", hint: "mostra ou troca o modelo" },
+  { name: "/reasoning", hint: "alterna o nível de raciocínio" },
+  { name: "/agent", hint: "lista ou troca o agente customizado" },
+  { name: "/new", hint: "nova conversa" },
+  { name: "/compact", hint: "compacta o histórico" },
+  { name: "/undo", hint: "desfaz o último turno" },
+  { name: "/diff", hint: "diff acumulado da sessão" },
+  { name: "/conversations", hint: "conversas salvas do projeto" },
+  { name: "/resume", hint: "reabre uma conversa salva" },
+  { name: "/mcp", hint: "servidores MCP e ferramentas" },
+  { name: "/skills", hint: "skills carregadas" },
+  { name: "/doctor", hint: "diagnóstico do ambiente" },
+  { name: "/logs", hint: "últimas linhas do log" },
+  { name: "/clear", hint: "limpa a tela" },
+  { name: "/exit", hint: "encerra o siliconflower" },
+];
+
 export type SlashResult = "handled" | "exit" | "not_command" | { type: "send"; text: string; label: string };
 
 /** Parses `chave=valor` prompt arguments, accepting quoted values with spaces. */
@@ -119,6 +140,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/mode")} [prog|sistema|plano]   alterna o modo (atalho: ${s.yellow("Shift+Tab")})`,
           `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
           `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
+          `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
           `  ${s.cyan("/new")}                          inicia uma nova conversa`,
           `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
           `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
@@ -134,6 +156,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
           `  ${s.cyan("/clear")}                        limpa a tela (${s.yellow("Ctrl+L")})`,
           `  ${s.cyan("/exit")}                         encerra o siliconflower (${s.yellow("Ctrl+D")})`,
           s.gray("Durante uma resposta: Esc ou Ctrl+C cancela o turno atual."),
+          s.gray("No prompt: Tab aceita a sugestão de @arquivo ou /comando; ↑/↓ escolhem na lista."),
           "",
         ].join("\n")
       );
@@ -161,6 +184,29 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       } else {
         write(s.red("Não foi possível trocar o modelo agora (turno em andamento ou id vazio).\n"));
       }
+      return "handled";
+    }
+
+    case "/agent": {
+      if (!arg) {
+        const agents = await session.listAgents();
+        const active = session.activeAgent();
+        if (!agents.length) {
+          write(s.gray("Nenhum agente customizado encontrado.\n"));
+        } else {
+          for (const agent of agents) {
+            const mark = active?.name === agent.name ? s.green("*") : " ";
+            const scope = agent.scope === "project" ? s.gray(" (projeto)") : s.gray(" (usuário)");
+            write(`  ${mark} ${s.cyan(agent.name)}${scope}${agent.description ? ` — ${agent.description}` : ""}\n`);
+          }
+        }
+        if (active) write(`${s.gray("Agente ativo:")} ${s.bold(active.name)} ${s.gray(`(${active.path})`)}\n`);
+        else write(s.gray("Nenhum agente ativo (persona padrão).\n"));
+        write(s.gray("Use /agent <nome> para ativar ou /agent off para voltar ao padrão. Arquivos: ~/.siliconflower/agents/<nome>.md ou .siliconflower/agents/<nome>.md.\n"));
+        return "handled";
+      }
+      const res = await session.setAgent(arg);
+      write(`${res.ok ? s.green(res.detail) : s.red(res.detail)}\n`);
       return "handled";
     }
 

@@ -16,8 +16,8 @@
 | 2 | ✅ mergeada na `main` | `feat/mcp-fase-2` (apagada) | #3 (#2 foi fechado: base errada) |
 | 3 | ✅ mergeada na `main` | `feat/motor-fase-3` (apagada) | #4 |
 | 4 | ✅ mergeada na `main` | `feat/codigo-fase-4` (apagada) | #5 |
-| 5 | 🔄 em revisão | `feat/codigo-fase-5` | #7 |
-| 6 | ⏳ não iniciada | — | — |
+| 5 | ✅ mergeada na `main` | `feat/codigo-fase-5` (apagada) | #7 |
+| 6 | 🔄 em revisão | `feat/cli-fase-6` | #8 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -139,9 +139,9 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 
 ---
 
-## Fase 6 — Acabamento CLI Nível OpenCode / Claude Code (não iniciada)
+## Fase 6 — Acabamento CLI Nível OpenCode / Claude Code (PR #8 em revisão — branch `feat/cli-fase-6`, base `main`)
 
-- [ ] **Autocomplete `@arquivo` e `/comando`** no prompt da CLI (busca rápida de arquivos do repositório respeitando `.gitignore`).
-- [ ] **Streaming em tempo real** da saída de `execute_command` (tail de poucas linhas abaixo do spinner, colapsando ao concluir) e de `notifications/progress` de servidores MCP.
-- [ ] **Visualizador de diff colorido** aprimorado para `edit_file`, `apply_patch` e `write_file` na CLI.
-- [ ] **Agentes customizáveis** em `~/.siliconflower/agents/*.md` e `.siliconflower/agents/*.md` (prompt, modelo, reasoning, permissões e MCPs por agente), trocáveis via `/agent <nome>`.
+- [x] **Autocomplete `@arquivo` e `/comando`** no prompt da CLI (busca rápida de arquivos do repositório respeitando `.gitignore`).
+- [x] **Streaming em tempo real** da saída de `execute_command` (tail de poucas linhas abaixo do spinner, colapsando ao concluir) e de `notifications/progress` de servidores MCP.
+- [x] **Visualizador de diff colorido** aprimorado para `edit_file`, `apply_patch` e `write_file` na CLI.
+- [x] **Agentes customizáveis** em `~/.siliconflower/agents/*.md` e `.siliconflower/agents/*.md` (prompt, modelo, reasoning, permissões e MCPs por agente), trocáveis via `/agent <nome>`.

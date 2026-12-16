@@ -50,6 +50,7 @@ import { isXiaomiMimoEndpoint, reasoningLabel, reasoningOptions } from "./reason
 import { findProject, type ProjectInfo } from "./project.js";
 import { resolveProfileModel, type ModelRole } from "./providers/profiles.js";
 import { SnapshotManager, type SnapshotInfo } from "./services/snapshot.js";
+import { loadAgents, mergePermissionRules, type AgentDef } from "./agents.js";
 
 export interface SessionOverrides {
   model?: string;
@@ -92,6 +93,8 @@ export interface SessionState {
   model: string;
   reasoning: ReasoningLevel;
   mode: Mode;
+  /** Custom agent active (`/agent <nome>`), or null for the default persona. */
+  agent?: string | null;
   messages: UIMessage[];
   streaming: boolean;
   liveText: string;
@@ -210,9 +213,13 @@ export class AgentSession {
   /** Bumped when MCP tools change (list_changed, lazy activation, reconnect, on/off). */
   private toolsRevision = 0;
   private skills: Skill[] = [];
+  private agents: AgentDef[] = [];
+  /** Active custom agent and the values its switch replaced (restored by `/agent off`). */
+  private agent: AgentDef | null = null;
+  private agentBase: { model: string; reasoning: ReasoningLevel; mode: Mode } | null = null;
   private memoryPrompt = "";
   private schemaTokens?: { toolCount: number; revision: number; tokens: number };
-  private toolIndexCache?: { revision: number; mode: Mode; text: string | undefined };
+  private toolIndexCache?: { revision: number; mode: Mode; agent: string | null; text: string | undefined };
   private abort: AbortController | null = null;
   private pending: {
     resolve: (answer: string) => void;
@@ -256,6 +263,7 @@ export class AgentSession {
       model: overrides.model ?? resolveProfileModel(config, "main"),
       reasoning: overrides.reasoning ?? config.reasoning,
       mode,
+      agent: null,
       messages: [],
       streaming: false,
       liveText: "",
@@ -292,6 +300,11 @@ export class AgentSession {
   onStreamEvent(listener: (event: StreamEvent) => void): () => void {
     this.streamListeners.add(listener);
     return () => this.streamListeners.delete(listener);
+  }
+
+  /** Delivers an event to the stream listeners outside the main generator loop (tool output/progress). */
+  private emitStream(event: StreamEvent): void {
+    for (const listener of this.streamListeners) listener(event);
   }
 
   /** Tool cards of this conversation, in the order they ran. */
@@ -490,6 +503,7 @@ export class AgentSession {
     const loaded = await loadSkills(this.cwd);
     if (this.closed) return;
     this.skills = loaded;
+    this.agents = await loadAgents(this.cwd);
     this.patch({ skillCount: loaded.length });
     this.memoryPrompt = await buildMemorySystemPrompt(this.cwd).catch(() => "");
     this.patch({});
@@ -686,19 +700,37 @@ export class AgentSession {
     this.pendingWakeups.push(text);
   }
 
+  /** Agent persona injected into the system prompt, if one is active. */
+  private agentPersona() {
+    return this.agent
+      ? { name: this.agent.name, ...(this.agent.description ? { description: this.agent.description } : {}), prompt: this.agent.prompt }
+      : undefined;
+  }
+
+  /** MCP server instructions, filtered to the active agent's servers. */
+  private agentMcpInstructions() {
+    const list = this.mcp?.serverInstructions();
+    if (!list || !this.agent?.mcp) return list;
+    const allowed = new Set(this.agent.mcp);
+    return list.filter((entry) => allowed.has(entry.server));
+  }
+
+  private buildPrompt(mode: Mode = this.state.mode): string {
+    return buildSystemPrompt(
+      mode,
+      this.config.system,
+      this.skills,
+      this.memoryPrompt,
+      this.agentMcpInstructions(),
+      this.mcpToolIndex(mode),
+      this.cwd,
+      this.agentPersona()
+    );
+  }
+
   /** Budget of history tokens for the current system prompt and tool schemas. */
   private effectiveHistoryBudget(systemPrompt?: string): number {
-    const prompt =
-      systemPrompt ??
-      buildSystemPrompt(
-        this.state.mode,
-        this.config.system,
-        this.skills,
-        this.memoryPrompt,
-        this.mcp?.serverInstructions(),
-        this.mcpToolIndex(this.state.mode),
-        this.cwd
-      );
+    const prompt = systemPrompt ?? this.buildPrompt();
     return historyBudgetTokens(this.config.contextTokens, this.state.model, estimateTokens(prompt), this.toolSchemaTokens());
   }
 
@@ -834,6 +866,89 @@ export class AgentSession {
 
   cycleMode(): void {
     this.setMode(nextMode(this.state.mode));
+  }
+
+  /** Custom agents found in `~/.siliconflower/agents` and `<projeto>/.siliconflower/agents`. */
+  async listAgents(): Promise<AgentDef[]> {
+    this.agents = await loadAgents(this.cwd);
+    return this.agents;
+  }
+
+  activeAgent(): AgentDef | null {
+    return this.agent;
+  }
+
+  /** Applies the agent's MCP server filter (null: all servers again). Returns an extra note. */
+  private async applyAgentMcp(): Promise<string> {
+    if (!this.effectiveMcpServers) return "";
+    const all = this.effectiveMcpServers;
+    let selected = all;
+    let missing: string[] = [];
+    if (this.agent?.mcp) {
+      const wanted = new Set(this.agent.mcp);
+      missing = [...wanted].filter((name) => !(name in all));
+      selected = Object.fromEntries(Object.entries(all).filter(([name]) => wanted.has(name)));
+    }
+    try {
+      await this.runtime.ensureMcp(selected);
+      this.toolsRevision++;
+      this.patch({ toolCount: this.allTools().length });
+    } catch (e) {
+      await log("error", `MCP do agente não ajustado: ${String(e)}`);
+      return ` Falha ao ajustar os servidores MCP: ${e instanceof Error ? e.message : String(e)}.`;
+    }
+    return missing.length ? ` MCP não configurado(s): ${missing.join(", ")}.` : "";
+  }
+
+  /**
+   * `/agent <nome>`: switches the custom agent (prompt, model, reasoning, mode, permissions and
+   * MCP servers). Without a name, or with `off`/`default`, restores the default persona.
+   */
+  async setAgent(name: string | null | undefined): Promise<{ ok: boolean; detail: string }> {
+    if (this.state.streaming || this.sending || this.closed) {
+      return { ok: false, detail: "Há um turno em andamento; espere terminar ou cancele." };
+    }
+    const wanted = (name ?? "").trim();
+    if (!wanted || ["off", "default", "padrão", "padrao", "none"].includes(wanted.toLowerCase())) {
+      if (!this.agent) return { ok: true, detail: "Nenhum agente ativo; usando o padrão." };
+      const previous = this.agent.name;
+      this.agent = null;
+      const base = this.agentBase;
+      this.agentBase = null;
+      this.patch({
+        agent: null,
+        ...(base ? { model: base.model, reasoning: base.reasoning, mode: base.mode } : {}),
+      });
+      const note = await this.applyAgentMcp();
+      this.flashStatus("agente: padrão");
+      return { ok: true, detail: `Agente "${previous}" desativado; persona padrão restaurada.${note}` };
+    }
+    const available = await loadAgents(this.cwd);
+    this.agents = available;
+    const found =
+      available.find((a) => a.name === wanted) ??
+      available.find((a) => a.name.toLowerCase() === wanted.toLowerCase());
+    if (!found) {
+      const names = available.map((a) => a.name).join(", ");
+      return {
+        ok: false,
+        detail: names
+          ? `Agente "${wanted}" não encontrado. Disponíveis: ${names}.`
+          : `Agente "${wanted}" não encontrado. Crie um em ~/.siliconflower/agents/${wanted}.md ou .siliconflower/agents/${wanted}.md.`,
+      };
+    }
+    if (!this.agentBase) {
+      this.agentBase = { model: this.state.model, reasoning: this.state.reasoning, mode: this.state.mode };
+    }
+    this.agent = found;
+    const model = found.model ?? this.agentBase.model;
+    const reasoning = found.reasoning ?? this.agentBase.reasoning;
+    const mode = found.mode ?? this.agentBase.mode;
+    this.patch({ agent: found.name, model, reasoning, mode });
+    const note = await this.applyAgentMcp();
+    this.patch({ toolCount: this.allTools().length });
+    this.flashStatus(`agente: ${found.name}`);
+    return { ok: true, detail: `Agente "${found.name}" ativado${found.description ? ` — ${found.description}` : ""}.${note}` };
   }
 
   /** Levels not offered by the current provider are ignored. */
@@ -1072,15 +1187,7 @@ export class AgentSession {
       this.memoryPrompt = await buildMemorySystemPrompt(this.cwd);
       // The marker file may have been created mid-session (e.g. by the agent itself).
       this.patch({ project: findProject(this.cwd) });
-      const systemPrompt = buildSystemPrompt(
-        this.state.mode,
-        this.config.system,
-        this.skills,
-        this.memoryPrompt,
-        this.mcp?.serverInstructions(),
-        this.mcpToolIndex(this.state.mode),
-        this.cwd
-      );
+      const systemPrompt = this.buildPrompt();
       const historyBudget = this.effectiveHistoryBudget(systemPrompt);
       // Around 80% of the effective budget: summarize the older turns with the LLM before
       // calling the provider; compressHistory stays as the deterministic fallback in llm.ts.
@@ -1241,26 +1348,33 @@ export class AgentSession {
   /** Compact index of deferred MCP tools visible in this mode (empty outside lazy mode). */
   private mcpToolIndex(mode: Mode = this.state.mode): string | undefined {
     if (!this.mcp) return undefined;
-    if (this.toolIndexCache?.revision === this.toolsRevision && this.toolIndexCache.mode === mode) {
+    if (this.toolIndexCache?.revision === this.toolsRevision && this.toolIndexCache.mode === mode && this.toolIndexCache.agent === (this.agent?.name ?? null)) {
       return this.toolIndexCache.text;
     }
     const deferred = this.mcp.deferredTools();
-    const visible = mode === "plano" ? deferred.filter((t) => hasReadOnlyUse(t.name, t)) : deferred;
+    const byAgent = this.agent?.mcp ? deferred.filter((t) => this.agent!.mcp!.includes(t.server)) : deferred;
+    const visible = mode === "plano" ? byAgent.filter((t) => hasReadOnlyUse(t.name, t)) : byAgent;
     const text = formatMcpToolIndex(visible) || undefined;
-    this.toolIndexCache = { revision: this.toolsRevision, mode, text };
+    this.toolIndexCache = { revision: this.toolsRevision, mode, agent: this.agent?.name ?? null, text };
     return text;
   }
 
   private allTools(): McpTool[] {
     const list: McpTool[] = [...builtinToolsAsMcp()];
     list.push({ server: "skill", name: SKILL_TOOL.name, description: SKILL_TOOL.description, inputSchema: SKILL_TOOL.inputSchema });
-    if (this.mcp) list.push(...this.mcp.offeredTools());
+    if (this.mcp) {
+      const allowed = this.agent?.mcp ? new Set(this.agent.mcp) : null;
+      for (const tool of this.mcp.offeredTools()) if (!allowed || allowed.has(tool.server)) list.push(tool);
+    }
     return this.state.mode === "plano" ? list.filter((t) => hasReadOnlyUse(t.name, t)) : list;
   }
 
   private async executeTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
     const { mode, reasoning } = this.state;
     const mcpTool = !isBuiltin(name) && name !== SKILL_TOOL.name ? this.mcp?.resolveTool(name) : undefined;
+    if (mcpTool && this.agent?.mcp && !this.agent.mcp.includes(mcpTool.server)) {
+      return { result: toolNotFoundMessage(name, this.allTools().map((t) => t.name)), isError: true };
+    }
     if (!isToolAllowedInMode(mode, name, args, mcpTool)) {
       return {
         result: `[MODO PLANO ATIVO] Execução de ${name} bloqueada. Apresente o plano ao usuário e peça para alternar para o modo 'programação' (Shift+Tab ou /mode programação) para aplicar as alterações.`,
@@ -1288,6 +1402,7 @@ export class AgentSession {
         mcp: this.mcp,
         signal: this.abort?.signal,
         cwd: this.cwd,
+        onToolOutput: (text: string) => this.emitStream({ type: "tool_output", name, text }),
         todos: this.context.todos,
         backgroundTasks: this.context.backgroundTasks,
         subagents: this.context.subagents,
@@ -1320,6 +1435,13 @@ export class AgentSession {
           onProgress: (p) => {
             const detail = p.message ? `: ${p.message}` : p.total ? ` (${p.progress}/${p.total})` : ` (${p.progress})`;
             this.patch({ status: `🔨 ${mcpTool.originalName ?? mcpTool.name}${detail}` });
+            this.emitStream({
+              type: "tool_progress",
+              name: mcpTool.originalName ?? mcpTool.name,
+              progress: p.progress,
+              ...(p.total !== undefined ? { total: p.total } : {}),
+              ...(p.message ? { message: p.message } : {}),
+            });
           },
         });
       } catch (e) {
@@ -1350,7 +1472,7 @@ export class AgentSession {
       ...(mcpTool ? { mcpTool } : {}),
       ...(builtin?.destructive ? { destructive: true } : {}),
     };
-    const evaluation = evaluateToolPermission(this.config.permissions, request);
+    const evaluation = evaluateToolPermission(mergePermissionRules(this.config.permissions, this.agent?.permissions), request);
     if (evaluation.decision === "allow") return undefined;
     const key = permissionRequestKey(request);
     if (evaluation.decision === "ask" && this.sessionAllowed.has(key)) return undefined;
@@ -1490,17 +1612,7 @@ export class AgentSession {
 
   private estimateTokens(state: SessionState): number {
     return (
-      estimateTokens(
-        buildSystemPrompt(
-          state.mode,
-          this.config.system,
-          this.skills,
-          this.memoryPrompt,
-          this.mcp?.serverInstructions(),
-          this.mcpToolIndex(state.mode),
-          this.cwd
-        )
-      ) +
+      estimateTokens(this.buildPrompt(state.mode)) +
       this.toolSchemaTokens() +
       estimateMessagesTokens(this.history) +
       estimateTokens(state.liveText)

@@ -64,17 +64,50 @@ export function extractDiffFromToolResult(result: string): string | undefined {
 }
 
 /** Colors a unified diff for the terminal: additions green, removals red, hunks cyan. */
-export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     "): string {
-  return diff
-    .split(/\r?\n/)
-    .map((line) => {
-      if (line.startsWith("+++") || line.startsWith("---")) return `${indent}${styler.bold(styler.gray(line))}`;
-      if (line.startsWith("@@")) return `${indent}${styler.cyan(line)}`;
-      if (line.startsWith("+")) return `${indent}${styler.green(line)}`;
-      if (line.startsWith("-")) return `${indent}${styler.red(line)}`;
-      return `${indent}${styler.gray(line)}`;
-    })
-    .join("\n");
+export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     ", maxLines = 240): string {
+  const lines = diff.split(/\r?\n/);
+  const rendered: string[] = [];
+  let oldNo = 0;
+  let newNo = 0;
+  let inHunk = false;
+  const gutter = (oldNum: string, newNum: string) => `${oldNum.padStart(4)} ${newNum.padStart(4)} │ `;
+  for (const line of lines) {
+    if (line.startsWith("+++") || line.startsWith("---")) {
+      inHunk = false;
+      rendered.push(`${indent}${styler.bold(styler.gray(line))}`);
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (match) {
+        oldNo = Number(match[1]);
+        newNo = Number(match[2]);
+        inHunk = true;
+      }
+      rendered.push(`${indent}${styler.cyan(line)}`);
+      continue;
+    }
+    if (!inHunk || line.length === 0) {
+      rendered.push(`${indent}${styler.gray(line)}`);
+      continue;
+    }
+    const sign = line[0];
+    if (sign === "+") {
+      rendered.push(`${indent}${styler.green(gutter("", String(newNo++)) + line)}`);
+    } else if (sign === "-") {
+      rendered.push(`${indent}${styler.red(gutter(String(oldNo++), "") + line)}`);
+    } else if (sign === " ") {
+      rendered.push(`${indent}${styler.gray(gutter(String(oldNo++), String(newNo++)) + line)}`);
+    } else {
+      // Truncation note or other non-diff text.
+      rendered.push(`${indent}${styler.italic(styler.gray(line))}`);
+    }
+  }
+  if (rendered.length > maxLines) {
+    const omitted = rendered.length - maxLines;
+    return [...rendered.slice(0, maxLines), `${indent}${styler.italic(styler.gray(`… (${omitted} linha(s) de diff omitidas))`))}`].join("\n");
+  }
+  return rendered.join("\n");
 }
 
 export function visibleLength(text: string): number {
@@ -87,7 +120,7 @@ export function divider(columns = process.stdout.columns ?? 80, styler = createS
 }
 
 export function formatStatusBar(
-  state: Pick<SessionState, "model" | "reasoning" | "mode" | "toolCount" | "skillCount" | "apiTokens" | "estimatedTokens">,
+  state: Pick<SessionState, "model" | "reasoning" | "mode" | "toolCount" | "skillCount" | "apiTokens" | "estimatedTokens" | "agent">,
   baseURL: string,
   styler = createStyler()
 ): string {
@@ -96,6 +129,7 @@ export function formatStatusBar(
     `${styler.green("Model:")} ${state.model}`,
     `${styler.magenta("Reasoning:")} ${reasoningLabel(state.reasoning, baseURL)}`,
     `${styler.blue("Mode:")} ${modeLabel(state.mode)}`,
+    ...(state.agent ? [`${styler.brightMagenta("Agent:")} ${state.agent}`] : []),
     `${styler.yellow("Tools:")} ${state.toolCount}`,
     `${styler.cyan("Skills:")} ${state.skillCount}`,
     `${styler.red("Tokens:")} ${tokens}`,

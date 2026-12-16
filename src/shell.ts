@@ -65,6 +65,8 @@ export interface ShellOptions {
   timeout?: number;
   signal?: AbortSignal;
   maxBuffer?: number;
+  /** Called with each chunk of stdout/stderr as it arrives (live output). */
+  onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
 }
 
 export interface ShellResult {
@@ -110,7 +112,7 @@ export function startShell(
     let error: string | undefined;
     let settled = false;
 
-    const collect = (bucket: Buffer[]) => (chunk: Buffer) => {
+    const collect = (bucket: Buffer[], stream: "stdout" | "stderr") => (chunk: Buffer) => {
       size += chunk.length;
       if (size > maxBuffer) {
         if (!error) error = `Saída excedeu o limite de ${maxBuffer} bytes`;
@@ -118,9 +120,16 @@ export function startShell(
         return;
       }
       bucket.push(chunk);
+      if (opts.onOutput) {
+        try {
+          opts.onOutput(stream, chunk.toString("utf8"));
+        } catch {
+          /* a live-output listener must never break the command */
+        }
+      }
     };
-    child.stdout?.on("data", collect(out));
-    child.stderr?.on("data", collect(err));
+    child.stdout?.on("data", collect(out, "stdout"));
+    child.stderr?.on("data", collect(err, "stderr"));
 
     const timer = opts.timeout && opts.timeout > 0
       ? setTimeout(() => { timedOut = true; killProcessTree(child); }, opts.timeout)

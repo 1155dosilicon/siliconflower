@@ -50,6 +50,8 @@ export interface ToolContext {
   askUser?: (question: string, options: string[] | undefined, signal?: AbortSignal) => Promise<string>;
   /** Working directory of the session/subagent (default: process.cwd()). */
   cwd?: string;
+  /** Live output of a running tool (e.g. stdout/stderr of execute_command). */
+  onToolOutput?: (text: string) => void;
   /** Session-scoped state: todos, background tasks and subagent sessions. */
   todos?: import("./todo.js").TodoStore;
   backgroundTasks?: BackgroundTasks;
@@ -313,11 +315,19 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       }
       try {
         await ensureDir(dirname(path));
+        let previous: string | undefined;
+        try {
+          previous = await readFile(path, "utf8");
+        } catch {
+          previous = undefined;
+        }
         await writeFile(path, a.content, "utf8");
         await store.remember(path, a.content).catch(() => {});
         const bytes = Buffer.byteLength(a.content, "utf8");
         await log("info", `write_file: ${path} (${bytes} bytes)`);
-        return { result: `Arquivo escrito: ${path} (${bytes} bytes)`, isError: false };
+        // Overwrites carry a compact diff (new files are already the whole content in the call).
+        const diff = previous !== undefined ? unifiedDiff(previous, a.content, path) : "";
+        return { result: `Arquivo escrito: ${path} (${bytes} bytes)${diff ? `\n\nDiff:\n${diff}` : ""}`, isError: false };
       } catch (e) {
         return { result: `Erro ao escrever ${path}: ${String(e)}`, isError: true };
       }
@@ -1304,7 +1314,12 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const rawTimeout = Number(a.timeout);
       const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, 120000) : 30000;
       await log("info", `execute_command: ${cmd} (cwd=${workDir})`);
-      const res = await runShell(cmd, { cwd: workDir, timeout, signal: ctx?.signal });
+      const res = await runShell(cmd, {
+        cwd: workDir,
+        timeout,
+        signal: ctx?.signal,
+        ...(ctx?.onToolOutput ? { onOutput: (_stream, chunk) => ctx.onToolOutput!(chunk) } : {}),
+      });
       const outStr = res.stdout.trim();
       const errStr = res.stderr.trim();
       const failure = describeFailure(res, timeout);
