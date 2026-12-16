@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-16
+
 ### Alterado
 - Repositório oficial consolidado em `1155dosilicon/siliconflower` (`src/update.ts`, `package.json`, `README.md`, `docs/GUIA.md`, `CONTRIBUTING.md`, `SECURITY.md`).
 
