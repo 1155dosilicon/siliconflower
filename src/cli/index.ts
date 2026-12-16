@@ -13,6 +13,7 @@ import { readPrompt } from "./prompt.js";
 import { getCompletion } from "../services/completion.js";
 import { listWorkspaceFiles } from "../services/file-list.js";
 import type { ProjectMcpProposal } from "../mcp-project.js";
+import { passiveUpdateNotice } from "../update.js";
 
 export interface StartCliOptions {
   continueLatest?: boolean;
@@ -100,6 +101,10 @@ export async function startCli(
 
   printBanner();
 
+  // Passive update check: runs while the session starts and never delays the prompt for long.
+  const updateAbort = new AbortController();
+  const pendingNotice = passiveUpdateNotice({ signal: updateAbort.signal }).catch(() => undefined);
+
   if (options.resumeId) {
     await session.loadConversations();
     if (!(await session.resumeConversation(options.resumeId))) {
@@ -135,10 +140,14 @@ export async function startCli(
     out.write(`${s.yellow(`Aviso: ${startError}`)}\n`);
   }
 
+  const notice = await promiseWithin(pendingNotice, 250);
+  if (notice) out.write(`${s.yellow(notice)}\n`);
+
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    updateAbort.abort();
     await Promise.race([
       Promise.allSettled([session.close(), session.killAllBackgroundTasks()]),
       new Promise((done) => setTimeout(done, 5_000)),
@@ -209,6 +218,21 @@ export async function startCli(
     await shutdown();
     await log("info", "=== siliconflower CLI encerrado ===");
   }
+}
+
+/** Waits at most `ms` for `promise`; what arrives later is dropped (it still settles on its own). */
+function promiseWithin<T>(promise: Promise<T | undefined>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: T | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(undefined), ms);
+    promise.then(finish, () => finish(undefined));
+  });
 }
 
 /** Rewritable block of a few lines drawn under the tool card (live command tail/progress). */

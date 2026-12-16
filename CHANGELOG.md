@@ -6,6 +6,11 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Adicionado
+- **`siliconflower upgrade [--check] [--yes]` (Fase 7)**: consulta a última release no GitHub (timeout de 10 s, `User-Agent: siliconflower/<versão>`), compara versões semânticas com `compareVersions` (movida para `src/version.ts`), baixa `siliconflower-linux-x64` e `SHA256SUMS` do mesmo release e confere o SHA-256 antes de trocar o binário (checksum ausente ou divergente aborta sem tocar nele); a troca é atômica (temporário no mesmo diretório com `chmod 755`, antigo preservado como `<binário>.old` e `rename`), sem TTY e sem `--yes` só mostra o que faria, recusa quando o executável é o `bun`/`node` (código-fonte) e explica quando o diretório não é gravável; o `release.yml` passa a publicar `SHA256SUMS` compatível com `sha256sum -c` (`src/update.ts`, `src/index.tsx`, `src/version.ts`, `scripts/release.ts`, `.github/workflows/release.yml`).
+- **Aviso passivo de nova versão e verificação no `doctor` (Fase 7)**: cache de 24 h em `~/.siliconflower/update-check.json` (`latest`, `checkedAt`) consultado sem bloquear o boot da CLI interativa com uma linha discreta no banner (`nova versão X.Y.Z — siliconflower upgrade`), falhas offline silenciosas e `SILICONFLOWER_NO_UPDATE_CHECK=1` para desligar; `siliconflower doctor` ganha a verificação `update` (só `ok`/`warn`/`skip`, respeita `--offline` e o cache, com `version.current`/`version.latest` no `--json`) e nunca checa em `run`, `mcp` ou `doctor --offline` (`src/update.ts`, `src/cli/index.ts`, `src/doctor.ts`).
+- Instalação documentada com checksum (`curl` do binário e do `SHA256SUMS` + `sha256sum -c`) e `siliconflower upgrade` no `README.md` e no `docs/GUIA.md`; fluxo do upgrade no `docs/ARCHITECTURE.md` e garantias (só HTTPS + checksum do mesmo release, checagem passiva sem dados pessoais) no `SECURITY.md`.
+
 ## [0.19.0] - 2026-12-16
 
 ### Adicionado

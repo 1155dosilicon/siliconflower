@@ -6,15 +6,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { compareVersions } from "../src/version.js";
+
+export { compareVersions };
 
 const SEMVER = /^\d+\.\d+\.\d+$/;
-
-export function compareVersions(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i]! - pb[i]!;
-  return 0;
-}
 
 /** Text of the [Unreleased] section, without its heading. */
 export function unreleasedBody(changelog: string): string {

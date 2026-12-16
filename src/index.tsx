@@ -359,6 +359,22 @@ program
   });
 
 program
+  .command("upgrade")
+  .description("Download the latest release, verify its SHA-256 and replace this binary (accepts --check and --yes)")
+  .option("--check", "only report whether a newer version exists")
+  .option("--yes", "update without asking for confirmation")
+  .action(async (opts) => {
+    const { runUpgrade } = await import("./update.js");
+    const result = await runUpgrade({
+      check: Boolean(opts.check),
+      yes: Boolean(opts.yes),
+      interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    });
+    await new Promise<void>((done) => process.stdout.write(`${result.messages.join("\n")}\n`, () => done()));
+    process.exit(result.exitCode);
+  });
+
+program
   .command("doctor")
   .description("Check the setup (config, provider, MCP, shell, data folder) and say how to fix what is wrong (accepts the global options above)")
   .option("--fix", "apply the fixes that are safe to make without asking (nothing is deleted)")

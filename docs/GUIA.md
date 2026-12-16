@@ -18,12 +18,27 @@ Requisitos de plataforma: [PLATAFORMAS.md](PLATAFORMAS.md).
 
 ### Binário standalone (Linux x86_64)
 
-Baixe `siliconflower-linux-x64` na [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest):
+Baixe `siliconflower-linux-x64` e `SHA256SUMS` da [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest), confira o checksum e instale:
 
 ```bash
+base=https://github.com/1155dosilicon/siliconflower-linux/releases/latest/download
+curl -fLO "$base/siliconflower-linux-x64" -fLO "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
 chmod +x siliconflower-linux-x64
 mv siliconflower-linux-x64 ~/.local/bin/siliconflower
 ```
+
+### Atualizar o binário
+
+```bash
+siliconflower upgrade --check   # só informa: atualizado ou versão nova disponível
+siliconflower upgrade           # pergunta e troca o binário
+siliconflower upgrade --yes     # sem perguntar (scripts)
+```
+
+O `upgrade` consulta a última release no GitHub, baixa `siliconflower-linux-x64` e `SHA256SUMS` do mesmo release, confere o SHA-256 (checksum ausente ou divergente aborta sem tocar no binário) e troca o executável atomicamente: grava um temporário no mesmo diretório com permissão `755`, guarda o anterior como `siliconflower.old` e faz `rename`. Sem terminal e sem `--yes`, só imprime o que faria. Se o diretório não for gravável, ele diz para usar `sudo` ou trocar à mão. Rodando pelo código-fonte (`bun start`), recusa e pede `git pull && bun run install:bin`.
+
+Na CLI interativa, o boot consulta o cache de 24 h (`~/.siliconflower/update-check.json`) sem bloquear e mostra uma linha discreta quando há versão maior (`nova versão X.Y.Z — siliconflower upgrade`); `SILICONFLOWER_NO_UPDATE_CHECK=1` desliga isso (e nunca checa em `run`, `mcp` ou `doctor --offline`).
 
 ### A partir do código-fonte
 
@@ -123,6 +138,7 @@ Exemplo completo do `config.json`:
 ### Variáveis de ambiente e chaves
 
 - `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL`, `SILICONFLOWER_MODEL` e `SILICONFLOWER_PROVIDER` substituem os campos do `config.json` sem serem gravadas nele.
+- `SILICONFLOWER_NO_UPDATE_CHECK=1` desliga o aviso passivo de nova versão e a verificação `update` do `doctor`.
 - A chave de API e as chaves de MCP aparecem como `***` em tudo que as ferramentas devolvem ao modelo, até num `cat` do `config.json`. O que isso cobre e o que não cobre está no [SECURITY.md](../SECURITY.md).
 
 ### Contexto
@@ -280,7 +296,7 @@ Nos dois, ele confere a configuração, faz um pedido mínimo ao provedor (chave
 - **Verificar de novo** repete as verificações depois de você mexer em algo.
 - Se o app nem abre o projeto, ele mostra as **Configurações**, onde **Testar conexão** faz o mesmo pedido ao provedor.
 
-No terminal, `siliconflower doctor` faz as mesmas verificações (com `--fix` e `--offline`, que pula o provedor e os servidores MCP) e sai com código `1` quando algo impede o agente de funcionar.
+No terminal, `siliconflower doctor` faz as mesmas verificações (com `--fix` e `--offline`, que pula o provedor, a atualização e os servidores MCP) e sai com código `1` quando algo impede o agente de funcionar. A verificação `Atualização` usa o cache de 24 h (ou a API do GitHub quando vence) e é só aviso, nunca falha; `--json` inclui `version.current` e `version.latest`.
 
 O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --level error`), também para o app.
 

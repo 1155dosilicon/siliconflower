@@ -40,12 +40,17 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 
 ### Binário pronto (Linux x86_64)
 
-Baixe `siliconflower-linux-x64` na [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest), dê permissão de execução e coloque no seu `PATH`:
+Baixe `siliconflower-linux-x64` e `SHA256SUMS` da [última versão](https://github.com/1155dosilicon/siliconflower-linux/releases/latest), confira o checksum, dê permissão de execução e coloque no seu `PATH`:
 
 ```bash
+base=https://github.com/1155dosilicon/siliconflower-linux/releases/latest/download
+curl -fLO "$base/siliconflower-linux-x64" -fLO "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
 chmod +x siliconflower-linux-x64
 mv siliconflower-linux-x64 ~/.local/bin/siliconflower
 ```
+
+Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica em `siliconflower.old`). Rodando pelo código-fonte (`bun start`), ele recusa e pede `git pull && bun run install:bin`.
 
 ### A partir do código-fonte
 
@@ -93,6 +98,7 @@ siliconflower mcp            # servidor MCP para o Claude Code e outros clientes
 siliconflower config         # assistente de configuração
 siliconflower show           # configuração (chave mascarada), projeto ativo e pasta de dados
 siliconflower doctor         # diagnóstico do ambiente (--fix, --offline, --json)
+siliconflower upgrade        # baixa a última release, confere o SHA-256 e troca o binário (--check, --yes)
 siliconflower init           # cria SILICONFLOWER.md aqui (--agents cria AGENTS.md)
 siliconflower ensure         # cria a configuração se não existir
 siliconflower skills list    # lista as skills; `skills sync` copia os exemplos
@@ -160,7 +166,7 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 
 ## 🩺 Algo deu errado?
 
-Rode `siliconflower doctor` (ou `/doctor` dentro da CLI). Ele confere configuração, provedor, servidores MCP, shell, git, permissões da pasta de dados e erros recentes do log.
+Rode `siliconflower doctor` (ou `/doctor` dentro da CLI). Ele confere configuração, provedor, atualização, servidores MCP, shell, git, permissões da pasta de dados e erros recentes do log.
 
 O log fica em `~/.siliconflower/logs/siliconflower.log`.
 

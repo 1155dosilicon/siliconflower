@@ -7,9 +7,11 @@ import { configFile } from "../src/config.js";
 import { workspaceHooksFile } from "../src/core/hooks.js";
 import { getGlobalDataDir, getWorkspaceDataDir } from "../src/fs-util.js";
 import { log, logFile } from "../src/logger.js";
+import { updateCacheFile } from "../src/update.js";
 
 const isWin = process.platform === "win32";
 const ENV_NAMES = ["SILICONFLOWER_API_KEY", "SILICONFLOWER_BASE_URL", "SILICONFLOWER_MODEL"];
+const UPDATE_ENV = "SILICONFLOWER_NO_UPDATE_CHECK";
 const KEY = "chave-secreta-do-doctor";
 const VALID = { baseURL: "https://api.exemplo.test/v1", apiKey: KEY, model: "modelo-teste" };
 
@@ -24,7 +26,7 @@ describe("siliconflower doctor", () => {
   beforeAll(() => {
     // The data folder is shared by the whole suite: leave config.json as it was found.
     savedConfig = existsSync(configFile()) ? readFileSync(configFile(), "utf8") : undefined;
-    for (const name of ENV_NAMES) savedEnv.set(name, process.env[name]);
+    for (const name of [...ENV_NAMES, UPDATE_ENV]) savedEnv.set(name, process.env[name]);
   });
 
   afterAll(() => {
@@ -39,6 +41,8 @@ describe("siliconflower doctor", () => {
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), "sf-doctor-"));
     for (const name of ENV_NAMES) delete process.env[name];
+    // The update check has its own tests below: keep the others from reaching the network.
+    process.env[UPDATE_ENV] = "1";
     rmSync(configFile(), { force: true });
   });
 
@@ -287,7 +291,7 @@ describe("siliconflower doctor", () => {
       const report = await runDoctor({ cwd, offline: true, projects: [] });
 
       const ids = report.checks.map((c) => c.id);
-      expect(ids).toEqual(["system", "data-dir", "config", "provider", "mcp", "shell", "git", "skills", "logs"]);
+      expect(ids).toEqual(["system", "data-dir", "config", "provider", "update", "mcp", "shell", "git", "skills", "logs"]);
       expect(report.ok).toBe(true);
     }, 60_000);
   });
@@ -305,6 +309,48 @@ describe("siliconflower doctor", () => {
     expect(logs.items?.[0]).toContain("erro recente do doctor");
     expect(logs.hint).toContain(logFile());
   }, 60_000);
+
+  test("the update check respects --offline, the environment switch, the cache and never fails", async () => {
+    writeConfig(VALID);
+    delete process.env[UPDATE_ENV];
+    rmSync(updateCacheFile(), { force: true });
+
+    const offline = await runDoctor({ cwd, offline: true });
+    expect(find(offline, "update")).toMatchObject({ status: "skip", detail: "não testado (--offline)" });
+
+    process.env[UPDATE_ENV] = "1";
+    const disabled = await runDoctor({ cwd, fetchImpl: answers(200) });
+    expect(find(disabled, "update")).toMatchObject({ status: "skip", detail: "desativado por SILICONFLOWER_NO_UPDATE_CHECK" });
+
+    delete process.env[UPDATE_ENV];
+    const newer = (async () => new Response(JSON.stringify({ tag_name: "v9.9.9", assets: [] }), { status: 200 })) as unknown as typeof fetch;
+    const available = await runDoctor({ cwd, fetchImpl: answers(200), updateFetchImpl: newer });
+    const check = find(available, "update");
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain("9.9.9");
+    expect(check.version).toEqual({ current: "0.19.0", latest: "9.9.9" });
+    expect(JSON.stringify(available)).toContain("9.9.9");
+    expect(available.ok).toBe(true);
+
+    // The fresh cache is used: the network is not asked again.
+    let called = false;
+    const spy = (async () => {
+      called = true;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    const cached = find(await runDoctor({ cwd, fetchImpl: answers(200), updateFetchImpl: spy }), "update");
+    expect(cached.status).toBe("warn");
+    expect(called).toBe(false);
+
+    rmSync(updateCacheFile(), { force: true });
+    const failing = (async () => {
+      throw new Error("sem rede");
+    }) as unknown as typeof fetch;
+    const offlineLike = await runDoctor({ cwd, fetchImpl: answers(200), updateFetchImpl: failing });
+    expect(find(offlineLike, "update").status).toBe("warn");
+    expect(offlineLike.ok).toBe(true);
+    rmSync(updateCacheFile(), { force: true });
+  }, 90_000);
 
   test("a data folder other users can read is a warning that --fix closes", async () => {
     writeConfig(VALID);

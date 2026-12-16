@@ -13,7 +13,8 @@ import { ConversationStore } from "./services/conversations.js";
 import { describeFailure, runShell } from "./shell.js";
 import { loadSkills, skillsDir } from "./skills.js";
 import type { AppConfig } from "./types.js";
-import { APP_VERSION } from "./version.js";
+import { isUpdateCheckDisabled, latestKnownVersion } from "./update.js";
+import { APP_VERSION, compareVersions } from "./version.js";
 
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
 
@@ -31,6 +32,8 @@ export interface DoctorCheck {
   fixable?: boolean;
   /** What `--fix` changed. */
   fixed?: string;
+  /** Versions seen by the `update` check (current and, when known, the latest release). */
+  version?: { current: string; latest?: string };
 }
 
 export interface DoctorOptions {
@@ -52,6 +55,8 @@ export interface DoctorOptions {
    */
   mcp?: McpServerStatus[] | "connecting";
   fetchImpl?: typeof fetch;
+  /** Fetch used by the `update` check (the GitHub release request); tests inject it. */
+  updateFetchImpl?: typeof fetch;
 }
 
 export interface DoctorReport {
@@ -188,6 +193,37 @@ async function checkProviderAccess(config: AppConfig | null, usable: boolean, of
   const result = await checkProvider(config, fetchImpl);
   if (result.ok) return { ...check, status: "ok", detail: result.message };
   return { ...check, status: "fail", detail: result.message, hint: providerHint(result.status) };
+}
+
+/**
+ * Latest release on GitHub: the 24-hour cache first, the API when it is stale. A warning at most,
+ * never a failure: the agent works offline. `--offline` and SILICONFLOWER_NO_UPDATE_CHECK=1 skip it.
+ */
+async function checkUpdate(offline: boolean, fetchImpl?: typeof fetch): Promise<DoctorCheck> {
+  const check: DoctorCheck = { id: "update", title: "Atualização", status: "ok", detail: "", version: { current: APP_VERSION } };
+  if (offline) return { ...check, status: "skip", detail: "não testado (--offline)" };
+  if (isUpdateCheckDisabled()) return { ...check, status: "skip", detail: "desativado por SILICONFLOWER_NO_UPDATE_CHECK" };
+  try {
+    const { latest } = await latestKnownVersion({ fetchImpl, timeoutMs: 5_000 });
+    const version = { current: APP_VERSION, latest };
+    if (compareVersions(latest, APP_VERSION) > 0) {
+      return {
+        ...check,
+        version,
+        status: "warn",
+        detail: `nova versão ${latest} disponível (atual ${APP_VERSION})`,
+        hint: "Rode `siliconflower upgrade` para baixar, conferir o SHA-256 e trocar o binário.",
+      };
+    }
+    return { ...check, version, status: "ok", detail: `versão atual é a mais recente (${APP_VERSION})` };
+  } catch (e) {
+    return {
+      ...check,
+      status: "warn",
+      detail: `não consegui consultar a última release: ${reason(e)}`,
+      hint: "Confira a internet e o proxy; o resto do diagnóstico não depende disso.",
+    };
+  }
 }
 
 /** Connects every configured server just to see whether it answers, and closes them again. */
@@ -408,6 +444,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
 
   const rest = await Promise.all([
     guarded("provider", "Provedor de IA", () => checkProviderAccess(config, usable, offline, options.fetchImpl)),
+    guarded("update", "Atualização", () => checkUpdate(offline, options.updateFetchImpl)),
     guarded("mcp", "Servidores MCP", () => checkMcp(config, offline, options.mcp)),
     guarded("shell", "Shell", checkShell),
     guarded("git", "Git", checkGit),

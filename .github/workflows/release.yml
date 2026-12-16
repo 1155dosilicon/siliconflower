@@ -51,6 +51,7 @@ jobs:
         run: |
           mkdir -p upload
           cp dist/siliconflower upload/siliconflower-linux-x64
+          (cd upload && sha256sum siliconflower-linux-x64 > SHA256SUMS)
 
       - uses: softprops/action-gh-release@v3
         with:
