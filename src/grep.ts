@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -467,6 +467,11 @@ function escapeRegex(text: string): string {
 
 let ripgrepCache: string | null | undefined;
 
+/** Test hook: forget which ripgrep binary was found on PATH. */
+export function resetRipgrepCache(): void {
+  ripgrepCache = undefined;
+}
+
 /** Path of the installed ripgrep binary, or null. */
 export function ripgrepPath(): string | null {
   if (ripgrepCache !== undefined) return ripgrepCache;
@@ -524,7 +529,7 @@ export async function searchContent(opts: GrepOptions): Promise<GrepMatch[]> {
     regex = new RegExp(regexSource, caseSensitive ? "" : "i");
   }
 
-  if (opts.useRipgrep !== false && hasRipgrep() && !signal?.aborted) {
+  if (opts.useRipgrep !== false && hasRipgrep()) {
     try {
       return await searchWithRipgrep({
         basePath,
@@ -594,12 +599,8 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
     : ["--json", ...rgBaseArgs(opts), "--", opts.pattern, basePath];
 
   return new Promise<GrepMatch[]>((resolvePromise, rejectPromise) => {
-    const child = spawn(rg, args, {
-      cwd: basePath,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    });
     const decoder = new StringDecoder("utf8");
+    let child: ChildProcess | undefined;
     let buffer = "";
     let stderr = "";
     let settled = false;
@@ -612,7 +613,7 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
     const stop = () => {
       if (limitReached) return;
       limitReached = true;
-      void killProcessTree(child).catch(() => {});
+      if (child) void killProcessTree(child).catch(() => {});
     };
 
     const finish = (error?: Error) => {
@@ -634,7 +635,21 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
       stop();
       finish();
     };
+    // Register the listener before checking signal.aborted (and before spawning): an abort in
+    // the gap between the caller's check and the listener registration must still stop the
+    // search without starting or leaving an rg process behind.
     opts.signal?.addEventListener("abort", onAbort, { once: true });
+    if (opts.signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    const proc = spawn(rg, args, {
+      cwd: basePath,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    });
+    child = proc;
 
     const processLine = (line: string) => {
       if (!line.trim() || limitReached) return;
@@ -683,7 +698,7 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
       }
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
+    proc.stdout?.on("data", (chunk: Buffer) => {
       if (settled) return;
       const text = decoder.write(chunk);
       if (opts.filesOnly) {
@@ -699,11 +714,11 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
         nl = buffer.indexOf("\n");
       }
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
+    proc.stderr?.on("data", (chunk: Buffer) => {
       if (stderr.length < 4000) stderr += chunk.toString("utf8");
     });
-    child.on("error", (err) => finish(err));
-    child.on("close", (code) => {
+    proc.on("error", (err) => finish(err));
+    proc.on("close", (code) => {
       if (settled) return;
       if (!limitReached && code !== 0 && code !== 1) {
         finish(new Error(`rg falhou (código ${code ?? "?"}): ${stderr.trim().slice(0, 300)}`));

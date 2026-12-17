@@ -159,7 +159,9 @@ async function* responsesAttempt(req: ProviderStepRequest, state: RetryState): A
       }
       if (type === "response.incomplete") {
         const detailsObj = (response.incomplete_details ?? {}) as Record<string, unknown>;
-        finishReason = detailsObj.reason === "max_output_tokens" ? "length" : "length";
+        const reason = detailsObj.reason;
+        // Only the output ceiling is a "length" stop; content_filter and other reasons are not.
+        finishReason = reason === "max_output_tokens" ? "length" : typeof reason === "string" ? reason : null;
       }
       continue;
     }

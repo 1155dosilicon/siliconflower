@@ -500,7 +500,7 @@ class LspClient {
     }
     this.failAll(new Error("cliente LSP fechado"));
     const pid = this.proc.pid;
-    if (pid && this.proc.exitCode === null) {
+    if (pid && this.proc.exitCode === null && this.proc.signalCode === null) {
       await killProcessTree(this.proc).catch(() => {});
     }
     try {
@@ -538,7 +538,7 @@ export class LspManager {
   readonly rootDir: string;
   private readonly options: LspManagerOptions;
   private readonly disabled = new Set<LspLanguage>();
-  private readonly clients = new Map<LspLanguage, Promise<LspClient>>();
+  private readonly clients = new Map<LspLanguage, Promise<LspClient | null>>();
   private readonly failed = new Set<LspLanguage>();
   private closed = false;
 
@@ -572,18 +572,34 @@ export class LspManager {
         return null;
       }
     }
+    // Store the promise synchronously, before any await inside createClient: concurrent callers
+    // for the same language share it instead of each spawning their own server.
+    const promise = this.createClient(language);
+    this.clients.set(language, promise);
+    try {
+      return await promise;
+    } catch {
+      return null;
+    }
+  }
+
+  private async createClient(language: LspLanguage): Promise<LspClient | null> {
     const candidates = this.options.servers?.[language] ?? LSP_SERVER_CANDIDATES[language];
     let chosen: LspServerCandidate | undefined;
     let executable: string | null = null;
     for (const candidate of candidates) {
-      executable = await findExecutable(candidate.command);
-      if (executable) {
+      const found = await findExecutable(candidate.command);
+      if (found) {
         chosen = candidate;
+        executable = found;
         break;
       }
     }
+    // The manager may have been closed while the executable lookup was in flight.
+    if (this.closed) return null;
     if (!chosen || !executable) {
       this.failed.add(language);
+      this.clients.delete(language);
       void log(
         "info",
         `[LSP] nenhum servidor instalado para ${language} (${candidates.map((c) => c.command).join(", ")}); diagnósticos nativos desativados`
@@ -591,36 +607,35 @@ export class LspManager {
       return null;
     }
     let clientRef: LspClient | undefined;
-    const promise = (async () => {
-      const client = new LspClient({
-        command: executable!,
-        args: chosen!.args,
+    let initialized = false;
+    let client: LspClient;
+    try {
+      client = new LspClient({
+        command: executable,
+        args: chosen.args,
         rootDir: this.rootDir,
         language,
         ...(this.options.initTimeoutMs ? { initTimeoutMs: this.options.initTimeoutMs } : {}),
         ...(this.options.env ? { env: this.options.env } : {}),
         onExit: () => {
-          if (clientRef === client) this.clients.delete(language);
+          // A server that dies before finishing initialize stays marked as unavailable; once
+          // ready, an exit only drops the cached client so the next request can start a fresh one.
+          if (clientRef && !initialized) this.failed.add(language);
+          if (clientRef) this.clients.delete(language);
         },
       });
       clientRef = client;
-      try {
-        await client.ensureInitialized();
-        void log("info", `[LSP] ${language}: ${chosen!.command} iniciado (${this.rootDir})`);
-        return client;
-      } catch (e) {
-        await client.close().catch(() => {});
-        this.failed.add(language);
-        void log("warn", `[LSP] falha ao iniciar ${chosen!.command}: ${e instanceof Error ? e.message : String(e)}`);
-        throw e;
-      }
-    })();
-    this.clients.set(language, promise);
-    try {
-      return await promise;
-    } catch {
-      return null;
+      await client.ensureInitialized();
+      initialized = true;
+    } catch (e) {
+      this.failed.add(language);
+      if (clientRef) await clientRef.close().catch(() => {});
+      this.clients.delete(language);
+      void log("warn", `[LSP] falha ao iniciar ${chosen.command}: ${e instanceof Error ? e.message : String(e)}`);
+      throw e;
     }
+    void log("info", `[LSP] ${language}: ${chosen.command} iniciado (${this.rootDir})`);
+    return client;
   }
 
   async getDiagnostics(filePath: string, opts: LspDiagnosticsOptions = {}): Promise<LspDiagnosticsResult | null> {
@@ -660,7 +675,7 @@ export class LspManager {
       pending.map(async (promise) => {
         try {
           const client = await promise;
-          await client.close();
+          if (client) await client.close();
         } catch {
           /* already gone */
         }

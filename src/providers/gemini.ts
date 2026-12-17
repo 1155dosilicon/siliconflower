@@ -171,10 +171,14 @@ async function* geminiAttempt(req: ProviderStepRequest, state: RetryState): Atte
     if (typeof candidate?.finishReason === "string") rawFinish = candidate.finishReason as string;
     const meta = chunk.usageMetadata as Record<string, number> | undefined;
     if (meta) {
+      const prompt = meta.promptTokenCount ?? 0;
+      // Gemini reports thinking tokens separately from the visible answer; they still spend the
+      // reasoning budget of the turn and must count as completion tokens.
+      const completion = (meta.candidatesTokenCount ?? 0) + (meta.thoughtsTokenCount ?? 0);
       usage = {
-        prompt: meta.promptTokenCount ?? 0,
-        completion: meta.candidatesTokenCount ?? 0,
-        total: meta.totalTokenCount,
+        prompt,
+        completion,
+        total: Math.max(meta.totalTokenCount ?? 0, prompt + completion),
         cached: meta.cachedContentTokenCount ?? 0,
       };
     }

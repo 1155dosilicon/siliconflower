@@ -187,8 +187,8 @@ async function callMcpDiagnostics(
 
 /**
  * Queries diagnostics after an edit: the connected MCP `lsp_diagnostics` tool when it covers
- * the file's language, otherwise the native LSP client (never both). Returns null when there
- * is no server to ask or the query failed.
+ * the file's language (or when the extension has no native language mapping), otherwise the
+ * native LSP client (never both). Returns null when there is no server to ask or the query failed.
  */
 export async function collectDiagnostics(
   filePath: string,
@@ -201,7 +201,8 @@ export async function collectDiagnostics(
   const mcpTool = findLspDiagnosticsTool(opts.mcp);
   const mcpCoversFile = Boolean(
     mcpTool &&
-      (!info ? covered.size === 0 : covered.size === 0 || covered.has(info.language))
+      // Unmapped extensions (e.g. .vue/.zig) have no native client to fall back to: ask MCP.
+      (!info || covered.size === 0 || covered.has(info.language))
   );
 
   if (mcpTool && mcpCoversFile && opts.mcp) {

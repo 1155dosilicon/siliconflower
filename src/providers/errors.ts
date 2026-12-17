@@ -17,13 +17,24 @@ export function isTransientFailure(err: unknown): boolean {
   return status === 408 || status === 429 || (typeof status === "number" && status >= 500);
 }
 
+/** Message text from the several error shapes providers use (Error, SDK error object, `{ error }`). */
+function errorText(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const e = err as { message?: unknown; error?: { message?: string; code?: string } };
+  const own = typeof e?.message === "string" ? e.message : "";
+  return `${e?.error?.message ?? ""} ${e?.error?.code ?? ""} ${own} ${msg}`;
+}
+
 /** The provider's limit on the request size, not a media or parameter rejection. */
 export function isContextOverflow(err: unknown): boolean {
   if (err instanceof ContextOverflowError) return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  const e = err as { error?: { message?: string; code?: string } };
-  const text = `${e?.error?.message ?? ""} ${e?.error?.code ?? ""} ${msg}`;
-  return /context_length|context length|maximum context|context window|prompt is too long|too many tokens|reduce the length|input is too long|exceeds the (model'?s )?(maximum )?context/i.test(text);
+  const text = errorText(err);
+  if (/context_length|context length|maximum context|context window|prompt is too long|too many tokens|reduce the length|input is too long|exceeds the (model'?s )?(maximum )?context/i.test(text)) return true;
+  // Gemini reports a context overflow as "The input token count (X) exceeds the maximum number
+  // of tokens allowed (Y)." That wording can also show up in a refused output ceiling, so it
+  // only counts as a context overflow when it is not an output-limit rejection.
+  if (!/input token count|exceeds the maximum number of tokens/i.test(text)) return false;
+  return !isOutputLimitRejection(err);
 }
 
 export function statusOf(err: unknown): number | undefined {
@@ -38,11 +49,11 @@ export function isPayloadRejection(err: unknown): boolean {
 
 /** The output token parameter was understood but its value is above what the model accepts. */
 export function isOutputLimitRejection(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+  const text = errorText(err);
   return (
     isPayloadRejection(err) &&
-    /max_(completion_)?tokens|max_?output_?tokens|maxoutputtokens/i.test(msg) &&
-    /too large|exceed|maximum|less than|at most|range|between/i.test(msg)
+    /max_(completion_)?tokens|max_?output_?tokens|maxoutputtokens/i.test(text) &&
+    /too large|exceed|maximum|less than|at most|range|between/i.test(text)
   );
 }
 
