@@ -2281,14 +2281,38 @@ describe("the reasoning of a tool-call turn", () => {
 describe("wrapped prompt redraw", () => {
   // Minimal VT100/xterm screen emulator with deferred wrap to verify `readPrompt` leaves
   // zero orphan divider lines (`───`) when the prompt or status bar wraps across terminal rows.
-  function createVirtualTerminal(columns: number) {
+  function createVirtualTerminal(initialColumns: number) {
+    let columns = initialColumns;
     const rows: string[][] = [[]];
+    // soft[r] = row r was ended by auto-wrap, not by a newline (rejoined on resize).
+    let soft: boolean[] = [false];
     let row = 0;
     let col = 0;
     let pendingWrap = false;
 
     const ensureRow = (r: number) => {
-      while (rows.length <= r) rows.push([]);
+      while (rows.length <= r) {
+        rows.push([]);
+        soft.push(false);
+      }
+    };
+
+    const put = (ch: string) => {
+      if (pendingWrap) {
+        soft[row] = true;
+        row++;
+        col = 0;
+        pendingWrap = false;
+        ensureRow(row);
+      }
+      ensureRow(row);
+      while (rows[row]!.length < col) rows[row]!.push(" ");
+      rows[row]![col] = ch;
+      if (col + 1 >= columns) {
+        pendingWrap = true;
+      } else {
+        col++;
+      }
     };
 
     const write = (chunk: string) => {
@@ -2310,6 +2334,7 @@ describe("wrapped prompt redraw", () => {
               ensureRow(row);
               rows[row] = rows[row]!.slice(0, col);
               rows.length = row + 1;
+              soft = soft.slice(0, row + 1);
               pendingWrap = false;
             }
             i += csi[0].length;
@@ -2323,33 +2348,83 @@ describe("wrapped prompt redraw", () => {
         if (ch === "\r") {
           col = 0;
           pendingWrap = false;
-          continue;
-        }
-        if (ch === "\n") {
+        } else if (ch === "\n") {
+          soft[row] = false;
           row++;
           col = 0;
           pendingWrap = false;
           ensureRow(row);
-          continue;
-        }
-        if (pendingWrap) {
-          row++;
-          col = 0;
-          pendingWrap = false;
-        }
-        ensureRow(row);
-        while (rows[row]!.length < col) rows[row]!.push(" ");
-        rows[row]![col] = ch;
-        if (col + 1 >= columns) {
-          pendingWrap = true;
         } else {
-          col++;
+          put(ch);
         }
       }
     };
 
     const lines = () => rows.map((r) => r.join("").trimEnd());
-    return { write, lines };
+
+    /** What xterm/Konsole do on SIGWINCH: rejoin soft-wrapped rows, wrap again at the new width. */
+    const resize = (newColumns: number) => {
+      const logical: string[] = [];
+      let acc = "";
+      for (let r = 0; r < rows.length; r++) {
+        acc += rows[r]!.join("");
+        if (!soft[r]) {
+          logical.push(acc);
+          acc = "";
+        }
+      }
+      if (acc) logical.push(acc);
+
+      // Cursor as a global character index in the stream (one "\n" after each logical line).
+      let cursorIndex = 0;
+      let firstRow = 0;
+      for (const line of logical) {
+        const span = Math.max(1, Math.ceil(line.length / columns));
+        if (row < firstRow + span) {
+          cursorIndex += (row - firstRow) * columns + col;
+          break;
+        }
+        cursorIndex += line.length + 1;
+        firstRow += span;
+      }
+
+      columns = newColumns;
+      rows.length = 0;
+      rows.push([]);
+      soft = [false];
+      row = 0;
+      col = 0;
+      pendingWrap = false;
+      let seen = 0;
+      let placed = false;
+      let cursorRow = 0;
+      let cursorCol = 0;
+      const placeHere = () => {
+        cursorRow = pendingWrap ? row + 1 : row;
+        cursorCol = pendingWrap ? 0 : col;
+        placed = true;
+      };
+      for (const line of logical) {
+        for (const ch of [...line]) {
+          if (!placed && seen === cursorIndex) placeHere();
+          seen++;
+          put(ch);
+        }
+        if (!placed && seen === cursorIndex) placeHere();
+        seen++;
+        soft[row] = false;
+        row++;
+        col = 0;
+        pendingWrap = false;
+        ensureRow(row);
+      }
+      ensureRow(cursorRow);
+      row = cursorRow;
+      col = cursorCol;
+      pendingWrap = false;
+    };
+
+    return { write, lines, resize };
   }
 
   test("visualRowCount and computePromptLayout account for wrapped prompt and status lines", () => {
@@ -2422,6 +2497,52 @@ describe("wrapped prompt redraw", () => {
       const remaining = vt.lines().filter((l) => l.length > 0);
       expect(remaining).toEqual([]);
     }
+  });
+
+  test("resizing the terminal while the prompt is open leaves no orphan divider lines", async () => {
+    const widths = [140, 60, 100, 60];
+    let columns = widths[0]!;
+    const vt = createVirtualTerminal(columns);
+    const input = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      setRawMode: () => {},
+      resume: () => {},
+      pause: () => {},
+    }) as unknown as NodeJS.ReadStream;
+    const output = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      write: (s: string) => {
+        vt.write(s);
+        return true;
+      },
+    }) as unknown as NodeJS.WriteStream;
+    Object.defineProperty(output, "columns", { get: () => columns });
+
+    const message = "faça um teste com o prompt";
+    const promise = readPrompt({
+      input,
+      output,
+      styler: createStyler(false),
+      history: [],
+      getStatusBar: () => "Model: claude-sonnet-4-6  Reasoning: medium  Mode: auto  Tools: 34  Skills: 5  Tokens: 12.4k",
+      onCycleMode: () => {},
+      onCycleReasoning: () => {},
+    });
+
+    input.emit("data", Buffer.from(message, "utf8"));
+    for (const next of widths.slice(1)) {
+      vt.resize(next);
+      columns = next;
+      output.emit("resize");
+    }
+
+    // Only the box dividers remain: no divider left behind at an old wrapping position.
+    expect(vt.lines().filter((line) => line.startsWith("─")).length).toBe(2);
+    expect(vt.lines().some((line) => line.includes(message))).toBe(true);
+
+    input.emit("data", Buffer.from("\r", "utf8"));
+    expect(await promise).toEqual({ type: "submit", text: message });
+    expect(vt.lines().filter((line) => line.length > 0)).toEqual([]);
   });
 
   test("readPrompt accepts highlighted slash command when pressing Enter in suggestion popup", async () => {

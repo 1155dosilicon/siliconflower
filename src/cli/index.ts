@@ -10,7 +10,7 @@ import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, form
 import { handleSlashCommand, SLASH_COMMANDS } from "./commands.js";
 import { loadCommands } from "../commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
-import { readPrompt } from "./prompt.js";
+import { readPrompt, visualRowCount } from "./prompt.js";
 import { getCompletion, getMcpPromptCompletion } from "../services/completion.js";
 import { listWorkspaceFiles } from "../services/file-list.js";
 import type { ProjectMcpProposal } from "../mcp-project.js";
@@ -277,8 +277,12 @@ class LiveRegion {
 
   clear(): void {
     if (!this.enabled || !this.drawn.length) return;
+    // Count the physical rows at the current width: the terminal reflowed the drawn lines if
+    // the window was resized since the last render.
+    const width = Math.max(1, this.out.columns ?? 80);
+    const rows = this.drawn.reduce((sum, line) => sum + visualRowCount(line, width), 0);
     this.out.write("\r");
-    if (this.drawn.length > 1) this.out.write(`\x1b[${this.drawn.length - 1}A`);
+    if (rows > 1) this.out.write(`\x1b[${rows - 1}A`);
     this.out.write("\r\x1b[J");
     this.drawn = [];
   }

@@ -101,7 +101,9 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     let pasting = false;
     let ctrlCCount = 0;
     let renderedLines = 0;
-    let cursorRowOffset = 0;
+    /** Box lines and cursor position of the last draw, to recompute row offsets after a resize. */
+    let drawnLines: string[] = [];
+    let drawnCursorCharPos = 0;
     let unsubscribeWakeup: (() => void) | undefined;
     let finished = false;
     let suggestions: CompletionResult | undefined;
@@ -141,11 +143,13 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
 
     const clearBox = () => {
       if (renderedLines === 0) return;
-      // Move cursor to the top line of the prompt box and clear downward.
+      // Rows from the top of the box to the cursor, recomputed at the current width: after a
+      // resize the terminal reflowed the drawn lines, so any offset saved at the old width is
+      // stale and would leave orphan divider lines above the redrawn box.
+      const { cursorRowOffset } = computePromptLayout(drawnLines, 1, drawnCursorCharPos, cols());
       if (cursorRowOffset > 0) output.write(`\x1b[${cursorRowOffset}A`);
       output.write("\r\x1b[J");
       renderedLines = 0;
-      cursorRowOffset = 0;
     };
 
     const draw = () => {
@@ -179,11 +183,12 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       const cursorCharPos = 2 + [...beforeCursor].length;
       const layout = computePromptLayout(lines, 1, cursorCharPos, width);
       renderedLines = layout.totalRows;
+      drawnLines = lines;
+      drawnCursorCharPos = cursorCharPos;
 
       if (layout.upFromBottom > 0) output.write(`\x1b[${layout.upFromBottom}A`);
       output.write("\r");
       if (layout.cursorCol > 0) output.write(`\x1b[${layout.cursorCol}C`);
-      cursorRowOffset = layout.cursorRowOffset;
     };
 
     const cleanup = () => {

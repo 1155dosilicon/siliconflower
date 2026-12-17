@@ -6,6 +6,9 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **Redimensionamento do terminal no prompt interativo**: `clearBox()` recalcula as linhas visuais do quadro já desenhado na largura atual antes de apagá-lo (ao redimensionar o terminal reflui as linhas, e o deslocamento salvo na largura antiga deixava separadores `─` órfãos empilhados acima do prompt a cada resize), e o `LiveRegion` da saída ao vivo das ferramentas conta as linhas físicas na largura atual ao limpar (`src/cli/prompt.ts`, `src/cli/index.ts`, `tests/regressions.test.ts`).
+
 ## [0.21.0] - 2026-12-16
 
 ### Adicionado
