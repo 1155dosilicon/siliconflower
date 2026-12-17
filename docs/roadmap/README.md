@@ -23,7 +23,7 @@
 | 9 | ✅ mergeada na `main` | `fix/fase-9-auditoria` (apagada) | #41 |
 | 10 | ✅ mergeada na `main` | `fix/fase-10-seguranca` (apagada) | #42 |
 | 11 | ✅ mergeada na `main` | `fix/fase-11-provedores-ferramentas` (apagada) | #43 |
-| 12 | 🔶 implementada na branch `fix/fase-12-servicos-cli` (PR aberto) | `fix/fase-12-servicos-cli` | #44 |
+| 12 | ✅ mergeada na `main` | `fix/fase-12-servicos-cli` (apagada) | #44 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
