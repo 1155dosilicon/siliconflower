@@ -9,7 +9,8 @@ const MAX_BYTES = 200 * 1024; // 200 KB (~1,500 lines max)
 export type LogLevel = "info" | "tool" | "warn" | "error" | "ok";
 
 let ensured = false;
-let isRotating = false;
+/** Serializes rotation and append: a rotation can never overwrite a concurrent log line. */
+let queue: Promise<void> = Promise.resolve();
 
 async function ensure() {
   if (ensured) return;
@@ -23,8 +24,6 @@ async function ensure() {
 }
 
 async function rotateIfNeeded() {
-  if (isRotating) return;
-  isRotating = true;
   try {
     const st = await stat(LOG_FILE).catch(() => null);
     if (st && st.size > MAX_BYTES) {
@@ -36,8 +35,6 @@ async function rotateIfNeeded() {
     }
   } catch {
     /* rotation best-effort */
-  } finally {
-    isRotating = false;
   }
 }
 
@@ -58,15 +55,20 @@ export function redactSecrets(text: string): string {
 }
 
 export async function log(level: LogLevel, msg: string): Promise<void> {
-  await ensure();
-  await rotateIfNeeded();
   const tag = level.toUpperCase().padEnd(5);
   const line = `[${stamp()}] ${tag} ${redactSecrets(msg)}\n`;
-  try {
-    await appendFile(LOG_FILE, line, "utf8");
-  } catch {
-    /* logging must never crash the app */
-  }
+  const task = queue.then(async () => {
+    await ensure();
+    await rotateIfNeeded();
+    try {
+      await appendFile(LOG_FILE, line, "utf8");
+    } catch {
+      /* logging must never crash the app */
+    }
+  });
+  // A failed write must not break the queue for the following calls.
+  queue = task.catch(() => {});
+  await task;
 }
 
 export function logFile(): string {

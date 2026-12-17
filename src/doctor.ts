@@ -8,6 +8,7 @@ import { logFile, redactSecrets } from "./logger.js";
 import { McpManager, type McpServerStatus } from "./mcp.js";
 import { getDefaultShell } from "./platform.js";
 import { findProject } from "./project.js";
+import { resolveProfileModel } from "./providers/profiles.js";
 import { checkProvider } from "./provider-check.js";
 import { ConversationStore } from "./services/conversations.js";
 import { describeFailure, runShell } from "./shell.js";
@@ -144,13 +145,19 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
   }
   if (overrides.baseURL) config.baseURL = overrides.baseURL;
   if (overrides.apiKey) config.apiKey = overrides.apiKey;
-  if (overrides.model) config.model = overrides.model;
+  if (overrides.model) {
+    config.model = overrides.model;
+    // The `main` profile would otherwise win over the global option (see resolveProfileModel).
+    config.modelProfiles = { ...(config.modelProfiles ?? {}), main: overrides.model };
+  }
 
   const where = configFile();
+  // A config with only `modelProfiles.main` is valid: the model is the one the agent would use.
+  const model = resolveProfileModel(config, "main");
   const missing = [
     config.baseURL ? "" : "o endereço base (baseURL)",
     config.apiKey ? "" : "a chave de API (apiKey)",
-    config.model ? "" : "o modelo (model)",
+    model ? "" : "o modelo (model ou modelProfiles.main)",
   ].filter(Boolean);
   if (missing.length) {
     return { check: { ...check, status: "fail", detail: `${where}; falta ${missing.join(", ")}`, hint: CONFIG_HINT }, config, usable: false };
@@ -174,7 +181,7 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
   }
   const active = ENV_NAMES.filter((name) => process.env[name]?.trim());
   const items = active.length ? [`variáveis de ambiente em uso no lugar do arquivo: ${active.join(", ")}`] : undefined;
-  return { check: { ...check, status: "ok", detail: `${where}; modelo ${config.model} em ${host}`, items }, config, usable: true };
+  return { check: { ...check, status: "ok", detail: `${where}; modelo ${model} em ${host}`, items }, config, usable: true };
 }
 
 function providerHint(status: number | undefined): string {
@@ -190,7 +197,7 @@ async function checkProviderAccess(config: AppConfig | null, usable: boolean, of
   const check = { id: "provider", title: "Provedor de IA" };
   if (!config || !usable) return { ...check, status: "skip", detail: "não testado: a configuração está incompleta" };
   if (offline) return { ...check, status: "skip", detail: "não testado (--offline)" };
-  const result = await checkProvider(config, fetchImpl);
+  const result = await checkProvider({ ...config, model: resolveProfileModel(config, "main") }, fetchImpl);
   if (result.ok) return { ...check, status: "ok", detail: result.message };
   return { ...check, status: "fail", detail: result.message, hint: providerHint(result.status) };
 }
@@ -261,7 +268,8 @@ async function checkMcp(config: AppConfig | null, offline: boolean, known: Docto
     ...check,
     // The native tools keep working without them: a warning, not a failure.
     status: "warn",
-    detail: `${failed} de ${plural(statuses.length, "servidor", "servidores")} não conectou`,
+    // Disabled servers are counted in `items` above but not in the denominator: they were not tried.
+    detail: `${failed} de ${plural(active.length, "servidor", "servidores")} não conectou`,
     items,
     hint: "Um `command` que o agente não acha costuma ser o PATH (comum com `npx` do nvm, que não está no `PATH` de um shell não interativo): use o caminho completo no config.json. Num servidor por `url`, confira o endereço e os `headers`.",
   };

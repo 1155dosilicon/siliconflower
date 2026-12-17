@@ -28,10 +28,9 @@ export interface MoneyCost {
 export function parsePrices(value: unknown): PriceTable | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: PriceTable = {};
-  const num = (raw: unknown): number | undefined => {
-    const n = Number(raw);
-    return raw !== undefined && raw !== null && raw !== "" && Number.isFinite(n) && n >= 0 ? n : undefined;
-  };
+  // Only real JSON numbers count: Number(true)/Number([5])/Number("5") must not become prices.
+  const num = (raw: unknown): number | undefined =>
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : undefined;
   for (const [rawKey, rawPrice] of Object.entries(value as Record<string, unknown>)) {
     const key = rawKey.trim();
     if (!key || !rawPrice || typeof rawPrice !== "object" || Array.isArray(rawPrice)) continue;

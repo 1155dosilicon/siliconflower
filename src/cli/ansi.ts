@@ -70,14 +70,18 @@ export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     "
   let oldNo = 0;
   let newNo = 0;
   let inHunk = false;
+  let seenHunk = false;
   const gutter = (oldNum: string, newNum: string) => `${oldNum.padStart(4)} ${newNum.padStart(4)} │ `;
   for (const line of lines) {
-    if (line.startsWith("+++") || line.startsWith("---")) {
+    // `---`/`+++` are file headers only before the first hunk. Inside a hunk they can be
+    // content lines (a removal whose text starts with `--`, an addition starting with `++`).
+    if (!seenHunk && (line.startsWith("+++") || line.startsWith("---"))) {
       inHunk = false;
       rendered.push(`${indent}${styler.bold(styler.gray(line))}`);
       continue;
     }
     if (line.startsWith("@@")) {
+      seenHunk = true;
       const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (match) {
         oldNo = Number(match[1]);
@@ -115,7 +119,7 @@ export function visibleLength(text: string): number {
 }
 
 export function divider(columns = process.stdout.columns ?? 80, styler = createStyler()): string {
-  const width = Math.max(20, Math.min(columns, 140));
+  const width = Math.max(1, Math.min(Math.floor(columns) || 1, 140));
   return styler.gray("─".repeat(width));
 }
 

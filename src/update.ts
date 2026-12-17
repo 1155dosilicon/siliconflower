@@ -319,7 +319,7 @@ export async function runUpgrade(opts: UpgradeOptions = {}): Promise<UpgradeResu
 
   let release: ReleaseInfo;
   try {
-    release = await fetchLatestRelease({ fetchImpl, apiUrl: opts.apiUrl, timeoutMs: opts.timeoutMs });
+    release = await fetchLatestRelease({ fetchImpl, apiUrl: opts.apiUrl, timeoutMs: opts.timeoutMs, signal: opts.signal });
   } catch (e) {
     return fail(`Não consegui consultar a última release: ${reason(e)}.`);
   }

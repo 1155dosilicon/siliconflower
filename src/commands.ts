@@ -117,14 +117,46 @@ export async function loadCommands(
 /**
  * Expands a custom command with the typed arguments: `$ARGUMENTS` is replaced everywhere it
  * appears; without the placeholder the arguments are appended at the end.
+ *
+ * Arguments are inserted literally: `$&`, `$$` or `$'` typed by the user stay as typed instead
+ * of being interpreted as `String.replace` patterns. Without arguments, only the whitespace
+ * around the removed placeholder is cleaned up, so indentation and code in the prompt survive.
  */
 export function expandCommand(command: Pick<CommandDef, "prompt">, args: string): string {
   const typed = args.trim();
-  if (command.prompt.includes("$ARGUMENTS")) {
-    const expanded = command.prompt.replaceAll("$ARGUMENTS", typed).trim();
-    // With no arguments at all, the placeholder would leave double spaces where it stood.
-    return typed ? expanded : expanded.replace(/[ \t]{2,}/g, " ");
+  if (!command.prompt.includes("$ARGUMENTS")) {
+    if (!typed) return command.prompt;
+    return `${command.prompt}\n\n${typed}`;
   }
-  if (!typed) return command.prompt;
-  return `${command.prompt}\n\n${typed}`;
+  if (typed) return command.prompt.replaceAll("$ARGUMENTS", () => typed).trim();
+  return command.prompt
+    .split("\n")
+    .map(removeArgumentsFromLine)
+    .join("\n")
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .trimEnd();
+}
+
+/**
+ * Removes `$ARGUMENTS` from one line when there are no arguments. Only the horizontal whitespace
+ * at the place where the placeholder stood is adjusted (one space between two remaining words,
+ * none at the edges); spacing and indentation elsewhere in the line are kept as written.
+ */
+function removeArgumentsFromLine(line: string): string {
+  if (!line.includes("$ARGUMENTS")) return line;
+  const parts = line.split("$ARGUMENTS");
+  let out = parts[0]!;
+  for (let i = 1; i < parts.length; i++) {
+    const right = parts[i]!;
+    const leftWs = /[ \t]*$/.exec(out)![0];
+    const rightWs = /^[ \t]*/.exec(right)![0];
+    const left = out.slice(0, out.length - leftWs.length);
+    const rest = right.slice(rightWs.length);
+    const hasBefore = left.length > 0;
+    const hasAfter = rest.length > 0 || parts.slice(i + 1).some((part) => part.trim().length > 0);
+    if (!hasBefore) out = rest;
+    else if (!hasAfter) out = left;
+    else out = `${left}${leftWs || rightWs ? " " : ""}${rest}`;
+  }
+  return out;
 }

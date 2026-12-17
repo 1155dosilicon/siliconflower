@@ -382,6 +382,9 @@ export async function sendSubagentMessage(
       isError: true,
     };
   }
+  // Claim the session synchronously, before the first await below: two concurrent follow-ups
+  // must not both pass the check and run over the same history.
+  session.running = true;
 
   session.history.push({ role: "user", content: message });
   const mcp = extra?.mcp ?? session.mcp;
@@ -422,6 +425,9 @@ export async function sendSubagentMessage(
     return { result: res, isError: false };
   } catch (err) {
     return { result: `Erro ao executar subagente: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+  } finally {
+    // runSubagentExecution clears it too, but the prompt build above can fail before it starts.
+    session.running = false;
   }
 }
 

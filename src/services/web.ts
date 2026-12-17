@@ -169,6 +169,8 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Upgrade-Insecure-Requests": "1",
 };
 
+const USER_CANCELLED_MSG = "cancelado pelo usuário";
+
 /**
  * Fetches content from a URL and converts HTML to clean markdown.
  */
@@ -184,12 +186,22 @@ export async function webFetch(
     targetUrl = `https://${targetUrl}`;
   }
 
+  if (options.signal?.aborted) {
+    await log("error", `[web_fetch erro] ${targetUrl}: ${USER_CANCELLED_MSG}`);
+    return {
+      url: targetUrl,
+      content: `Erro ao buscar URL '${targetUrl}': ${USER_CANCELLED_MSG}`,
+      isError: true,
+    };
+  }
+
+  const controller = new AbortController();
   try {
     await log("info", `[web_fetch] Requisitando URL: ${targetUrl}`);
-    const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const onExternalAbort = () => controller.abort();
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
     try {
       const { response, url: finalUrl } = await fetchPublicWithRedirects(
         targetUrl,
@@ -237,9 +249,12 @@ export async function webFetch(
       options.signal?.removeEventListener("abort", onExternalAbort);
     }
   } catch (err: any) {
-    const errorMsg = err.name !== "AbortError"
-      ? err.message || String(err)
-      : options.signal?.aborted ? "cancelado pelo usuário" : `Tempo limite de ${timeoutMs}ms excedido`;
+    const aborted = err?.name === "AbortError" || controller.signal.aborted;
+    const errorMsg = !aborted
+      ? err?.message || String(err)
+      : options.signal?.aborted
+        ? USER_CANCELLED_MSG
+        : `Tempo limite de ${timeoutMs}ms excedido`;
     await log("error", `[web_fetch erro] ${targetUrl}: ${errorMsg}`);
     return {
       url: targetUrl,
@@ -566,16 +581,21 @@ export async function webSearch(
   maxResults = 8,
   signal?: AbortSignal
 ): Promise<{ query: string; results: SearchResult[]; isError: boolean; error?: string }> {
+  if (signal?.aborted) {
+    await log("error", `[web_search erro] '${query}': ${USER_CANCELLED_MSG}`);
+    return { query, results: [], isError: true, error: USER_CANCELLED_MSG };
+  }
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     maxResults = clampNumber(maxResults, 1, 20, 8);
     await log("info", `[web_search] Pesquisando web por: '${query}'`);
     const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
 
-    const controller = new AbortController();
     timer = setTimeout(() => controller.abort(), 15000);
     const onExternalAbort = () => controller.abort();
     signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (signal?.aborted) controller.abort();
 
     try {
       const res = await fetch(searchUrl, {
@@ -612,7 +632,12 @@ export async function webSearch(
       signal?.removeEventListener("abort", onExternalAbort);
     }
   } catch (err: any) {
-    const errorMsg = err.name === "AbortError" ? "Tempo limite de busca excedido" : err.message || String(err);
+    const aborted = err?.name === "AbortError" || controller.signal.aborted;
+    const errorMsg = aborted
+      ? signal?.aborted
+        ? USER_CANCELLED_MSG
+        : "Tempo limite de busca excedido"
+      : err?.message || String(err);
     await log("error", `[web_search erro] '${query}': ${errorMsg}`);
     return { query, results: [], isError: true, error: errorMsg };
   } finally {

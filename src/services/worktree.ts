@@ -115,7 +115,11 @@ export async function exitWorktree(
   try {
     const requestedPath = resolve(cwd, worktreePath);
     const worktrees = await listWorktrees(cwd);
-    const registered = worktrees.find((tree) => resolve(tree.path).toLowerCase() === requestedPath.toLowerCase());
+    // Case folding is only right on case-insensitive filesystems: on Linux two paths that differ
+    // in case are different folders, so a wrong-case path must not match a registered worktree.
+    const comparable = (path: string) => (process.platform === "linux" ? path : path.toLowerCase());
+    const wanted = comparable(requestedPath);
+    const registered = worktrees.find((tree) => comparable(resolve(tree.path)) === wanted);
     if (!registered) {
       return { result: `Worktree não registrado neste repositório: ${requestedPath}`, isError: true };
     }

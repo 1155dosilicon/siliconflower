@@ -4,7 +4,8 @@ import { randomBytes } from "node:crypto";
 import { tempSiblingPath } from "../fs-util.js";
 import type { ChatMessage, TodoItem } from "../types.js";
 
-const VALID_ID = /^[a-z0-9-]{1,64}$/;
+/** Conversation ids: the store and the MCP server validate with the same rule. */
+export const VALID_ID = /^[a-z0-9-]{1,64}$/;
 const HEADER_MAX_BYTES = 16 * 1024;
 const RENAME_ATTEMPTS = 5;
 const TITLE_MAX_CHARS = 80;

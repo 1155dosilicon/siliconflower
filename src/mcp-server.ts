@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { ConversationStore } from "./services/conversations.js";
+import { ConversationStore, VALID_ID } from "./services/conversations.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
 import { killProcessTree } from "./shell.js";
 import { log } from "./logger.js";
@@ -180,7 +180,7 @@ export function parseAsk(args: Record<string, unknown>, base: string): AskReques
   if (message.length > MAX_MESSAGE_CHARS) throw new ToolInputError(`message tem ${message.length} caracteres; o limite é ${MAX_MESSAGE_CHARS}.`);
   const cwd = resolveCwd(args.cwd, base);
   const conversationId = str(args.conversation_id, "conversation_id");
-  if (conversationId && !/^[A-Za-z0-9_-]{1,100}$/.test(conversationId)) throw new ToolInputError("conversation_id inválido.");
+  if (conversationId && !VALID_ID.test(conversationId)) throw new ToolInputError("conversation_id inválido.");
   const mode = str(args.mode, "mode");
   if (mode && !(MODES as readonly string[]).includes(mode)) throw new ToolInputError(`mode deve ser um de: ${MODES.join(", ")}.`);
   const reasoning = str(args.reasoning, "reasoning");
@@ -334,7 +334,7 @@ async function listConversations(args: Record<string, unknown>, base: string): P
 
 async function readConversation(args: Record<string, unknown>, base: string): Promise<CallToolResult> {
   const id = str(args.conversation_id, "conversation_id");
-  if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new ToolInputError("conversation_id inválido.");
+  if (!id || !VALID_ID.test(id)) throw new ToolInputError("conversation_id inválido.");
   const cwd = resolveCwd(args.cwd, base);
   const last = count(args.last, DEFAULT_READ, MAX_READ);
   const store = new ConversationStore(join(getWorkspaceDataDir(cwd), "sessions"));
@@ -398,7 +398,11 @@ interface InProcessDeps {
   stream?: typeof streamChat;
   signal?: AbortSignal;
   onProgress?: (line: string) => void;
-  runtimeFor: (cwd: string) => WorkspaceRuntime;
+  /**
+   * Reserves the warm runtime of the folder for one ask. The caller must invoke `release`
+   * when the ask ends, so the LRU never closes a runtime still in use.
+   */
+  runtimeFor: (cwd: string) => { runtime: WorkspaceRuntime; release: () => void };
 }
 
 /**
@@ -424,48 +428,53 @@ async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<As
     return { result: null, failure: e instanceof Error ? e.message : String(e) };
   }
 
-  const store = new ConversationStore(join(getWorkspaceDataDir(req.cwd), "sessions"));
-  const session = new AgentSession(config, overrides, {
-    store,
-    interactive: false,
-    cwd: req.cwd,
-    runtime: deps.runtimeFor(req.cwd),
-    ...(deps.stream ? { stream: deps.stream } : {}),
-  });
-  const stopProgress = session.onStreamEvent((ev) => {
-    if (ev.type !== "tool_call") return;
-    const args = ev.args.length > 200 ? `${ev.args.slice(0, 199)}…` : ev.args;
-    deps.onProgress?.(`${ev.name} ${args}`);
-  });
-  // Cancelling the MCP call (or closing the server) aborts the running turn in-process.
-  const onAbort = () => session.cancel();
-  deps.signal?.addEventListener("abort", onAbort, { once: true });
+  const hold = deps.runtimeFor(req.cwd);
   let result: RunResult | null = null;
   let failure: string | undefined;
   try {
-    await session.loadConversations({ resumeLatest: Boolean(req.continueLatest) && !req.conversationId });
-    if (req.conversationId) {
-      if (!(await session.resumeConversation(req.conversationId))) {
-        failure = `não achei a conversa ${req.conversationId} neste projeto.`;
+    const store = new ConversationStore(join(getWorkspaceDataDir(req.cwd), "sessions"));
+    const session = new AgentSession(config, overrides, {
+      store,
+      interactive: false,
+      cwd: req.cwd,
+      runtime: hold.runtime,
+      ...(deps.stream ? { stream: deps.stream } : {}),
+    });
+    const stopProgress = session.onStreamEvent((ev) => {
+      if (ev.type !== "tool_call") return;
+      const args = ev.args.length > 200 ? `${ev.args.slice(0, 199)}…` : ev.args;
+      deps.onProgress?.(`${ev.name} ${args}`);
+    });
+    // Cancelling the MCP call (or closing the server) aborts the running turn in-process.
+    const onAbort = () => session.cancel();
+    deps.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await session.loadConversations({ resumeLatest: Boolean(req.continueLatest) && !req.conversationId });
+      if (req.conversationId) {
+        if (!(await session.resumeConversation(req.conversationId))) {
+          failure = `não achei a conversa ${req.conversationId} neste projeto.`;
+        }
       }
-    }
-    if (!failure && !deps.signal?.aborted) {
-      await session.start();
-      if (deps.signal?.aborted) {
-        return { result: null, cancelled: true };
+      if (!failure && !deps.signal?.aborted) {
+        await session.start();
+        if (deps.signal?.aborted) {
+          return { result: null, cancelled: true };
+        }
+        result = await runTurn(
+          session,
+          { prompt: req.message, uploads, quiet: true },
+          { out: () => {}, err: () => {} }
+        );
       }
-      result = await runTurn(
-        session,
-        { prompt: req.message, uploads, quiet: true },
-        { out: () => {}, err: () => {} }
-      );
+    } catch (e) {
+      failure = e instanceof Error ? e.message : String(e);
+    } finally {
+      deps.signal?.removeEventListener("abort", onAbort);
+      stopProgress();
+      await Promise.allSettled([session.close(), session.killAllBackgroundTasks()]);
     }
-  } catch (e) {
-    failure = e instanceof Error ? e.message : String(e);
   } finally {
-    deps.signal?.removeEventListener("abort", onAbort);
-    stopProgress();
-    await Promise.allSettled([session.close(), session.killAllBackgroundTasks()]);
+    hold.release();
   }
   if (deps.signal?.aborted || result?.cancelled) return { result: null, cancelled: true };
   return { result, failure };
@@ -476,26 +485,39 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
   const command = options.command ?? selfCommand();
   const inProcess = !options.command;
   // Warm runtimes: one per workspace folder, so MCP servers are spawned once across asks.
-  const runtimes = new Map<string, WorkspaceRuntime>();
-  const runtimeFor = (cwd: string): WorkspaceRuntime => {
+  // Each ask reserves its runtime while it runs; the LRU only closes idle runtimes, so a 9th
+  // concurrent workspace never tears down the MCP servers of an ask still in progress.
+  const runtimes = new Map<string, { runtime: WorkspaceRuntime; active: number }>();
+  const evictIdleRuntimes = (): void => {
+    for (const [key, entry] of runtimes) {
+      if (runtimes.size <= MAX_WORKSPACES) return;
+      if (entry.active > 0) continue;
+      runtimes.delete(key);
+      void entry.runtime.close().catch(() => {});
+    }
+  };
+  const runtimeFor = (cwd: string): { runtime: WorkspaceRuntime; release: () => void } => {
     const key = resolve(cwd);
-    const existing = runtimes.get(key);
-    if (existing) {
+    let entry = runtimes.get(key);
+    if (entry) {
       // Refresh LRU order.
       runtimes.delete(key);
-      runtimes.set(key, existing);
-      return existing;
+    } else {
+      entry = { runtime: new WorkspaceRuntime(key), active: 0 };
     }
-    const runtime = new WorkspaceRuntime(key);
-    runtimes.set(key, runtime);
-    while (runtimes.size > MAX_WORKSPACES) {
-      const oldestKey = runtimes.keys().next().value as string | undefined;
-      if (!oldestKey || oldestKey === key) break;
-      const oldest = runtimes.get(oldestKey);
-      runtimes.delete(oldestKey);
-      void oldest?.close().catch(() => {});
-    }
-    return runtime;
+    runtimes.set(key, entry);
+    entry.active++;
+    evictIdleRuntimes();
+    let released = false;
+    return {
+      runtime: entry.runtime,
+      release: () => {
+        if (released) return;
+        released = true;
+        entry.active = Math.max(0, entry.active - 1);
+        evictIdleRuntimes();
+      },
+    };
   };
   // Aborted when the client goes away: runs still going must not outlive the server.
   const shutdown = new AbortController();
@@ -560,7 +582,7 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
   server.stopRuns = async () => {
     shutdown.abort();
     await Promise.allSettled([...running]);
-    const all = [...runtimes.values()];
+    const all = [...runtimes.values()].map((entry) => entry.runtime);
     runtimes.clear();
     await Promise.allSettled(all.map((runtime) => runtime.close()));
   };

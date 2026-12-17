@@ -32,6 +32,11 @@ program
   .option("--resume <id>", "continue the saved conversation with this id")
   .action(async (_opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
+    // A bare word that is not a known command must not fall through to the default action
+    // (interactive CLI or help, exit 0): reject it with a non-zero exit.
+    if (cmd.args.length > 0) {
+      throw new Error(`comando desconhecido: "${cmd.args[0]}". Rode \`siliconflower --help\` para ver os comandos.`);
+    }
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
       program.outputHelp();
       console.log('\nPara usar sem terminal interativo (scripts/pipes), rode `siliconflower run "mensagem"`.');
@@ -62,91 +67,100 @@ program
   .option("--max-minutes <n>", "minutes of the turn before it stops; 0 = no limit (default: askAfterMinutes)")
   .action(async (words: string[], _opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
-    const { buildPrompt, readStdin, readUploads, runTurn } = await import("./run.js");
-    if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
-    const limits = {
-      askAfterSteps: limitOption(opts.maxSteps, "--max-steps"),
-      askAfterTokens: limitOption(opts.maxTokens, "--max-tokens"),
-      askAfterMinutes: limitOption(opts.maxMinutes, "--max-minutes"),
-    };
-    const stdinIsTTY = Boolean(process.stdin.isTTY);
-    let piped: string | undefined;
-    if (opts.stdin || !words.length) {
-      if (stdinIsTTY) {
-        if (!words.length) throw new Error('escreva a mensagem: siliconflower run "o que fazer"');
-      } else {
-        piped = await readStdin();
-      }
-    }
-    const prompt = buildPrompt(words, piped);
-    const uploads = await readUploads(opts.attach ?? []);
-    if (!prompt && !uploads.length) throw new Error("a mensagem está vazia.");
-
-    // Someone can answer only when stdin is still a terminal (not used up by a pipe).
-    const interactive = stdinIsTTY && piped === undefined && Boolean(process.stderr.isTTY);
-    const resolved = await resolveRun(opts, { interactive });
-    if (limits.askAfterSteps !== undefined) resolved.config.askAfterSteps = askAfterSteps(limits.askAfterSteps);
-    if (limits.askAfterTokens !== undefined) resolved.config.askAfterTokens = askAfterTokens(limits.askAfterTokens);
-    if (limits.askAfterMinutes !== undefined) resolved.config.askAfterMinutes = askAfterMinutes(limits.askAfterMinutes);
-    await log("info", "=== siliconflower iniciado por run ===");
-    const { AgentSession } = await import("./session.js");
-    const { ConversationStore } = await import("./services/conversations.js");
-    const store = new ConversationStore(join(getWorkspaceDataDir(process.cwd()), "sessions"));
-    const session = new AgentSession(resolved.config, resolved.overrides, {
-      store,
-      interactive,
-      ...(interactive ? { confirmProjectMcp: confirmProjectMcpAtTerminal } : {}),
-    });
-    const err = (text: string) => void process.stderr.write(text);
-
-    let exitCode = 1;
-    let interrupted = false;
-    const onSigint = () => {
-      if (interrupted || !session.cancel()) process.exit(130);
-      interrupted = true;
-    };
-    process.on("SIGINT", onSigint);
-    // Killed from outside (the MCP server cancelling a call, a closed terminal). Background
-    // commands run in their own process groups, so a kill of this one does not reach them:
-    // end them before going, or they are orphaned.
-    const terminationSignals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
-    const onTerminate = () => {
-      session.cancel();
-      void Promise.race([
-        Promise.allSettled([session.killAllBackgroundTasks(), session.close()]),
-        new Promise((done) => setTimeout(done, TERMINATE_TIMEOUT_MS)),
-      ]).then(() => process.exit(143));
-    };
-    for (const signal of terminationSignals) process.once(signal, onTerminate);
+    const { buildPrompt, formatRunErrorJson, readStdin, readUploads, runTurn } = await import("./run.js");
     try {
-      if (opts.resume) {
-        await session.loadConversations();
-        if (!(await session.resumeConversation(String(opts.resume)))) {
-          throw new Error(`não achei a conversa ${opts.resume} neste projeto.`);
+      if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
+      const limits = {
+        askAfterSteps: limitOption(opts.maxSteps, "--max-steps"),
+        askAfterTokens: limitOption(opts.maxTokens, "--max-tokens"),
+        askAfterMinutes: limitOption(opts.maxMinutes, "--max-minutes"),
+      };
+      const stdinIsTTY = Boolean(process.stdin.isTTY);
+      let piped: string | undefined;
+      if (opts.stdin || !words.length) {
+        if (stdinIsTTY) {
+          if (!words.length) throw new Error('escreva a mensagem: siliconflower run "o que fazer"');
+        } else {
+          piped = await readStdin();
         }
-      } else {
-        await session.loadConversations({ resumeLatest: Boolean(opts.continue) });
       }
-      await session.start();
-      const startError = session.getState().error;
-      if (startError && !opts.quiet) err(`Aviso: ${startError}\n`);
-      const result = await runTurn(
-        session,
-        { prompt, uploads, stream: Boolean(process.stdout.isTTY), json: Boolean(opts.json), quiet: Boolean(opts.quiet) },
-        { out: (text) => void process.stdout.write(text), err, ask: interactive ? askAtTerminal : undefined }
-      );
-      exitCode = result.ok ? 0 : result.cancelled ? 130 : 1;
-    } finally {
-      process.off("SIGINT", onSigint);
-      for (const signal of terminationSignals) process.off(signal, onTerminate);
-      await Promise.race([
-        Promise.allSettled([session.close(), session.killAllBackgroundTasks()]),
-        new Promise((done) => setTimeout(done, 5_000)),
-      ]);
+      const prompt = buildPrompt(words, piped);
+      const uploads = await readUploads(opts.attach ?? []);
+      if (!prompt && !uploads.length) throw new Error("a mensagem está vazia.");
+
+      // Someone can answer only when stdin is still a terminal (not used up by a pipe).
+      const interactive = stdinIsTTY && piped === undefined && Boolean(process.stderr.isTTY);
+      const resolved = await resolveRun(opts, { interactive });
+      if (limits.askAfterSteps !== undefined) resolved.config.askAfterSteps = askAfterSteps(limits.askAfterSteps);
+      if (limits.askAfterTokens !== undefined) resolved.config.askAfterTokens = askAfterTokens(limits.askAfterTokens);
+      if (limits.askAfterMinutes !== undefined) resolved.config.askAfterMinutes = askAfterMinutes(limits.askAfterMinutes);
+      await log("info", "=== siliconflower iniciado por run ===");
+      const { AgentSession } = await import("./session.js");
+      const { ConversationStore } = await import("./services/conversations.js");
+      const store = new ConversationStore(join(getWorkspaceDataDir(process.cwd()), "sessions"));
+      const session = new AgentSession(resolved.config, resolved.overrides, {
+        store,
+        interactive,
+        ...(interactive ? { confirmProjectMcp: confirmProjectMcpAtTerminal } : {}),
+      });
+      const err = (text: string) => void process.stderr.write(text);
+
+      let exitCode = 1;
+      let interrupted = false;
+      const onSigint = () => {
+        if (interrupted || !session.cancel()) process.exit(130);
+        interrupted = true;
+      };
+      process.on("SIGINT", onSigint);
+      // Killed from outside (the MCP server cancelling a call, a closed terminal). Background
+      // commands run in their own process groups, so a kill of this one does not reach them:
+      // end them before going, or they are orphaned.
+      const terminationSignals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
+      const onTerminate = () => {
+        session.cancel();
+        void Promise.race([
+          Promise.allSettled([session.killAllBackgroundTasks(), session.close()]),
+          new Promise((done) => setTimeout(done, TERMINATE_TIMEOUT_MS)),
+        ]).then(() => process.exit(143));
+      };
+      for (const signal of terminationSignals) process.once(signal, onTerminate);
+      try {
+        if (opts.resume) {
+          await session.loadConversations();
+          if (!(await session.resumeConversation(String(opts.resume)))) {
+            throw new Error(`não achei a conversa ${opts.resume} neste projeto.`);
+          }
+        } else {
+          await session.loadConversations({ resumeLatest: Boolean(opts.continue) });
+        }
+        await session.start();
+        const startError = session.getState().error;
+        if (startError && !opts.quiet) err(`Aviso: ${startError}\n`);
+        const result = await runTurn(
+          session,
+          { prompt, uploads, stream: Boolean(process.stdout.isTTY), json: Boolean(opts.json), quiet: Boolean(opts.quiet) },
+          { out: (text) => void process.stdout.write(text), err, ask: interactive ? askAtTerminal : undefined }
+        );
+        exitCode = result.ok ? 0 : result.cancelled ? 130 : 1;
+      } finally {
+        process.off("SIGINT", onSigint);
+        for (const signal of terminationSignals) process.off(signal, onTerminate);
+        await Promise.race([
+          Promise.allSettled([session.close(), session.killAllBackgroundTasks()]),
+          new Promise((done) => setTimeout(done, 5_000)),
+        ]);
+      }
+      // Flushed before process.exit, which is needed: an MCP handle could keep the process running.
+      await new Promise<void>((done) => process.stdout.write("", () => done()));
+      process.exit(exitCode);
+    } catch (error) {
+      // `run --json` promises one JSON line with `error` for scripts; preflight failures
+      // (missing/invalid config, bad --max-steps, missing attachment) happen before the turn.
+      if (opts.json) {
+        await new Promise<void>((done) => process.stdout.write(formatRunErrorJson(error), () => done()));
+      }
+      throw error;
     }
-    // Flushed before process.exit, which is needed: an MCP handle could keep the process running.
-    await new Promise<void>((done) => process.stdout.write("", () => done()));
-    process.exit(exitCode);
   });
 
 /** A limit given on the command line: a whole number from 0 up, or absent. */
@@ -209,7 +223,14 @@ program
     // when the client starts the server, not on every call.
     const config = (await configExists()) ? await loadConfig() : null;
     if (!config) throw new ConfigRequiredError();
-    if (!isValid({ ...config, ...(opts.baseUrl ? { baseURL: opts.baseUrl } : {}), ...(opts.apiKey ? { apiKey: opts.apiKey } : {}) })) {
+    if (
+      !isValid({
+        ...config,
+        ...(opts.baseUrl ? { baseURL: opts.baseUrl } : {}),
+        ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+        ...(opts.model ? { model: opts.model } : {}),
+      })
+    ) {
       throw new ConfigRequiredError();
     }
     // The global options reach each run as the variables loadConfig already reads (the key

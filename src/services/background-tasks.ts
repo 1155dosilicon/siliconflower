@@ -77,13 +77,22 @@ export class BackgroundTasks {
   }
 
   private pruneFinishedTasks(): void {
-    const finishedIds = [...this.tasks.entries()]
-      .filter(([, t]) => t.status !== "running")
-      .map(([id]) => id);
-    const excess = finishedIds.length - MAX_FINISHED_TASKS;
+    const finished = [...this.tasks.entries()].filter(([, t]) => t.status !== "running");
+    const excess = finished.length - MAX_FINISHED_TASKS;
     if (excess <= 0) return;
-    // Map preserves insertion order, so the oldest finished tasks are pruned first.
-    for (const id of finishedIds.slice(0, excess)) this.tasks.delete(id);
+    // Prune by completion time, not by insertion (start) order: a task started long ago that
+    // just finished is the most recent result and must outlive older finished tasks. The sort
+    // is stable, so insertion order breaks ties.
+    finished.sort(([, a], [, b]) => {
+      const at = Date.parse(a.completedAt ?? a.startedAt);
+      const bt = Date.parse(b.completedAt ?? b.startedAt);
+      const aKnown = Number.isFinite(at);
+      const bKnown = Number.isFinite(bt);
+      if (aKnown && bKnown && at !== bt) return at - bt;
+      if (aKnown !== bKnown) return aKnown ? -1 : 1;
+      return 0;
+    });
+    for (const [id] of finished.slice(0, excess)) this.tasks.delete(id);
   }
 
   register(task: BackgroundTaskRecord): void {

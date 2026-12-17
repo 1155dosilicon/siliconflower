@@ -22,6 +22,8 @@ export interface PromptOptions {
   subscribeWakeup?: (emit: (text: string) => void) => () => void;
   /** Autocomplete for `@arquivo` and `/comando` (Tab accepts, ↑/↓ select, Esc closes). */
   getSuggestions?: (text: string, cursor: number) => CompletionResult | undefined;
+  /** Called on terminal resize after the prompt box is erased, before it is redrawn. */
+  redrawHeader?: (columns: number) => void;
 }
 
 const PASTE_START = "\x1b[200~";
@@ -225,7 +227,11 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       resolve(ev);
     };
 
-    const onResize = () => draw();
+    const onResize = () => {
+      clearBox();
+      opts.redrawHeader?.(cols());
+      draw();
+    };
 
     const insert = (str: string) => {
       text = text.slice(0, cursor) + str + text.slice(cursor);
