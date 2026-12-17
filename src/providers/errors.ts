@@ -1,15 +1,8 @@
 /**
- * Error classification shared by the provider adapters and the OpenAI-compatible loop.
- * Kept free of SDK types: the adapters throw plain objects shaped like the OpenAI SDK error
+ * Error classification shared by the OpenAI-compatible loop and the provider helpers.
+ * Kept free of SDK types: providers throw plain objects shaped like the OpenAI SDK error
  * (`{ status, message, headers, error }`), which is what the retry rules read.
  */
-
-export class ContextOverflowError extends Error {
-  constructor(readonly cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause));
-    this.name = "ContextOverflowError";
-  }
-}
 
 /** Rate limit or a provider-side failure: the same request usually works again a moment later. */
 export function isTransientFailure(err: unknown): boolean {
@@ -27,12 +20,11 @@ function errorText(err: unknown): string {
 
 /** The provider's limit on the request size, not a media or parameter rejection. */
 export function isContextOverflow(err: unknown): boolean {
-  if (err instanceof ContextOverflowError) return true;
   const text = errorText(err);
   if (/context_length|context length|maximum context|context window|prompt is too long|too many tokens|reduce the length|input is too long|exceeds the (model'?s )?(maximum )?context/i.test(text)) return true;
-  // Gemini reports a context overflow as "The input token count (X) exceeds the maximum number
-  // of tokens allowed (Y)." That wording can also show up in a refused output ceiling, so it
-  // only counts as a context overflow when it is not an output-limit rejection.
+  // Some gateways report a context overflow as "The input token count (X) exceeds the maximum
+  // number of tokens allowed (Y)." That wording can also show up in a refused output ceiling,
+  // so it only counts as a context overflow when it is not an output-limit rejection.
   if (!/input token count|exceeds the maximum number of tokens/i.test(text)) return false;
   return !isOutputLimitRejection(err);
 }
@@ -53,8 +45,61 @@ export function isOutputLimitRejection(err: unknown): boolean {
   return (
     isPayloadRejection(err) &&
     /max_(completion_)?tokens|max_?output_?tokens|maxoutputtokens/i.test(text) &&
-    /too large|exceed|maximum|less than|at most|range|between/i.test(text)
+    /too large|exceed|maximum|less than|at most|range|between|<=|>=/i.test(text)
   );
+}
+
+/**
+ * A parameter the provider does not accept (or a value it refuses). Some gateways report it as
+ * a 422; anything else (a 401, a 5xx) is never treated as a parameter problem.
+ */
+const UNSUPPORTED_PARAMETER =
+  /unsupported|unknown|unrecognized|unexpected|not supported|does not support|only (?:supported|allowed|available)|invalid|not valid|extra|not allowed|not permitted|illegal|forbidden|no such|must be|should be|expected|one of/i;
+
+export function isParameterRejection(err: unknown, parameter: RegExp): boolean {
+  if (isTransientFailure(err)) return false;
+  const status = statusOf(err);
+  if (status !== undefined && status !== 400 && status !== 422) return false;
+  const text = errorText(err);
+  return parameter.test(text) && UNSUPPORTED_PARAMETER.test(text);
+}
+
+/** `thinking` / `enable_thinking` refused by the endpoint. */
+export function isThinkingParameterRejection(err: unknown): boolean {
+  return isParameterRejection(err, /thinking/i);
+}
+
+/** `preserve_thinking` / `clear_thinking` refused by the endpoint. */
+export function isPreserveThinkingRejection(err: unknown): boolean {
+  return isParameterRejection(err, /preserve_thinking|clear_thinking/i);
+}
+
+/** `reasoning_effort` (or a generic `reasoning` parameter) refused by the endpoint. */
+export function isReasoningEffortRejection(err: unknown): boolean {
+  return isParameterRejection(err, /reasoning[._ -]?effort|\breasoning\b/i);
+}
+
+/** `reasoning_content` refused by a gateway. */
+export function isReasoningContentRejection(err: unknown): boolean {
+  return isParameterRejection(err, /reasoning_content/i);
+}
+
+/** `max_tokens` refused as a parameter name (the gateway wants `max_completion_tokens`). */
+export function isMaxTokensParameterRejection(err: unknown): boolean {
+  if (isOutputLimitRejection(err) || isTransientFailure(err)) return false;
+  const status = statusOf(err);
+  if (status !== undefined && status !== 400 && status !== 422) return false;
+  const text = errorText(err);
+  if (!/max_tokens/i.test(text)) return false;
+  // Some gateways only say "use max_completion_tokens instead of max_tokens", without an
+  // "unsupported/invalid" keyword: the replacement name itself is the signal.
+  return isParameterRejection(err, /max_tokens/i) || /max_completion_tokens/i.test(text);
+}
+
+/** `max_completion_tokens` refused as a parameter name (the gateway wants `max_tokens`). */
+export function isMaxCompletionTokensParameterRejection(err: unknown): boolean {
+  if (isOutputLimitRejection(err) || isTransientFailure(err)) return false;
+  return isParameterRejection(err, /max_completion_tokens/i);
 }
 
 /** A connection lost while the response was coming; HTTP errors come with a status and are not this. */
@@ -92,40 +137,4 @@ export function retryAfterMs(err: unknown): number | undefined {
 export function describeApiError(err: unknown): string {
   const e = err as { status?: number; error?: unknown; message?: string };
   return `HTTP ${e?.status}: ${JSON.stringify(e?.error ?? e?.message ?? String(err)).slice(0, 500)}`;
-}
-
-/** Error thrown by the fetch-based adapters for a non-2xx answer. */
-export class ProviderHttpError extends Error {
-  readonly status: number;
-  readonly error?: { message?: string; type?: string; code?: string };
-  readonly headers?: Headers;
-
-  constructor(status: number, message: string, opts: { error?: ProviderHttpError["error"]; headers?: Headers } = {}) {
-    super(message);
-    this.name = "ProviderHttpError";
-    this.status = status;
-    this.error = opts.error;
-    this.headers = opts.headers;
-  }
-}
-
-/** Turns a non-2xx HTTP response into a ProviderHttpError with the provider's own message. */
-export async function httpError(res: Response): Promise<ProviderHttpError> {
-  const headers = res.headers;
-  const raw = await res.text().catch(() => "");
-  let message = raw.trim().slice(0, 1000) || `HTTP ${res.status}`;
-  let error: ProviderHttpError["error"];
-  try {
-    const body = JSON.parse(raw) as { error?: { message?: string; type?: string; code?: string } | string; message?: string };
-    if (body && typeof body === "object") {
-      if (typeof body.error === "string") message = body.error;
-      else if (body.error && typeof body.error === "object") {
-        error = body.error;
-        message = body.error.message ?? message;
-      } else if (typeof body.message === "string") message = body.message;
-    }
-  } catch {
-    // Not JSON: the raw text already is the best message there is.
-  }
-  return new ProviderHttpError(res.status, message, { error, headers });
 }

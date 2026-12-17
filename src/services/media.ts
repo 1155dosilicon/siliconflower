@@ -1,8 +1,15 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import type { AppConfig, ChatMessage, MediaAttachment, MediaKind } from "../types.js";
-import { isXiaomiMimoEndpoint } from "../reasoning.js";
-import { providerForConfig } from "../providers/index.js";
+import {
+  isQwen3VlModel,
+  isQwenEndpoint,
+  isQwenOmniModel,
+  isQwenVideoModel,
+  isSiliconFlowEndpoint,
+  isXiaomiMimoEndpoint,
+  isXiaomiMimoModel,
+} from "../reasoning.js";
 
 const FORMATS: Record<string, { kind: MediaKind; mime: string }> = {
   ".jpg": { kind: "image", mime: "image/jpeg" },
@@ -27,46 +34,126 @@ const FORMATS: Record<string, { kind: MediaKind; mime: string }> = {
 // also stays within that total and old files are replaced by a note (see pruneMedia).
 const MAX_BASE64_CHARS = 50_000_000;
 export const MAX_MEDIA_BYTES = 37_000_000;
+// Alibaba Model Studio (and the video-capable Qwen models on SiliconFlow) rejects base64
+// audio/video larger than 10 MB: 7 MB of raw bytes encodes to ~9.4 MB of base64, leaving a
+// safe margin.
+export const MAX_OMNI_MEDIA_BYTES = 7_000_000;
 const MAX_MEDIA_PER_REQUEST = 4;
 const MIN_FPS = 0.1;
 const MAX_FPS = 10;
 
 export interface LoadMediaOptions {
-  /** Audio and video have no common format among OpenAI-compatible providers. */
-  allowAudioVideo: boolean;
-  /** PDF: accepted by Anthropic, Gemini and the Responses API. */
+  /** Audio: Xiaomi MiMo (native or hosted by Alibaba) and Qwen-Omni. */
+  allowAudio: boolean;
+  /** Video: MiMo, Qwen-Omni, Qwen video models on Alibaba and Qwen3-VL on SiliconFlow. */
+  allowVideo: boolean;
+  /** PDF: no OpenAI-compatible provider in the supported set accepts it. */
   allowDocument?: boolean;
+  /** Per-file size cap; defaults to MAX_MEDIA_BYTES (the provider's own limit may be smaller). */
+  maxBytes?: number;
   fps?: unknown;
   mediaResolution?: unknown;
 }
 
+/**
+ * How the endpoint encodes audio and video in a Chat Completions user message:
+ * - `mimo`: Xiaomi MiMo's `input_audio` (data URL, no format) and `video_url` with `fps` and
+ *   `media_resolution` beside the URL;
+ * - `siliconflow-omni`: Qwen3-Omni on SiliconFlow (`audio_url`; `video_url` with `fps` inside);
+ * - `qwen-omni`: Qwen-Omni on Alibaba Model Studio, and Xiaomi MiMo hosted by Alibaba
+ *   (`input_audio` with `format` and an empty-MIME data URL; `video_url` with `fps` beside the
+ *   URL, no `media_resolution`);
+ * - `alibaba-mimo`: Xiaomi MiMo hosted by Alibaba Model Studio (same audio part, `video_url`
+ *   with the empty-MIME data URL and no `fps`/`media_resolution`, as in the gateway docs);
+ * - `qwen-video`: video-only Qwen models on Alibaba Model Studio (Qwen4, Qwen3.8, Qwen3.7,
+ *   Qwen3.6, Qwen3.5 and Qwen3-VL), with the same `video_url` part as `qwen-omni`;
+ * - `siliconflow-video`: video-only Qwen3-VL on SiliconFlow, with `fps` inside `video_url`;
+ * - `none`: images only.
+ */
+export type MediaTransport =
+  | "mimo"
+  | "qwen-omni"
+  | "alibaba-mimo"
+  | "siliconflow-omni"
+  | "qwen-video"
+  | "siliconflow-video"
+  | "none";
+
+const MEDIA_KINDS: Record<MediaTransport, { audio: boolean; video: boolean }> = {
+  mimo: { audio: true, video: true },
+  "qwen-omni": { audio: true, video: true },
+  "alibaba-mimo": { audio: true, video: true },
+  "siliconflow-omni": { audio: true, video: true },
+  "qwen-video": { audio: false, video: true },
+  "siliconflow-video": { audio: false, video: true },
+  none: { audio: false, video: false },
+};
+
+/** The media transport the configured endpoint/model accepts. */
+export function mediaTransportFor(config: Pick<AppConfig, "baseURL" | "model">): MediaTransport {
+  if (isXiaomiMimoEndpoint(config.baseURL)) return "mimo";
+  if (isQwenOmniModel(config.model)) {
+    return isSiliconFlowEndpoint(config.baseURL) ? "siliconflow-omni" : "qwen-omni";
+  }
+  // Xiaomi MiMo hosted by Alibaba Model Studio: the gateway documents image, audio and video
+  // input (`input_audio` with `format`; `video_url` without fps/media_resolution).
+  if (isXiaomiMimoModel(config.model) && isQwenEndpoint(config.baseURL)) return "alibaba-mimo";
+  // Qwen text/VL models: Alibaba documents video for Qwen4/Qwen3.8/3.7/3.6/3.5 and Qwen3-VL;
+  // SiliconFlow documents it only for Qwen3-VL (Qwen3-Omni is handled above).
+  if (isQwenVideoModel(config.model)) {
+    if (isQwenEndpoint(config.baseURL)) return "qwen-video";
+    if (isSiliconFlowEndpoint(config.baseURL) && isQwen3VlModel(config.model)) return "siliconflow-video";
+  }
+  return "none";
+}
+
+/** Per-file limit of the configured provider (the multimodal Qwen/MiMo gateway paths cap base64 at 10 MB). */
+export function maxMediaBytesFor(config: Pick<AppConfig, "baseURL" | "model">): number {
+  const transport = mediaTransportFor(config);
+  const omniGateway =
+    transport === "qwen-omni" ||
+    transport === "alibaba-mimo" ||
+    transport === "siliconflow-omni" ||
+    transport === "qwen-video" ||
+    transport === "siliconflow-video";
+  return omniGateway ? MAX_OMNI_MEDIA_BYTES : MAX_MEDIA_BYTES;
+}
+
 /** The media kinds the configured provider accepts; the others are refused before sending. */
 export function mediaKindsFor(config: Pick<AppConfig, "baseURL" | "model" | "provider">): {
-  allowAudioVideo: boolean;
+  allowAudio: boolean;
+  allowVideo: boolean;
   allowDocument: boolean;
 } {
-  const provider = providerForConfig(config);
-  if (provider === "google-gemini") return { allowAudioVideo: true, allowDocument: true };
-  if (provider === "anthropic-messages" || provider === "openai-responses") return { allowAudioVideo: false, allowDocument: true };
-  // OpenAI-compatible (openai-chat): audio/video only on Xiaomi MiMo; PDF has no common part.
-  return { allowAudioVideo: isXiaomiMimoEndpoint(config.baseURL), allowDocument: false };
+  // Images are the common part; audio belongs to MiMo and Qwen-Omni, video also to Qwen video
+  // models (Alibaba) and Qwen3-VL (SiliconFlow); PDF has no common OpenAI-compatible part.
+  const kinds = MEDIA_KINDS[mediaTransportFor(config)];
+  return { allowAudio: kinds.audio, allowVideo: kinds.video, allowDocument: false };
 }
 
 /** Throws with a message for the model when the file cannot be sent. */
 export async function loadMedia(path: string, opts: LoadMediaOptions): Promise<MediaAttachment> {
   const format = FORMATS[extname(path).toLowerCase()];
   if (!format) throw new Error(`formato não suportado. Use: ${Object.keys(FORMATS).join(", ")}`);
-  if ((format.kind === "audio" || format.kind === "video") && !opts.allowAudioVideo) {
-    throw new Error("áudio e vídeo só estão disponíveis na API Xiaomi MiMo e na Gemini; neste provedor, envie apenas imagens");
+  if (format.kind === "audio" && !opts.allowAudio) {
+    throw new Error(
+      `áudio só está disponível nos modelos Xiaomi MiMo e Qwen-Omni; neste provedor, envie apenas imagens${opts.allowVideo ? " ou vídeo" : ""}`
+    );
+  }
+  if (format.kind === "video" && !opts.allowVideo) {
+    throw new Error(
+      "vídeo só está disponível nos modelos Xiaomi MiMo, Qwen-Omni, Qwen3-VL e nos Qwen com vídeo (Qwen4/Qwen3.5+); neste provedor, envie apenas imagens"
+    );
   }
   if (format.kind === "document" && !opts.allowDocument) {
-    throw new Error("PDF só está disponível nos provedores Anthropic, Gemini e Responses; neste provedor, envie apenas imagens");
+    throw new Error("PDF não é suportado por esta API OpenAI-compatible; envie apenas imagens");
   }
   const info = await stat(path);
   if (!info.isFile()) throw new Error("o caminho não é um arquivo");
   if (info.size === 0) throw new Error("o arquivo está vazio");
-  if (info.size > MAX_MEDIA_BYTES) {
-    throw new Error(`o arquivo tem ${info.size} bytes; o limite é ${MAX_MEDIA_BYTES}`);
+  const maxBytes = opts.maxBytes ?? MAX_MEDIA_BYTES;
+  if (info.size > maxBytes) {
+    throw new Error(`o arquivo tem ${info.size} bytes; o limite é ${maxBytes}`);
   }
   const attachment: MediaAttachment = {
     kind: format.kind,
@@ -148,15 +235,76 @@ export function rejectMedia(messages: ChatMessage[]): void {
   }
 }
 
-function mediaPart(attachment: MediaAttachment): Record<string, unknown> {
-  const url = `data:${attachment.mime};base64,${attachment.data}`;
-  if (attachment.kind === "image") return { type: "image_url", image_url: { url } };
-  if (attachment.kind === "audio") return { type: "input_audio", input_audio: { data: url } };
+const AUDIO_FORMATS: Record<string, string> = {
+  ".mp3": "mp3",
+  ".wav": "wav",
+  ".flac": "flac",
+  ".m4a": "m4a",
+  ".ogg": "ogg",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/flac": "flac",
+  "audio/x-flac": "flac",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/ogg": "ogg",
+};
+
+/** The `format` field Qwen-Omni requires for audio input (e.g. "mp3", "wav"). */
+export function audioFormatOf(attachment: Pick<MediaAttachment, "path" | "mime">): string {
+  const ext = extname(attachment.path).toLowerCase();
+  const mime = attachment.mime.toLowerCase();
+  return AUDIO_FORMATS[ext] ?? AUDIO_FORMATS[mime] ?? mime.split("/")[1] ?? "mp3";
+}
+
+function dataUrl(attachment: MediaAttachment, emptyMime = false): string {
+  return `data:${emptyMime ? "" : attachment.mime};base64,${attachment.data}`;
+}
+
+function mediaPart(attachment: MediaAttachment, transport: MediaTransport): Record<string, unknown> {
+  if (attachment.kind === "image") return { type: "image_url", image_url: { url: dataUrl(attachment) } };
+  if (attachment.kind === "audio") {
+    // MiMo native: input_audio with the data URL and no format. SiliconFlow Omni: audio_url.
+    // Alibaba Model Studio (Qwen-Omni and MiMo hosted there): input_audio with `format` and the
+    // `data:;base64,` form shown in its docs.
+    if (transport === "mimo") return { type: "input_audio", input_audio: { data: dataUrl(attachment) } };
+    if (transport === "siliconflow-omni") return { type: "audio_url", audio_url: { url: dataUrl(attachment) } };
+    return {
+      type: "input_audio",
+      input_audio: { data: dataUrl(attachment, true), format: audioFormatOf(attachment) },
+    };
+  }
+  if (transport === "siliconflow-omni" || transport === "siliconflow-video") {
+    // SiliconFlow keeps fps (and detail/max_frames) inside video_url; Qwen3-VL uses the same
+    // part as Qwen3-Omni, and the data URL keeps the MIME.
+    return {
+      type: "video_url",
+      video_url: { url: dataUrl(attachment), ...(attachment.fps !== undefined ? { fps: attachment.fps } : {}) },
+    };
+  }
+  if (transport === "mimo") {
+    // Only Xiaomi MiMo documents `media_resolution`; fps sits beside the URL.
+    return {
+      type: "video_url",
+      video_url: { url: dataUrl(attachment) },
+      ...(attachment.fps !== undefined ? { fps: attachment.fps } : {}),
+      ...(attachment.mediaResolution ? { media_resolution: attachment.mediaResolution } : {}),
+    };
+  }
+  if (transport === "alibaba-mimo") {
+    // MiMo hosted by Alibaba: the gateway docs show only `video_url.url` for MiMo video.
+    return { type: "video_url", video_url: { url: dataUrl(attachment, true) } };
+  }
+  // Alibaba Model Studio (Qwen-Omni and Qwen video models): video_url with the empty-MIME
+  // `data:;base64,` URL and `fps` at the top of the part, no `media_resolution`.
   return {
     type: "video_url",
-    video_url: { url },
+    video_url: { url: dataUrl(attachment, true) },
     ...(attachment.fps !== undefined ? { fps: attachment.fps } : {}),
-    ...(attachment.mediaResolution ? { media_resolution: attachment.mediaResolution } : {}),
   };
 }
 
@@ -166,12 +314,20 @@ function omittedNote(attachment: MediaAttachment): string {
     : `[Mídia lida antes e não reenviada: ${attachment.path}. Use read_media de novo se ainda precisar dela.]`;
 }
 
-/** Plain text when no file can be sent, which is also what providers without media expect. */
-export function userContent(message: ChatMessage, allowAudioVideo: boolean): string | Record<string, unknown>[] {
-  const sendable = (a: MediaAttachment) => Boolean(a.data) && (a.kind === "image" || allowAudioVideo);
+/**
+ * Plain text when no file can be sent, which is also what providers without media expect.
+ * `transport` may be a boolean for callers that only care about audio/video being allowed at
+ * all (true means MiMo's format).
+ */
+export function userContent(message: ChatMessage, transport: MediaTransport | boolean): string | Record<string, unknown>[] {
+  const mode: MediaTransport = typeof transport === "boolean" ? (transport ? "mimo" : "none") : transport;
+  const kinds = MEDIA_KINDS[mode];
+  const sendable = (a: MediaAttachment) =>
+    Boolean(a.data) &&
+    (a.kind === "image" || (a.kind === "audio" ? kinds.audio : a.kind === "video" ? kinds.video : false));
   const media = message.media ?? [];
   const notes = media.filter((a) => !sendable(a)).map(omittedNote);
   const text = [message.content, ...notes].filter(Boolean).join("\n");
-  const parts = media.filter(sendable).map(mediaPart);
+  const parts = media.filter(sendable).map((a) => mediaPart(a, mode));
   return parts.length ? [{ type: "text", text }, ...parts] : text;
 }

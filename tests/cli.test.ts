@@ -23,7 +23,7 @@ afterAll(() => {
 });
 
 const CONFIG: AppConfig = {
-  baseURL: "https://api.siliconflow.com/v1",
+  baseURL: "https://api.siliconflow.cn/v1",
   apiKey: "sk-test",
   model: "deepseek-ai/DeepSeek-V4-Pro",
   reasoning: "high",
@@ -61,7 +61,7 @@ describe("cli ansi helpers", () => {
     const plain = createStyler(false);
     const bar = formatStatusBar(
       {
-        model: "mimo-v2.5-pro",
+        model: "Qwen/Qwen3-Max",
         reasoning: "high",
         mode: "programação",
         toolCount: 34,
@@ -69,10 +69,10 @@ describe("cli ansi helpers", () => {
         apiTokens: 5900,
         estimatedTokens: 100,
       },
-      "https://api.siliconflow.com/v1",
+      "https://api.siliconflow.cn/v1",
       plain
     );
-    expect(bar).toContain("Model: mimo-v2.5-pro");
+    expect(bar).toContain("Model: Qwen/Qwen3-Max");
     expect(bar).toContain("Reasoning: high");
     expect(bar).toContain("Mode: PROG");
     expect(bar).toContain("MCP: 0");
@@ -83,7 +83,7 @@ describe("cli ansi helpers", () => {
 
     const withMcp = formatStatusBar(
       {
-        model: "mimo-v2.5-pro",
+        model: "Qwen/Qwen3-Max",
         reasoning: "high",
         mode: "programação",
         mcpActive: 2,
@@ -93,7 +93,7 @@ describe("cli ansi helpers", () => {
         apiTokens: 1000,
         estimatedTokens: 100,
       },
-      "https://api.siliconflow.com/v1",
+      "https://api.siliconflow.cn/v1",
       plain
     );
     expect(withMcp).toContain("MCP: 2/3");

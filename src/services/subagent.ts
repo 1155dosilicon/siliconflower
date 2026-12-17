@@ -184,9 +184,10 @@ Resposta final: resumo completo dos resultados obtidos.`;
 export function resolveSubagentReasoning(
   role: SubagentRole,
   baseURL: string,
-  inherited: ReasoningLevel
+  inherited: ReasoningLevel,
+  model = ""
 ): ReasoningLevel {
-  const available = reasoningOptions(baseURL);
+  const available = reasoningOptions(baseURL, model);
   if (inherited === "none") return "none";
   if (role === "research" && available.includes("low")) return "low";
   return available.includes(inherited) ? inherited : available[available.length - 1] ?? "none";
@@ -450,7 +451,7 @@ async function runSubagentExecution(
   // mcp_activate_tool turns a deferred MCP tool into an offered one for the next step.
   const offeredNow = () => new Set(subagentTools(role, mcp, policy).map((t) => t.name));
   const reasoning =
-    session.agentDef?.reasoning ?? resolveSubagentReasoning(role, opts.config.baseURL, opts.reasoning ?? opts.config.reasoning);
+    session.agentDef?.reasoning ?? resolveSubagentReasoning(role, opts.config.baseURL, opts.reasoning ?? opts.config.reasoning, opts.config.model);
 
   let accumulatedContent = "";
   // Text of the step being received: dropped if the step is requested again ("retry").

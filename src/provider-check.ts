@@ -1,10 +1,6 @@
-import { isDeepSeekModel } from "./reasoning.js";
-import { anthropicUrl, buildAnthropicRequest } from "./providers/anthropic.js";
-import { buildGeminiRequest, geminiUrl } from "./providers/gemini.js";
-import { providerForConfig } from "./providers/index.js";
-import { buildResponsesRequest, responsesUrl } from "./providers/openai-responses.js";
-import type { ProviderStepRequest } from "./providers/types.js";
-import type { AppConfig, ProviderId } from "./types.js";
+import { familyOf } from "./reasoning.js";
+import { adjustOneShotParams, initialOneShotParams, oneShotNote } from "./providers/one-shot.js";
+import type { ProviderId } from "./types.js";
 
 const CHECK_TIMEOUT_MS = 30_000;
 const CHECK_PROMPT = "Responda apenas: ok";
@@ -14,7 +10,7 @@ export interface ProviderTarget {
   baseURL: string;
   apiKey: string;
   model: string;
-  /** Wire protocol; inferred from the endpoint/model when absent, as in a real turn. */
+  /** Kept for compatibility with old callers; there is only one protocol now. */
   provider?: ProviderId;
 }
 
@@ -35,64 +31,52 @@ function scrub(text: string, apiKey: string): string {
  * Sends the smallest possible request, to tell a typo (address, key, model) from a real answer.
  * Used by `siliconflower doctor` and by `siliconflower config` to test the connection.
  *
- * A DeepSeek model gets the same parameters a real turn sends (`thinking` and
- * `reasoning_effort`): a gateway can accept the key and the model and still refuse one of them,
- * which would only show up on the user's first message. If it refuses one, the request is
- * repeated without them so the check still tells credentials from parameters, and the message
- * says what the agent will do.
+ * The Chinese families get the same thinking parameters a real turn sends (`thinking` or
+ * `enable_thinking`, plus `reasoning_effort`): a gateway can accept the key and the model and
+ * still refuse one of them, which would only show up on the user's first message. If it refuses
+ * them, the request is repeated without them so the check still tells credentials from
+ * parameters, and the message says what the agent will do.
  */
 export async function checkProvider(
   target: ProviderTarget,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = CHECK_TIMEOUT_MS
 ): Promise<ProviderCheck> {
-  const provider = providerForConfig({ baseURL: target.baseURL, model: target.model, provider: target.provider });
-  const post = (url: string, headers: Record<string, string>, body: unknown) => fetchImpl(url, {
+  const url = `${target.baseURL.replace(/\/+$/, "")}/chat/completions`;
+  const headers = { Authorization: `Bearer ${target.apiKey}` };
+  const post = (body: unknown) => fetchImpl(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const attempt = async (url: string, headers: Record<string, string>, body: unknown) => {
-    const response = await post(url, headers, body);
+  const attempt = async (body: unknown) => {
+    const response = await post(body);
     return { ok: response.ok, status: response.status, body: await response.text() };
   };
   try {
-    let note = "";
-    let result: { ok: boolean; status: number; body: string };
-    if (provider === "openai-chat") {
-      const url = `${target.baseURL.replace(/\/+$/, "")}/chat/completions`;
-      const headers = { Authorization: `Bearer ${target.apiKey}` };
-      const deepseek = isDeepSeekModel(target.model);
-      const params: Record<string, unknown> = {
-        max_tokens: CHECK_MAX_TOKENS,
-        ...(deepseek ? { thinking: { type: "enabled" }, reasoning_effort: "high" } : {}),
-      };
-      const send = (p: Record<string, unknown>) =>
-        attempt(url, headers, {
-          model: target.model,
-          messages: [{ role: "user", content: CHECK_PROMPT }],
-          ...p,
-        });
-      result = await send(params);
-      if (!result.ok && result.status === 400 && deepseek && /thinking|reasoning_effort/i.test(result.body)) {
-        delete params.thinking;
-        delete params.reasoning_effort;
-        note = " O provedor recusa `thinking` e/ou `reasoning_effort`: o agente repete o pedido sem eles.";
-        result = await send(params);
-      }
-      // Some models accept only the newer name of this parameter.
-      if (!result.ok && result.status === 400 && /max_tokens/.test(result.body)) {
-        delete params.max_tokens;
-        params.max_completion_tokens = CHECK_MAX_TOKENS;
-        result = await send(params);
-      }
-    } else {
-      // Native providers have their own endpoint and envelope; reuse the adapters' builders so
-      // the check asks exactly what a real turn asks.
-      const native = nativeCheckRequest(target, provider);
-      result = await attempt(native.url, native.headers, native.body);
+    const family = familyOf(target.baseURL, target.model);
+    const state = initialOneShotParams({
+      baseURL: target.baseURL,
+      model: target.model,
+      reasoning: "high",
+      maxTokens: CHECK_MAX_TOKENS,
+      includePreserve: false,
+      includeEffort: family !== "generic",
+    });
+    const send = (p: Record<string, unknown>) =>
+      attempt({
+        model: target.model,
+        messages: [{ role: "user", content: CHECK_PROMPT }],
+        ...p,
+      });
+    let result = await send(state.params);
+    for (let attempt = 0; !result.ok && attempt < 7; attempt++) {
+      // Drop only the optional parameters a gateway refuses: the key and the model are still checked.
+      if (!adjustOneShotParams(state, { status: result.status, message: result.body })) break;
+      result = await send(state.params);
     }
+    const note = oneShotNote(state);
     if (result.ok) return { ok: true, message: `Conexão ok: o modelo ${target.model} respondeu.${note}` };
     let detail = result.body;
     try {
@@ -110,46 +94,4 @@ export async function checkProvider(
     const reason = e instanceof Error && e.name === "TimeoutError" ? "o provedor não respondeu a tempo" : e instanceof Error ? e.message : String(e);
     return { ok: false, message: scrub(`Não consegui conectar: ${reason}`, target.apiKey) };
   }
-}
-
-/** URL, headers and body of the minimal request for a native (non-openai-chat) provider. */
-function nativeCheckRequest(
-  target: ProviderTarget,
-  provider: Exclude<ProviderId, "openai-chat">
-): { url: string; headers: Record<string, string>; body: unknown } {
-  const config = {
-    baseURL: target.baseURL,
-    apiKey: target.apiKey,
-    model: target.model,
-    provider,
-    reasoning: "none",
-  } satisfies AppConfig;
-  const req: ProviderStepRequest = {
-    config,
-    model: target.model,
-    messages: [{ role: "user", content: CHECK_PROMPT }],
-    tools: [],
-    reasoning: "none",
-    outputLimit: CHECK_MAX_TOKENS,
-  };
-  const state = { outputLimit: CHECK_MAX_TOKENS };
-  if (provider === "anthropic-messages") {
-    return {
-      url: anthropicUrl(target.baseURL),
-      headers: { "x-api-key": target.apiKey, "anthropic-version": "2023-06-01" },
-      body: buildAnthropicRequest(req, state),
-    };
-  }
-  if (provider === "google-gemini") {
-    return {
-      url: geminiUrl(target.baseURL, target.model),
-      headers: { "x-goog-api-key": target.apiKey },
-      body: buildGeminiRequest(req, state),
-    };
-  }
-  return {
-    url: responsesUrl(target.baseURL),
-    headers: { Authorization: `Bearer ${target.apiKey}` },
-    body: buildResponsesRequest(req, state),
-  };
 }

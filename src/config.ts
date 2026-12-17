@@ -21,9 +21,9 @@ export function configFile(): string {
 }
 
 const DEFAULT_PRESET: { label: string; baseURL: string; example: string } = {
-  label: "OpenAI-compatible (SiliconFlow, OpenRouter, OpenAI, ...)",
-  baseURL: "https://api.siliconflow.com/v1",
-  example: "deepseek-ai/DeepSeek-V4-Pro or gpt-5.5",
+  label: "OpenAI-compatible (SiliconFlow China, Alibaba DashScope, ...)",
+  baseURL: "https://api.siliconflow.cn/v1",
+  example: "deepseek-ai/DeepSeek-V4-Pro, Qwen/Qwen3-Max or glm-5.4",
 };
 
 export function defaultPreset() {

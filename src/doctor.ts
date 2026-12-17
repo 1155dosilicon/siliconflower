@@ -173,7 +173,7 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
         ...check,
         status: "fail",
         detail: `${where}; o endereço base "${config.baseURL}" não é uma URL http(s)`,
-        hint: "Use o endereço da API do provedor, que normalmente termina em /v1 (por exemplo, https://api.siliconflow.com/v1).",
+        hint: "Use o endereço da API do provedor, que normalmente termina em /v1 (por exemplo, https://api.siliconflow.cn/v1).",
       },
       config,
       usable: false,

@@ -1,22 +1,15 @@
 import type OpenAI from "openai";
 import type { AppConfig, ChatMessage, McpTool } from "../types.js";
-import { isDeepSeekEndpoint, isDeepSeekModel, isXiaomiMimoEndpoint } from "../reasoning.js";
-import { userContent } from "../services/media.js";
-
-/** Official OpenAI endpoints reject `max_tokens` for reasoning models (o-series, gpt-5). */
-export function isOfficialOpenAIEndpoint(baseURL: string): boolean {
-  try {
-    return new URL(baseURL).hostname.toLowerCase() === "api.openai.com";
-  } catch {
-    return false;
-  }
-}
+import { familyOf, usesReasoningContent } from "../reasoning.js";
+import { mediaTransportFor, userContent } from "../services/media.js";
 
 export interface BuildMessagesOptions {
   /**
-   * Send `reasoning_content` back. On by default for MiMo and for any DeepSeek model, including
-   * one hosted by a gateway (the name is what identifies it there); a gateway that refuses the
-   * field gets the request again without it (see `streamOpenAI`).
+   * Send `reasoning_content` back. On by default for the Chinese families (DeepSeek, MiMo, Qwen,
+   * GLM), including a model hosted by a gateway where only the model name identifies it. Qwen and
+   * GLM need the complete `reasoning_content` of earlier assistant messages for preserved thinking
+   * and for their prompt-prefix cache; a gateway that refuses the field gets the request again
+   * without it (see `streamOpenAI`).
    */
   echoReasoning?: boolean;
 }
@@ -26,15 +19,19 @@ export function buildOpenAIMessages(
   messages: ChatMessage[],
   opts: BuildMessagesOptions = {}
 ): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
-  // MiMo and DeepSeek both need the reasoning of an earlier turn sent back. DeepSeek sends it
-  // on every assistant message: in a request with `tools`, that is what keeps the reasoning in
-  // its context (see reasoning.ts). A gateway that hosts a DeepSeek model follows the same rule.
-  const isDeepSeek = isDeepSeekEndpoint(config.baseURL) || isDeepSeekModel(config.model);
-  const echoReasoning = opts.echoReasoning ?? (isXiaomiMimoEndpoint(config.baseURL) || isDeepSeek);
-  // A message whose thinking we dropped (an old conversation, a step that only thought) still
-  // carries the field, empty.
+  const family = familyOf(config.baseURL, config.model);
+  const echoReasoning = opts.echoReasoning ?? usesReasoningContent(config.baseURL, config.model);
+  const mediaTransport = mediaTransportFor(config);
+  // The complete, unmodified reasoning of every assistant message is sent back. DeepSeek always
+  // gets the field (empty when the thinking was dropped); the other families get it when the
+  // message has reasoning. This is what makes Qwen/GLM preserved thinking and the prompt cache
+  // see the same prefix on every step.
   const reasoningField = (reasoning: string | undefined) =>
-    isDeepSeek ? { reasoning_content: reasoning ?? "" } : reasoning !== undefined ? { reasoning_content: reasoning } : {};
+    family === "deepseek"
+      ? { reasoning_content: reasoning ?? "" }
+      : reasoning !== undefined
+        ? { reasoning_content: reasoning }
+        : {};
   const out: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
   if (config.system) out.push({ role: "system", content: config.system });
   // compressHistory may drop the assistant(tool_calls) message that a tool result answers;
@@ -48,8 +45,8 @@ export function buildOpenAIMessages(
     if (m.role === "user") {
       out.push({
         role: "user",
-        // Audio and video are MiMo's; images go to every provider.
-        content: m.media ? userContent(m, isXiaomiMimoEndpoint(config.baseURL)) : m.content,
+        // Images go to every provider; audio and video only where the endpoint/model takes them.
+        content: m.media ? userContent(m, mediaTransport) : m.content,
       } as OpenAI.Chat.Completions.ChatCompletionUserMessageParam);
     } else if (m.role === "assistant") {
       if (m.toolCalls && m.toolCalls.length > 0) {

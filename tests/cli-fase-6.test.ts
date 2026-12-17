@@ -27,7 +27,7 @@ afterAll(() => {
 });
 
 const BASE: AppConfig = {
-  baseURL: "https://api.siliconflow.com/v1",
+  baseURL: "https://api.siliconflow.cn/v1",
   apiKey: "k",
   model: "modelo-base",
   reasoning: "high",
@@ -42,7 +42,7 @@ describe("Fase 6 — agentes customizados", () => {
         "---",
         "name: revisor",
         "description: Revisão rigorosa",
-        "model: anthropic/claude-sonnet-4-5",
+        "model: Qwen/Qwen3-Max",
         "reasoning: low",
         "mode: plano",
         "permissions-allow: read_file, grep_content",
@@ -58,7 +58,7 @@ describe("Fase 6 — agentes customizados", () => {
     );
     expect(agent.name).toBe("revisor");
     expect(agent.description).toBe("Revisão rigorosa");
-    expect(agent.model).toBe("anthropic/claude-sonnet-4-5");
+    expect(agent.model).toBe("Qwen/Qwen3-Max");
     expect(agent.reasoning).toBe("low");
     expect(agent.mode).toBe("plano");
     expect(agent.permissions).toEqual({ allow: ["read_file", "grep_content"], deny: ["write_*", "edit_file"] });
@@ -105,7 +105,7 @@ describe("Fase 6 — agentes customizados", () => {
         "---",
         "name: revisor",
         "description: Revisão de código",
-        "model: anthropic/claude-sonnet-4-5",
+        "model: Qwen/Qwen3-Max",
         "reasoning: low",
         "permissions-deny: write_file",
         "---",
@@ -126,7 +126,7 @@ describe("Fase 6 — agentes customizados", () => {
     const activated = await session.setAgent("revisor");
     expect(activated.ok).toBe(true);
     expect(session.getState().agent).toBe("revisor");
-    expect(session.getState().model).toBe("anthropic/claude-sonnet-4-5");
+    expect(session.getState().model).toBe("Qwen/Qwen3-Max");
     expect(session.getState().reasoning).toBe("low");
 
     await session.send("revise");

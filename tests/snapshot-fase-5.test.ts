@@ -39,7 +39,7 @@ function makeRepo(): string {
 }
 
 const BASE: AppConfig = {
-  baseURL: "https://api.siliconflow.com/v1",
+  baseURL: "https://api.siliconflow.cn/v1",
   apiKey: "k",
   model: "m",
   reasoning: "high",

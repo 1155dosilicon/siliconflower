@@ -3,11 +3,11 @@ import { buildOpenAIMessages, buildOpenAITools, enrichError } from "../src/llm.j
 import type { AppConfig, ChatMessage, McpTool } from "../src/types.js";
 
 const testConfig: AppConfig = {
-  baseURL: "https://api.siliconflow.com/v1",
+  baseURL: "https://api.siliconflow.cn/v1",
   apiKey: "test-key",
-  // Not a DeepSeek model: this file checks the generic OpenAI message structure. The
-  // `reasoning_content` that a DeepSeek model adds has its own tests (regressions.test.ts).
-  model: "gpt-5.5",
+  // A generic model name: this file checks the generic OpenAI message structure. The
+  // `reasoning_content` that the Chinese families add has its own tests.
+  model: "modelo-generico",
   system: "You are a helpful coding assistant.",
   reasoning: "high",
   mode: "programação",

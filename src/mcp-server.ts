@@ -62,7 +62,7 @@ export const TOOLS = [
           type: "array",
           items: { type: "string" },
           maxItems: MAX_ATTACHMENTS,
-          description: `Imagens ou PDFs para anexar (caminhos; relativos a cwd), no máximo ${MAX_ATTACHMENTS}.`,
+          description: `Imagens, áudios ou vídeos para anexar (caminhos; relativos a cwd), no máximo ${MAX_ATTACHMENTS}.`,
         },
         mode: { type: "string", enum: [...MODES], description: "programação (padrão do config), sistema, ou plano (só analisa, não altera nada)." },
         model: { type: "string", description: "Outro modelo só para este pedido (id do provedor configurado)." },

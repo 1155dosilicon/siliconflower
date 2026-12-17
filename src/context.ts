@@ -55,12 +55,11 @@ export const CONTEXT_TOKEN_BUDGET = 90_000;
 export const MIN_CONTEXT_TOKENS = 8_000;
 export const MAX_CONTEXT_TOKENS = 2_000_000;
 /**
- * Default when the model is a DeepSeek V4 one: its window is 1M and the output cap is 384K, so
- * the history may take 800K. A 90K request would make the history compact itself constantly, and
- * every compaction changes the prompt prefix: DeepSeek's disk cache only hits a request that
- * reuses a prefix whole (api-docs.deepseek.com/guides/kv_cache). An older DeepSeek model (a
- * gateway's `deepseek-chat`/`deepseek-r1`) keeps the general default: its window is much smaller,
- * and the 800K would only be discovered as a refused request.
+ * Default history budget for the 1M-window models (DeepSeek V4, MiMo V2.6, Qwen4/3.8/3.7/3.6/3.5,
+ * GLM-5.4/5.3/5.2): 80% of the window leaves room for the output cap and cache prefixes. A 90K
+ * request would make the history compact itself constantly, and every compaction changes the
+ * prompt prefix the provider cache hits on. An older model (a gateway's `deepseek-chat`/`r1`,
+ * GLM-4.6/4.7...) keeps the general 90K default: assuming 1M for it would end in a refused request.
  */
 export const DEEPSEEK_CONTEXT_TOKEN_BUDGET = 800_000;
 /** Room kept for the conversation even when many MCP tools fill most of the context budget. */
@@ -88,8 +87,8 @@ export function needsSemanticCompaction(messages: ChatMessage[], historyBudget: 
 
 /**
  * Default budget when `contextTokens` is absent: 80% of the model's catalog window, so a
- * 200K Claude or a 1M Gemini no longer compacts at the old fixed 90K. Unknown models (and the
- * older DeepSeek models hosted on gateways, whose window is not the V4 one) keep 90K.
+ * 1M Qwen4/GLM-5.4/MiMo/DeepSeek V4 no longer compacts at the old fixed 90K. Unknown models
+ * (and the older DeepSeek models hosted on gateways, whose window is not the V4 one) keep 90K.
  */
 export function defaultContextBudget(model = ""): number {
   if (isDeepSeekWideWindow(model)) return DEEPSEEK_CONTEXT_TOKEN_BUDGET;
@@ -204,15 +203,13 @@ const SHRINK_ABOVE_CHARS = 160;
 const SHRUNK_CHARS = 120;
 // The plan in the compaction note stays short: a note longer than the history it replaces is useless.
 const MAX_PLAN_LINES_IN_NOTE = 12;
-// Enough for the provider to accept the message; the full text only matters for display.
-const KEPT_REASONING_CHARS = 400;
 const MAX_SHRUNK_ITEMS = 20;
 const MAX_SHRUNK_DEPTH = 3;
 
 export interface CompressOptions {
-  /** MiMo: the assistant message that precedes tool results keeps its reasoning. */
+  /** Extra protection for the assistant message that precedes tool results (MiMo). */
   keepToolCallReasoning?: boolean;
-  /** DeepSeek: every assistant message keeps its reasoning, tool call or not. */
+  /** DeepSeek/MiMo/Qwen/GLM: every assistant message keeps its reasoning, tool call or not. */
   keepAssistantReasoning?: boolean;
   /** Current plan (`todowrite`): it is the one thing the model cannot rebuild from the files. */
   plan?: TodoItem[];
@@ -421,10 +418,12 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   if (estimateMessagesTokens(result) <= maxTokens) return result;
 
   // Remove reasoning first; it is useful for display but not required for protocol continuity
-  // (except on MiMo tool calls, where it stays, shortened).
+  // (except on the families that preserve it for their thinking mode and prefix cache, where it
+  // stays complete and unmodified — shortening it would break both the preserved thinking and
+  // the cached prefix).
   for (const message of result) {
     message.reasoning = (keepsEveryReasoning(message) || keepsReasoning(message)) && message.reasoning !== undefined
-      ? shorten(message.reasoning, KEPT_REASONING_CHARS, "... [reduzido]")
+      ? message.reasoning
       : undefined;
   }
 
@@ -432,8 +431,9 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // needs least first: tool results it already saw, then its own messages, then the user's.
   // The results of the step that just ran come next, cut to a share each instead of a few
   // characters, and the request being worked on goes last: without it the model loses the task.
-  const request = currentRequestIndex(result);
-  const isUnseen = new Set(unseen);
+  let request = currentRequestIndex(result);
+  let unseenNow = unseenResultIndexes(result);
+  const isUnseen = new Set(unseenNow);
   const indexes = (keep: (m: ChatMessage, i: number) => boolean) => result.flatMap((m, i) => (keep(m, i) ? [i] : []));
   const order = [
     ...indexes((m, i) => m.role === "tool" && !isUnseen.has(i)),
@@ -453,16 +453,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
     if (total <= maxTokens) break;
     shrinkAt(i);
   }
-  if (total > maxTokens && unseen.length) {
-    const unseenTokens = () => estimateMessagesTokens(unseen.map((i) => result[i]!));
-    if (request >= 0 && maxTokens - (total - unseenTokens()) < unseen.length * MIN_UNSEEN_TOKENS) shrinkAt(request);
-    const others = total - unseenTokens();
-    fitUnseenResults(result, unseen, maxTokens - others);
-    total = others + unseenTokens();
-  }
-  if (total > maxTokens && request >= 0 && !requestShrunk) shrinkAt(request);
 
-  let dropped = 0;
   // If metadata and many small messages still exceed the budget, discard the oldest turns.
   // Discard whole turns at once: dropping only the leading "assistant" message of a
   // tool-call turn would leave an orphan "tool" message at the front, which breaks the
@@ -470,20 +461,108 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // Discarding costs a few tokens for the note that says so: count it from the first drop,
   // but never drop anything to make room for a note that would not exist otherwise.
   const noteSize = estimateMessagesTokens([compactionNote(messages.length, opts.plan)]);
+  let dropped = 0;
   let noted = false;
-  while (total > maxTokens && result.length > 1) {
-    const first = result.shift()!;
-    total -= estimateMessagesTokens([first]);
-    dropped++;
+  const dropOldTurn = (): number => {
+    if (result.length <= 1) return 0;
+    let count = 0;
+    const dropOne = () => {
+      const message = result.shift()!;
+      total -= estimateMessagesTokens([message]);
+      count++;
+    };
+    dropOne();
     // The tool results of the dropped assistant (or any leading orphan result) go with it.
-    while (result.length && result[0]!.role === "tool") {
-      total -= estimateMessagesTokens([result.shift()!]);
-      dropped++;
+    while (result.length && result[0]!.role === "tool") dropOne();
+    // Finish the whole turn: stop only at the next real user message (steering and the media
+    // note of a tool step are part of the current turn). Removing the turn halfway would keep
+    // an answer without the request or the tool call that produced it.
+    while (result.length && !(result[0]!.role === "user" && !result[0]!.steering && !isToolMediaMessage(result[0]!))) {
+      dropOne();
+      while (result.length && result[0]!.role === "tool") dropOne();
     }
+    dropped += count;
     if (!noted) {
       total += noteSize;
       noted = true;
     }
+    return count;
+  };
+
+  if (total > maxTokens && unseenNow.length) {
+    // The results of the step that just ran are the newest context. When old turns (or the
+    // protected reasoning they carry) leave no room even for the small ones, discard old
+    // turns first: fitting the results before the drops cut them to zero and threw the old
+    // turns away right after, so the model received an empty file it had just read. The
+    // request and the step's own messages are never dropped here.
+    const tokensOf = (idx: number[]) => estimateMessagesTokens(idx.map((i) => result[i]!));
+    const keepFrom = () => {
+      const req = currentRequestIndex(result);
+      if (req >= 0) return req;
+      const idx = unseenResultIndexes(result);
+      return idx.length ? Math.max(0, idx[0]! - 1) : 0;
+    };
+    while (keepFrom() > 0 && total > maxTokens) {
+      const idx = unseenResultIndexes(result);
+      if (!idx.length) break;
+      const unseenTokens = tokensOf(idx);
+      const others = total - unseenTokens;
+      const floor = Math.min(unseenTokens, idx.length * MIN_UNSEEN_TOKENS);
+      if (others + floor <= maxTokens) break;
+      const count = dropOldTurn();
+      if (!count) break;
+    }
+    unseenNow = unseenResultIndexes(result);
+    request = currentRequestIndex(result);
+    if (total > maxTokens && unseenNow.length) {
+      const unseenTokens = () => estimateMessagesTokens(unseenNow.map((i) => result[i]!));
+      const floor = () => Math.min(unseenTokens(), unseenNow.length * MIN_UNSEEN_TOKENS);
+      if (request >= 0 && maxTokens - (total - unseenTokens()) < unseenNow.length * MIN_UNSEEN_TOKENS) shrinkAt(request);
+      // With no old turns left to discard, a protected reasoning bigger than the budget would
+      // leave no room even for the small unseen results: drop that reasoning (last resort) now
+      // so the results the model just asked for are not cut to zero first.
+      if (maxTokens - (total - unseenTokens()) < floor() && keepFrom() === 0) {
+        for (const message of result) {
+          if (message.reasoning === undefined) continue;
+          const before = estimateMessagesTokens([message]);
+          message.reasoning = undefined;
+          total += estimateMessagesTokens([message]) - before;
+        }
+      }
+      const others = total - unseenTokens();
+      fitUnseenResults(result, unseenNow, maxTokens - others);
+      total = others + unseenTokens();
+    }
+  }
+  if (total > maxTokens && request >= 0 && !requestShrunk) shrinkAt(request);
+
+  // Old turns before the current request and step go first.
+  const currentStart = () => {
+    const req = currentRequestIndex(result);
+    if (req >= 0) return req;
+    const idx = unseenResultIndexes(result);
+    return idx.length ? Math.max(0, idx[0]! - 1) : 0;
+  };
+  while (total > maxTokens && currentStart() > 0) {
+    if (!dropOldTurn()) break;
+  }
+  // Last resort before discarding the request or the step's tool pair: protected reasoning
+  // (or an oversized message) can exceed the whole budget on its own. Drop the reasoning
+  // first, then shrink the remaining content; the task the model is working on survives.
+  if (total > maxTokens) {
+    request = currentRequestIndex(result);
+    for (let i = 0; i < result.length && total > maxTokens; i++) shrinkAt(i);
+  }
+  if (total > maxTokens) {
+    for (const message of result) {
+      if (message.reasoning === undefined) continue;
+      const before = estimateMessagesTokens([message]);
+      message.reasoning = undefined;
+      total += estimateMessagesTokens([message]) - before;
+    }
+  }
+  while (total > maxTokens && result.length > 1) {
+    if (!dropOldTurn()) break;
   }
 
   // Discarding is not silent: the model has to know what it lost to go and look again.
@@ -589,4 +668,3 @@ export function buildSummaryMessage(summary: string, droppedMessages: number, pl
       planText,
   };
 }
-

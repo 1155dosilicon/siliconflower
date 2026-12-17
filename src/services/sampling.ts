@@ -1,10 +1,10 @@
 import OpenAI from "openai";
 import { log } from "../logger.js";
 import { knownSecrets, redactKnownSecrets } from "../config.js";
-import { adapterForConfig, completeViaAdapter, providerForConfig } from "../providers/index.js";
 import { modelSpec } from "../providers/catalog.js";
-import { hasNativeThinking, isXiaomiMimoEndpoint } from "../reasoning.js";
-import { buildOpenAIMessages, isOfficialOpenAIEndpoint } from "../providers/openai-chat.js";
+import { buildOpenAIMessages } from "../providers/openai-chat.js";
+import { initialOneShotParams, withOneShotFallback } from "../providers/one-shot.js";
+import { mediaKindsFor } from "./media.js";
 import { outputBudget } from "../llm.js";
 import type { AppConfig, ChatMessage, MediaAttachment } from "../types.js";
 
@@ -45,8 +45,26 @@ export interface SamplingResult {
 
 const DEFAULT_SAMPLING_MAX_TOKENS = 1024;
 
-/** Converts the sampling messages into the internal history: text stays text, images become media. */
-export function samplingMessagesToChat(messages: SamplingMessage[]): ChatMessage[] {
+const AUDIO_EXT: Record<string, string> = {
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/flac": "flac",
+  "audio/x-flac": "flac",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/ogg": "ogg",
+};
+
+/**
+ * Converts the sampling messages into the internal history: text stays text, images become
+ * media, and audio becomes media only when the configured endpoint accepts audio (MiMo or
+ * Qwen-Omni); otherwise the model gets a note saying it was omitted.
+ */
+export function samplingMessagesToChat(messages: SamplingMessage[], allowAudio = false): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (const [index, message] of (messages ?? []).entries()) {
     const raw = Array.isArray(message.content) ? message.content : [message.content];
@@ -62,7 +80,13 @@ export function samplingMessagesToChat(messages: SamplingMessage[]): ChatMessage
         const ext = mime.split("/")[1] ?? "png";
         media.push({ kind: "image", path: `mcp-sampling-${index + 1}.${ext}`, mime, data: part.data });
       } else if (type === "audio" && typeof part.data === "string") {
-        texts.push(`[áudio do pedido de sampling omitido (${String(part.mimeType ?? "audio/x")}): não é suportado]`);
+        const mime = typeof part.mimeType === "string" && part.mimeType ? part.mimeType : "audio/mpeg";
+        if (allowAudio) {
+          const ext = AUDIO_EXT[mime.toLowerCase()] ?? (mime.split("/")[1] || "mp3");
+          media.push({ kind: "audio", path: `mcp-sampling-${index + 1}.${ext}`, mime, data: part.data });
+        } else {
+          texts.push(`[áudio do pedido de sampling omitido (${String(part.mimeType ?? "audio/x")}): não é suportado]`);
+        }
       } else {
         texts.push(JSON.stringify(part));
       }
@@ -77,17 +101,14 @@ export function samplingMessagesToChat(messages: SamplingMessage[]): ChatMessage
 }
 
 /**
- * Model to use: only hints the catalog knows (`modelSpec`) and that speak the same wire protocol
- * as the configured provider are honored; everything else falls back to the configured model.
+ * Model to use: only hints the catalog knows (`modelSpec`) are honored; everything else falls
+ * back to the configured model. Every catalog model speaks the same OpenAI-compatible protocol.
  */
 export function resolveSamplingModel(config: AppConfig, preferences?: SamplingRequestParams["modelPreferences"]): string {
-  const provider = providerForConfig(config);
   for (const hint of preferences?.hints ?? []) {
     const name = (hint?.name ?? "").trim();
     if (!name) continue;
-    const spec = modelSpec(name);
-    if (!spec) continue;
-    if (spec.provider !== provider) continue;
+    if (!modelSpec(name)) continue;
     return name;
   }
   return config.model;
@@ -95,7 +116,9 @@ export function resolveSamplingModel(config: AppConfig, preferences?: SamplingRe
 
 /** `maxTokens` asked by the server, bounded by the model's output budget. */
 export function samplingOutputLimit(config: AppConfig, maxTokens: unknown, model: string = config.model): number {
-  const budget = outputBudget(config.baseURL, model);
+  // Sampling turns thinking off, so the lower no-thinking ceiling applies to models such as
+  // qwen4-max; the requested maxTokens is small in practice, this only keeps it honest.
+  const budget = outputBudget(config.baseURL, model, false);
   const asked = Number(maxTokens);
   const wanted = Number.isFinite(asked) && asked > 0 ? Math.floor(asked) : DEFAULT_SAMPLING_MAX_TOKENS;
   return Math.max(1, Math.min(wanted, budget));
@@ -112,43 +135,38 @@ export async function sampleViaProvider(
 ): Promise<SamplingResult | undefined> {
   const model = resolveSamplingModel(config, params.modelPreferences);
   const outputLimit = samplingOutputLimit(config, params.maxTokens, model);
-  const messages = samplingMessagesToChat(params.messages ?? []);
-  if (!messages.length) messages.push({ role: "user", content: "" });
   const system = typeof params.systemPrompt === "string" && params.systemPrompt.trim() ? params.systemPrompt.trim() : undefined;
   const callConfig: AppConfig = { ...config, model, ...(system ? { system } : {}) };
+  const messages = samplingMessagesToChat(params.messages ?? [], mediaKindsFor(callConfig).allowAudio);
+  if (!messages.length) messages.push({ role: "user", content: "" });
 
   try {
-    let text: string | undefined;
-    const adapter = adapterForConfig(callConfig);
-    if (adapter) {
-      text = await completeViaAdapter(adapter, {
-        config: callConfig,
-        model,
-        messages,
-        reasoning: "none",
-        outputLimit,
-        signal,
-      });
-    } else {
-      const client = new OpenAI({ baseURL: callConfig.baseURL, apiKey: callConfig.apiKey, maxRetries: 0 });
-      const tokenParam: "max_tokens" | "max_completion_tokens" = isOfficialOpenAIEndpoint(callConfig.baseURL)
-        ? "max_completion_tokens"
-        : "max_tokens";
-      const res = await client.chat.completions.create(
+    const client = new OpenAI({ baseURL: callConfig.baseURL, apiKey: callConfig.apiKey, maxRetries: 0 });
+    // A sampling request does not need reasoning; the Chinese families get the same disable
+    // parameter a real turn sends (a forced-thinking model simply omits it). A gateway that
+    // refuses the parameter or the token name is retried with the adjustment.
+    const state = initialOneShotParams({
+      baseURL: callConfig.baseURL,
+      model,
+      reasoning: "none",
+      maxTokens: outputLimit,
+      includePreserve: false,
+    });
+    const res = await withOneShotFallback(state, (params) =>
+      client.chat.completions.create(
         {
           model,
           messages: buildOpenAIMessages(callConfig, messages, { echoReasoning: false }),
           stream: false,
-          [tokenParam]: outputLimit,
-          // DeepSeek and MiMo think by default; a sampling request does not need it.
-          ...(hasNativeThinking(callConfig.baseURL, model) || isXiaomiMimoEndpoint(callConfig.baseURL)
-            ? { thinking: { type: "disabled" } }
-            : {}),
+          ...params,
         } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
         { signal }
-      );
-      text = res.choices?.[0]?.message?.content?.trim() ?? undefined;
+      )
+    );
+    if (state.adjustments.length) {
+      await log("warn", `Sampling MCP: provedor recusou parâmetro; ajustado (${state.adjustments.join(", ")})`);
     }
+    const text = res.choices?.[0]?.message?.content?.trim() ?? undefined;
     if (!text) {
       await log("warn", `Sampling MCP: o provedor não respondeu (model=${model}, outputLimit=${outputLimit})`);
       return undefined;

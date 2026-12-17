@@ -2,9 +2,13 @@ export type ReasoningLevel = "none" | "low" | "medium" | "high" | "max" | "ultra
 export type Mode = "programação" | "sistema" | "plano";
 import type { TokenWeights } from "./turn-limits.js";
 
-/** Wire protocol used to talk to the provider. */
-export type ProviderId = "openai-chat" | "openai-responses" | "anthropic-messages" | "google-gemini";
-export const PROVIDER_IDS: ProviderId[] = ["openai-chat", "openai-responses", "anthropic-messages", "google-gemini"];
+/**
+ * Wire protocol used to talk to the provider. Siliconflower only speaks the OpenAI-compatible
+ * Chat Completions protocol: every supported provider (DeepSeek, Xiaomi MiMo, Qwen/Alibaba,
+ * GLM/Zhipu, SiliconFlow and other Chinese gateways) exposes it.
+ */
+export type ProviderId = "openai-chat";
+export const PROVIDER_IDS: ProviderId[] = ["openai-chat"];
 
 /** Model used by each role: the main loop, subagents and semantic compaction. */
 export interface ModelProfiles {
@@ -80,7 +84,7 @@ export interface AppConfig {
   baseURL: string;
   apiKey: string;
   model: string;
-  /** Wire protocol; inferred from the baseURL/model when absent. */
+  /** Kept only for compatibility with old config.json files; the only protocol is Chat Completions. */
   provider?: ProviderId;
   /** Per-role model overrides (`main`, `subagent`, `compaction`). */
   modelProfiles?: ModelProfiles;
@@ -139,8 +143,6 @@ export interface ChatMessage {
   role: "user" | "assistant" | "tool";
   content: string;
   reasoning?: string;
-  /** Anthropic thinking signature, sent back with the thinking block of a tool-loop turn. */
-  thinkingSignature?: string;
   toolName?: string;
   toolCallId?: string;
   toolCalls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];

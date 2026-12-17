@@ -603,7 +603,8 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
     }
 
     case "/reasoning": {
-      const available = reasoningOptions(session.config.baseURL);
+      const activeModel = session.getState().model;
+      const available = reasoningOptions(session.config.baseURL, activeModel);
       if (!arg) {
         session.cycleReasoning();
       } else {
@@ -615,7 +616,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         session.setReasoning(level);
       }
       const cur = session.getState().reasoning;
-      write(s.gray(`Raciocínio atual: ${reasoningLabel(cur, session.config.baseURL)} (${cur})\n`));
+      write(s.gray(`Raciocínio atual: ${reasoningLabel(cur, session.config.baseURL, activeModel)} (${cur})\n`));
       return "handled";
     }
 

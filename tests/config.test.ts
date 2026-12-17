@@ -4,14 +4,14 @@ import type { AppConfig } from "../src/types.js";
 
 describe("config", () => {
   test("defaultPreset points at an OpenAI-compatible endpoint", () => {
-    expect(defaultPreset().baseURL).toContain("api.siliconflow.com");
+    expect(defaultPreset().baseURL).toContain("api.siliconflow.cn");
   });
 
   test("isValid validates configuration completeness", () => {
     const valid: AppConfig = {
-      baseURL: "https://api.openai.com/v1",
+      baseURL: "https://api.siliconflow.cn/v1",
       apiKey: "sk-123",
-      model: "gpt-4o",
+      model: "Qwen/Qwen3-Max",
       reasoning: "high",
     };
     expect(isValid(valid)).toBe(true);
@@ -19,7 +19,7 @@ describe("config", () => {
     const invalid: AppConfig = {
       baseURL: "",
       apiKey: "sk-123",
-      model: "gpt-4o",
+      model: "Qwen/Qwen3-Max",
       reasoning: "high",
     };
     expect(isValid(invalid)).toBe(false);
@@ -65,7 +65,7 @@ describe("config", () => {
   });
 
   test("normalize drops the legacy provider key from config data", () => {
-    const norm = normalize({ provider: "anthropic", model: "gpt-4o" } as any);
+    const norm = normalize({ provider: "anthropic-messages", model: "Qwen/Qwen3-Max" } as any);
     expect("provider" in norm).toBe(false);
   });
 });

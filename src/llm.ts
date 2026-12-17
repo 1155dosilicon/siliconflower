@@ -18,24 +18,34 @@ import { isConcurrencySafeTool } from "./tool-policy.js";
 import { resolveMcpToolName } from "./mcp.js";
 import {
   DEFAULT_REASONING,
-  hasNativeThinking,
-  isDeepSeekEndpoint,
+  familyOf,
+  keepsAssistantReasoning,
+  keepsToolCallReasoning,
+  reasoningEffortFor,
+  thinkingFieldsFor,
   isDeepSeekModel,
+  isDeepSeekEndpoint,
   isExtendedReasoning,
   isXiaomiMimoEndpoint,
+  tokenParamFor,
+  usesReasoningContent,
 } from "./reasoning.js";
 import { hasMediaData, mediaNote, pruneMedia, rejectMedia } from "./services/media.js";
-import { adapterForConfig, completeViaAdapter, providerForConfig } from "./providers/index.js";
 import { configForRole } from "./providers/profiles.js";
-import { buildOpenAIMessages, buildOpenAITools, isOfficialOpenAIEndpoint } from "./providers/openai-chat.js";
+import { buildOpenAIMessages, buildOpenAITools } from "./providers/openai-chat.js";
 import { maxOutputFor } from "./providers/catalog.js";
 import {
-  ContextOverflowError,
   describeApiError,
   isConnectionDrop,
   isContextOverflow,
+  isMaxCompletionTokensParameterRejection,
+  isMaxTokensParameterRejection,
   isOutputLimitRejection,
   isPayloadRejection,
+  isPreserveThinkingRejection,
+  isReasoningContentRejection,
+  isReasoningEffortRejection,
+  isThinkingParameterRejection,
   isTransientFailure,
   retryAfterMs,
 } from "./providers/errors.js";
@@ -44,9 +54,11 @@ import {
   withConnectTimeout,
   withIdleTimeout,
 } from "./providers/http.js";
+import { initialOneShotParams, withOneShotFallback } from "./providers/one-shot.js";
 
-export { buildOpenAIMessages, buildOpenAITools, isOfficialOpenAIEndpoint } from "./providers/openai-chat.js";
+export { buildOpenAIMessages, buildOpenAITools } from "./providers/openai-chat.js";
 export type { BuildMessagesOptions } from "./providers/openai-chat.js";
+export { keepsToolCallReasoning } from "./reasoning.js";
 export { isConnectionDrop, isContextOverflow } from "./providers/errors.js";
 export { withIdleTimeout, STREAM_IDLE_TIMEOUT_MS } from "./providers/http.js";
 
@@ -102,7 +114,7 @@ export function enrichError(err: unknown, config: AppConfig): string {
   const inner = e?.error?.message ?? e?.message ?? String(err);
   const hint =
     status === 404
-      ? ` - 404: check the baseURL and the model ID. SiliconFlow and other OpenAI-compatible providers use a baseURL ending in "/v1".`
+      ? ` - 404: check the baseURL and the model ID. SiliconFlow (https://api.siliconflow.cn/v1), Alibaba Model Studio and other OpenAI-compatible providers use a baseURL ending in "/v1".`
       : status === 401
         ? " - 401: API key is invalid."
         : "";
@@ -122,32 +134,19 @@ const FALLBACK_OUTPUT_TOKENS = 16384;
  */
 const DEEPSEEK_MAX_OUTPUT_TOKENS = 393_216;
 /**
- * The `thinking` parameter of the providers that think by default: `none` has to be said out
- * loud, and a step that spent the whole limit thinking is resent with it disabled.
- */
-export function thinkingParam(reasoning: ReasoningLevel, lowered = false): { thinking: { type: "enabled" | "disabled" } } {
-  return { thinking: { type: reasoning === "none" || lowered ? "disabled" : "enabled" } };
-}
-
-/**
  * The output limit for this provider: 393216 tokens (the 384K ceiling of DeepSeek V4) whenever
  * the model is theirs, on their API or on a gateway that hosts it; 32768 everywhere else.
  * Asking for less only makes a large file arrive in pieces. A provider with a smaller cap
  * refuses the value, and the request is repeated with a smaller one.
+ *
+ * `thinking` selects the documented ceiling when it differs: qwen4-max allows 262144 output
+ * tokens with thinking on and 131072 with it off (the caller passes whether the request keeps
+ * thinking enabled).
  */
-export function outputBudget(baseURL: string, model = ""): number {
+export function outputBudget(baseURL: string, model = "", thinking = true): number {
   if (isDeepSeekEndpoint(baseURL) || isDeepSeekModel(model)) return DEEPSEEK_MAX_OUTPUT_TOKENS;
-  // Catalog models (Claude, Gemini, GPT-5...) have their own documented output ceiling.
-  return maxOutputFor(model) ?? MAX_OUTPUT_TOKENS;
-}
-
-/**
- * The providers that need the reasoning of a tool-call step sent back: MiMo on the message before
- * the tool results, DeepSeek (also through a gateway, where the model name identifies it) on every
- * assistant message. One helper so the two rules cannot drift apart again.
- */
-export function keepsToolCallReasoning(baseURL: string, model = ""): boolean {
-  return isXiaomiMimoEndpoint(baseURL) || isDeepSeekEndpoint(baseURL) || isDeepSeekModel(model);
+  // Catalog models (Qwen, GLM, MiMo...) have their own documented output ceiling.
+  return maxOutputFor(model, { thinking }) ?? MAX_OUTPUT_TOKENS;
 }
 // Keeps room for the conversation even when many MCP tools fill most of the context budget.
 // (MIN_HISTORY_TOKENS lives in context.ts so the session can compute the same budget.)
@@ -195,43 +194,30 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
     const bounded = compressHistory(messages, inputBudget, { plan: opts.plan });
     const transcript = buildCompactionTranscript(bounded);
     const transcriptMessage = `${SUMMARY_INSTRUCTION}\n\n--- INÍCIO DA CONVERSA ---\n${transcript}\n--- FIM DA CONVERSA ---`;
-    const adapter = adapterForConfig(config);
-    if (adapter) {
-      const text = await completeViaAdapter(adapter, {
-        config,
-        model: config.model,
-        system: SUMMARY_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: transcriptMessage }],
-        reasoning: "none",
-        outputLimit: summaryTokens,
-        signal,
-        onUsage: opts.onUsage,
-      });
-      if (!text) {
-        void log("warn", "Compactação semântica: o modelo não escreveu resumo; usando a compactação determinística");
-        return undefined;
-      }
-      return text;
-    }
     const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
-    const tokenParam: "max_tokens" | "max_completion_tokens" = isOfficialOpenAIEndpoint(config.baseURL)
-      ? "max_completion_tokens"
-      : "max_tokens";
-    const res = await client.chat.completions.create(
-      {
-        model: config.model,
-        messages: [
-          { role: "system", content: SUMMARY_SYSTEM_PROMPT },
-          { role: "user", content: transcriptMessage },
-        ],
-        stream: false,
-        [tokenParam]: summaryTokens,
-        // DeepSeek and MiMo think by default; a summary does not need it.
-        ...(hasNativeThinking(config.baseURL, config.model) || isXiaomiMimoEndpoint(config.baseURL)
-          ? { thinking: { type: "disabled" } }
-          : {}),
-      } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-      { signal }
+    // The Chinese families accept the same thinking-disable field as a real turn; a summary
+    // does not need reasoning (a model that cannot disable it is left to its default). A gateway
+    // that refuses that field or the token name is retried with the adjustment.
+    const state = initialOneShotParams({
+      baseURL: config.baseURL,
+      model: config.model,
+      reasoning: "none",
+      maxTokens: summaryTokens,
+      includePreserve: false,
+    });
+    const res = await withOneShotFallback(state, (params) =>
+      client.chat.completions.create(
+        {
+          model: config.model,
+          messages: [
+            { role: "system", content: SUMMARY_SYSTEM_PROMPT },
+            { role: "user", content: transcriptMessage },
+          ],
+          stream: false,
+          ...params,
+        } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+        { signal }
+      )
     );
     if (res.usage) {
       const prompt = res.usage.prompt_tokens ?? 0;
@@ -338,36 +324,38 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
 
 async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan, getTools, takeSteering } = opts;
-  const provider = providerForConfig(config);
   // Retries are ours (`isTransientFailure`): the SDK's own would multiply them and ignore the
   // `Retry-After` the provider sends.
   const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
   const secrets = await knownSecrets(config);
   // `let`: `getTools` refreshes it between steps when lazy MCP tools are activated.
   let apiTools = buildOpenAITools(getTools ? getTools() : tools);
-  const isXiaomiMimo = isXiaomiMimoEndpoint(config.baseURL);
-  // DeepSeek's own API: thinking is on by default there, so "off" needs `thinking.disabled`.
-  const isDeepSeek = isDeepSeekEndpoint(config.baseURL);
-  // A gateway that hosts a DeepSeek model follows the same rules: the model name is what
-  // identifies it. Parameters of theirs that the gateway refuses are dropped below.
-  const isDeepSeekFamily = isDeepSeek || isDeepSeekModel(config.model);
-  // Both need the reasoning of a tool-call turn sent back: DeepSeek on every assistant message,
-  // MiMo on the one before the tool results. `let`: a gateway that refuses the field gets the
-  // request again without it.
-  let keepAssistantReasoning = isDeepSeekFamily;
-  let echoReasoning = isDeepSeekFamily || isXiaomiMimo;
+  const family = familyOf(config.baseURL, config.model);
+  const isXiaomiMimo = family === "mimo";
+  // The official endpoints require `reasoning_content` back, so the fallback that drops the
+  // field never applies to them; a gateway may refuse it and gets the request again without it.
+  const requiresReasoningBack = isDeepSeekEndpoint(config.baseURL) || isXiaomiMimoEndpoint(config.baseURL);
+  // All four families keep the reasoning of every assistant message (MiMo's docs recommend
+  // keeping the whole history; the others need it for preserved thinking/prefix cache).
+  let keepAssistantReasoning = keepsAssistantReasoning(config.baseURL, config.model);
+  let echoReasoning = usesReasoningContent(config.baseURL, config.model);
   // The assistant message of a tool-call step stores the reasoning where the provider needs it
-  // back (MiMo, and DeepSeek on the API or through a gateway).
+  // back (the Chinese families, on the API or through a gateway).
   const storeToolCallReasoning = keepsToolCallReasoning(config.baseURL, config.model);
-  // A gateway that hosts DeepSeek may reject `thinking`: it is dropped, not the whole request.
+  // A gateway that hosts one of these models may reject `thinking`/`enable_thinking` or the
+  // preservation flag: each one is dropped on its own instead of failing the request.
   // Declared outside the step loop so the adjustment is kept for the following steps.
-  let sendThinking = hasNativeThinking(config.baseURL, config.model);
-  let effort = !isXiaomiMimo && reasoning !== "none" ? reasoning : undefined;
+  let sendThinking = family !== "generic";
+  let preserveThinking = true;
+  let effort = reasoningEffortFor(config.baseURL, config.model, reasoning);
+  let effortReduced = false;
   let supportsEffort = true;
-  let outputLimit = outputBudget(config.baseURL, config.model);
-  let tokenParam: "max_tokens" | "max_completion_tokens" = isOfficialOpenAIEndpoint(config.baseURL)
-    ? "max_completion_tokens"
-    : "max_tokens";
+  let outputLimit = outputBudget(config.baseURL, config.model, reasoning !== "none");
+  let tokenParam = tokenParamFor(config.baseURL, config.model);
+  // Once a step tried a token-parameter name and the gateway refused it, there is no point
+  // sending it again; the adjustment is kept for the following steps.
+  let triedCompletion = tokenParam === "max_completion_tokens";
+  let triedMaxTokens = tokenParam === "max_tokens";
 
   // `history` is the full conversation; `turn` collects only the messages produced in this
   // call (assistant tool calls, tool results, final answer) so the caller can persist them.
@@ -418,62 +406,21 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   }
 
   /**
-   * Non-OpenAI provider stopped at a limit: the summary is written through its adapter, with
-   * no tools, and the turn ends the same way (limit event, then done).
-   */
-  async function* wrapUpAdapter(hit: LimitHit): AsyncGenerator<StreamEvent> {
-    const header = limitHeader(hit);
-    yield* appendText(`${header}\n\n`);
-    const adapter = adapterForConfig(config)!;
-    const compressed = compressHistory(pruneMedia(history), historyBudget, { plan });
-    const usages: { promptTokens: number; completionTokens: number; cachedTokens: number }[] = [];
-    const summary = await completeViaAdapter(adapter, {
-      config,
-      model: config.model,
-      messages: [...compressed, { role: "user", content: wrapUpPrompt(hit) }],
-      reasoning: "low",
-      outputLimit,
-      signal,
-      onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
-        budget.addUsage(promptTokens, completionTokens, cachedTokens);
-        usages.push({ promptTokens, completionTokens, cachedTokens });
-      },
-    });
-    throwIfAborted(signal);
-    for (const u of usages) {
-      yield {
-        type: "usage",
-        promptTokens: u.promptTokens,
-        completionTokens: u.completionTokens,
-        totalTokens: u.promptTokens + u.completionTokens,
-        cachedTokens: u.cachedTokens,
-      };
-    }
-    const text = summary ?? "[Não consegui escrever o resumo.]";
-    yield* appendText(text);
-    turn.push({ role: "assistant", content: `${header}\n\n${text}` });
-    history.push({ role: "assistant", content: `${header}\n\n${text}` });
-    const { reason, steps, elapsedMs, detail } = hit;
-    yield { type: "limit", reason, steps, tokens: budget.tokens, elapsedMs, ...(detail ? { detail } : {}) };
-    yield doneEvent(finalContent, finalThinking);
-  }
-
-  /**
    * The last request of a turn stopped at a limit, with nobody to ask: no tools, only a report
    * of what was done and what is left, so whoever called gets something to work with. If it
    * fails, the turn still ends with the note saying where it stopped.
    */
   async function* wrapUp(hit: LimitHit): AsyncGenerator<StreamEvent> {
-    if (provider !== "openai-chat") {
-      yield* wrapUpAdapter(hit);
-      return;
-    }
     const header = limitHeader(hit);
     yield* appendText(`${header}\n\n`);
     const request = buildOpenAIMessages(
       config,
       [
-        ...compressHistory(pruneMedia(history), historyBudget, { keepToolCallReasoning: isXiaomiMimo, keepAssistantReasoning }),
+        ...compressHistory(pruneMedia(history), historyBudget, {
+          keepToolCallReasoning: isXiaomiMimo,
+          keepAssistantReasoning,
+          plan,
+        }),
         { role: "user", content: wrapUpPrompt(hit) },
       ],
       { echoReasoning }
@@ -497,10 +444,11 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
               [tokenParam]: outputLimit,
               stream_options: { include_usage: true },
               ...(supportsEffort && effort ? { reasoning_effort: "low" } : {}),
-              // DeepSeek: with `tools` sent, thinking cannot be left implicit. On a gateway it
-              // only goes when the provider accepted the parameter earlier in the turn.
-              ...(isDeepSeekFamily && (isDeepSeek || sendThinking) ? { thinking: { type: "disabled" } } : {}),
-              ...(isXiaomiMimo ? { thinking: { type: "disabled" } } : {}),
+              // The summary does not need reasoning; a provider that cannot disable thinking
+              // (forced-thinking models) simply gets no flag.
+              ...(sendThinking
+                ? thinkingFieldsFor(config.baseURL, config.model, "none", { includePreserve: false })
+                : {}),
               ...(withTools ? { tools: apiTools, tool_choice: "none" } : {}),
             } as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
             { signal: controller.signal }
@@ -666,18 +614,17 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       args: string;
     }[] = [];
     let finishReason: string | null = null;
-    let thinkingSignature: string | undefined;
     // Set by the OpenAI-only retry with less thinking (the notice names it).
     let lowered = false;
     let argBuffersDebug = "";
-    // What earlier steps wrote: a step requested again starts from here.
-    const stepPriorContent = finalContent;
-    const stepPriorThinking = finalThinking;
-    if (provider === "openai-chat") {
     const buildRequest = () =>
       buildOpenAIMessages(
         config,
-        compressHistory(pruneMedia(history), historyBudget, { keepToolCallReasoning: isXiaomiMimo, keepAssistantReasoning, plan }),
+        compressHistory(pruneMedia(history), historyBudget, {
+          keepToolCallReasoning: isXiaomiMimo,
+          keepAssistantReasoning,
+          plan,
+        }),
         { echoReasoning }
       );
     let working = buildRequest();
@@ -690,9 +637,23 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     // The step spent the whole output limit thinking: it is requested again with less thinking.
     lowered = false;
     const thinkingField = () =>
-      sendThinking ? thinkingParam(reasoning, lowered) : {};
-    const canLowerReasoning = () =>
-      reasoning !== "none" && (isXiaomiMimo || sendThinking || Boolean(supportsEffort && effort && effort !== "low"));
+      sendThinking
+        ? thinkingFieldsFor(config.baseURL, config.model, reasoning, { lowered, preserveThinking })
+        : {};
+    // Whether the "less thinking" retry actually changes the request: a model that cannot
+    // disable thinking (GLM-5.4/5.3, Qwen thinking-only on a gateway that has no
+    // reasoning_effort) would otherwise be requested again with the exact same parameters.
+    const canLowerReasoning = () => {
+      if (reasoning === "none" || lowered) return false;
+      if (supportsEffort && effort && effort !== "low") return true;
+      if (sendThinking) {
+        const next = thinkingFieldsFor(config.baseURL, config.model, reasoning, { lowered: true, preserveThinking });
+        const disables =
+          next.enable_thinking === false || (next.thinking as { type?: string } | undefined)?.type === "disabled";
+        if (disables) return true;
+      }
+      return false;
+    };
     let requestController: AbortController | undefined;
     let detachRequestAbort = () => {};
     const makeRequest = (withEffort: boolean) => {
@@ -703,15 +664,21 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       signal?.addEventListener("abort", onExternalAbort, { once: true });
       detachRequestAbort = () => signal?.removeEventListener("abort", onExternalAbort);
       const sentEffort = effort && lowered ? "low" : effort;
+      const fields = thinkingField();
+      // qwen4-max has a smaller output ceiling when thinking is off; the "less thinking" retry
+      // may disable it, so the limit follows the request actually being sent.
+      const thinkingDisabled =
+        fields.enable_thinking === false || (fields.thinking as { type?: string } | undefined)?.type === "disabled";
+      const requestLimit = Math.min(outputLimit, outputBudget(config.baseURL, config.model, !thinkingDisabled));
       return client.chat.completions.create(
         {
           model: config.model,
           messages: working,
           stream: true,
-          [tokenParam]: outputLimit,
+          [tokenParam]: requestLimit,
           stream_options: { include_usage: true },
           ...(withEffort && sentEffort ? { reasoning_effort: sentEffort } : {}),
-          ...thinkingField(),
+          ...fields,
           ...(apiTools.length ? { tools: apiTools, tool_choice: "auto" } : {}),
         } as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
         { signal: requestController.signal }
@@ -734,14 +701,23 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       // Providers differ in which optional parameters they accept. Each rejected parameter
       // is adjusted at most once and remembered for the following steps.
       let retriedGeneric = false;
+      // A 400/422 that names a parameter the request actually sent (and that the branches below
+      // could not adjust, e.g. reasoning_content on the official DeepSeek API): never blamed on
+      // the attached media.
+      const sentParameterRejected = (err: unknown): boolean =>
+        (echoReasoning && isReasoningContentRejection(err)) ||
+        (preserveThinking && isPreserveThinkingRejection(err)) ||
+        (sendThinking && isThinkingParameterRejection(err)) ||
+        (supportsEffort && Boolean(effort) && isReasoningEffortRejection(err)) ||
+        isMaxTokensParameterRejection(err) ||
+        isMaxCompletionTokensParameterRejection(err);
       // Counted across the whole step: a retry loop that keeps failing must end somewhere.
       let transientRetries = 0;
       let overflowRetries = 0;
-      for (let attempt = 0; !stream; attempt++) {
+      while (!stream) {
         try {
           stream = await withConnectTimeout(makeRequest(supportsEffort), signal, () => requestController?.abort());
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
           if (!retriedGeneric && isGenericRejection(err)) {
             // Refused before any output, so repeating it costs nothing and runs no tool.
             retriedGeneric = true;
@@ -776,36 +752,47 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
             // Before the checks below: they would blame the media or the parameter name.
             outputLimit = FALLBACK_OUTPUT_TOKENS;
             void log("warn", `Provedor recusou o limite de saída; repetindo com ${outputLimit}: ${describeApiError(err)}`);
-          } else if (isPayloadRejection(err) && hasMediaData(history)) {
-            // Otherwise the file stays in the history and blocks the rest of the conversation.
-            void log("warn", `Provedor recusou um pedido com mídia; repetindo sem ela: ${describeApiError(err)}`);
-            rejectMedia(history);
-            working = buildRequest();
-          } else if (echoReasoning && !isDeepSeek && !isXiaomiMimo && /reasoning_content/i.test(msg) && !isTransientFailure(err) && /unsupported|unknown|unrecognized|not supported|invalid|extra/i.test(msg)) {
+          } else if (echoReasoning && !requiresReasoningBack && isReasoningContentRejection(err)) {
             // A gateway that does not know the field: it is dropped (the official APIs require
             // it, so this only ever applies to a model recognized by name).
             echoReasoning = false;
             keepAssistantReasoning = false;
+            preserveThinking = false;
             void log("warn", `Provedor não aceita reasoning_content; repetindo sem ele: ${describeApiError(err)}`);
             working = buildRequest();
-          } else if (sendThinking && /thinking/.test(msg) && !isTransientFailure(err) && /unsupported|unknown|unrecognized|not supported|invalid|extra/i.test(msg)) {
-            // A gateway that does not implement DeepSeek's `thinking`: thinking stays on unless
-            // the model lets `reasoning_effort` turn it off.
+          } else if (preserveThinking && isPreserveThinkingRejection(err)) {
+            // A gateway that does not implement Qwen/GLM's preservation flag keeps working
+            // without it; the history is still sent whole, only the vendor flag is dropped.
+            preserveThinking = false;
+            void log("warn", `Provedor não aceita preserve_thinking/clear_thinking; repetindo sem o campo: ${describeApiError(err)}`);
+          } else if (sendThinking && isThinkingParameterRejection(err)) {
+            // A gateway that does not implement the endpoint's thinking parameter: thinking
+            // stays on unless the model lets `reasoning_effort` turn it off.
             sendThinking = false;
             void log("warn", `Provedor não aceita thinking; repetindo sem ele: ${describeApiError(err)}`);
-          } else if (attempt < 3 && supportsEffort && effort && isExtendedReasoning(effort) && /reasoning/i.test(msg)) {
+          } else if (supportsEffort && effort && !effortReduced && isExtendedReasoning(effort) && isReasoningEffortRejection(err)) {
             // Most providers stop at "high": keep thinking on instead of dropping the parameter.
             void log("warn", `Provedor rejeitou reasoning_effort=${effort}; repetindo com ${DEFAULT_REASONING}`);
             effort = DEFAULT_REASONING;
-          } else if (attempt < 3 && supportsEffort && effort && /reasoning/i.test(msg)) {
+            effortReduced = true;
+          } else if (supportsEffort && effort && isReasoningEffortRejection(err)) {
             supportsEffort = false;
             void log("warn", "Provedor rejeitou reasoning_effort; repetindo sem ele");
-          } else if (attempt < 3 && tokenParam === "max_tokens" && /max_tokens/.test(msg) && /max_completion_tokens/.test(msg)) {
+          } else if (tokenParam === "max_tokens" && !triedCompletion && isMaxTokensParameterRejection(err)) {
             tokenParam = "max_completion_tokens";
+            triedCompletion = true;
             void log("warn", "Provedor exige max_completion_tokens; repetindo");
-          } else if (attempt < 3 && tokenParam === "max_completion_tokens" && /max_completion_tokens/.test(msg) && /unsupported|unknown|unrecognized|not supported|invalid/i.test(msg)) {
+          } else if (tokenParam === "max_completion_tokens" && !triedMaxTokens && isMaxCompletionTokensParameterRejection(err)) {
             tokenParam = "max_tokens";
+            triedMaxTokens = true;
             void log("warn", "Provedor não aceita max_completion_tokens; repetindo com max_tokens");
+          } else if (isPayloadRejection(err) && hasMediaData(history) && !sentParameterRejected(err)) {
+            // Last among the 400/422 handling: a parameter refusal must not be blamed on the
+            // file (dropping it would lose the attachment for nothing). Otherwise the refused
+            // file would stay in the history and block the rest of the conversation.
+            void log("warn", `Provedor recusou um pedido com mídia; repetindo sem ela: ${describeApiError(err)}`);
+            rejectMedia(history);
+            working = buildRequest();
           } else {
             detachRequestAbort();
             throw err;
@@ -927,52 +914,6 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       if (buf.name) pendingCalls.push({ id: buf.id ?? `call_${Math.random().toString(36).slice(2)}`, name: buf.name, args: buf.args });
     }
     argBuffersDebug = JSON.stringify(Object.fromEntries(argBuffers));
-    } else {
-      // Fetch-based adapters (Anthropic, Gemini, OpenAI Responses): the adapter owns the wire
-      // format, retries and streaming; the outer loop here owns compaction, budgets and tools.
-      const adapter = adapterForConfig(config)!;
-      const offered = getTools ? getTools() : tools;
-      let overflowRetries = 0;
-      for (;;) {
-        try {
-          const compressed = compressHistory(pruneMedia(history), historyBudget, { keepToolCallReasoning: isXiaomiMimo, keepAssistantReasoning, plan });
-          const result = yield* adapter.streamStep({
-            config,
-            model: config.model,
-            messages: compressed,
-            tools: offered,
-            reasoning,
-            outputLimit,
-            signal,
-            priorContent: stepPriorContent,
-            priorThinking: stepPriorThinking,
-            onUsage: (promptTokens, completionTokens, cachedTokens) => budget.addUsage(promptTokens, completionTokens, cachedTokens),
-          });
-          throwIfAborted(signal);
-          content = result.content;
-          thinking = result.thinking;
-          pendingCalls.push(...result.toolCalls);
-          finishReason = result.finishReason;
-          thinkingSignature = result.thinkingSignature;
-          break;
-        } catch (err) {
-          if (err instanceof ContextOverflowError && overflowRetries < MAX_CONTEXT_OVERFLOW_RETRIES) {
-            overflowRetries++;
-            const next = Math.max(MIN_HISTORY_TOKENS, Math.floor(historyBudget * CONTEXT_OVERFLOW_SHRINK));
-            if (next >= historyBudget) throw err;
-            historyBudget = next;
-            void log("warn", `Provedor recusou o tamanho do pedido; reduzindo o histórico para ${next} tokens e repetindo: ${describeApiError(err)}`);
-            yield {
-              type: "retry",
-              message: `⚠️ o pedido passou do contexto do modelo; compactando o histórico e repetindo (${overflowRetries}/${MAX_CONTEXT_OVERFLOW_RETRIES})...`,
-            };
-            continue;
-          }
-          throw err;
-        }
-      }
-      void log("info", `LLM step ${step}: finish_reason=${finishReason}, provedor=${adapter.id}`);
-    }
 
     finalContent += content;
     finalThinking += thinking;
@@ -1051,10 +992,9 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         function: { name: c.name, arguments: parseToolArgs(c.args) ? c.args : "{}" },
       })),
       // MiMo and DeepSeek require reasoning_content on the assistant message preceding tool
-      // results: their API refuses the next request without it. Anthropic needs the thinking
-      // block with its signature on the assistant tool_use message of the next request.
-      ...(storeToolCallReasoning || thinkingSignature ? { reasoning: thinking } : {}),
-      ...(thinkingSignature ? { thinkingSignature } : {}),
+      // results; Qwen and GLM preserve the full reasoning of every assistant message. All four
+      // get it stored so the next request sees the same prefix.
+      ...(storeToolCallReasoning ? { reasoning: thinking } : {}),
     };
     const stepMessages: ChatMessage[] = [];
     const record = (message: ChatMessage) => {

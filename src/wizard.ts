@@ -1,7 +1,7 @@
 import { select, input, password, editor, confirm } from "@inquirer/prompts";
 import { saveConfig, defaultPreset, loadConfig, loadStoredConfig, isValid, configFile, configDir } from "./config.js";
 import type { AppConfig, McpServerConfig, ReasoningLevel } from "./types.js";
-import { isXiaomiMimoEndpoint, reasoningOptions } from "./reasoning.js";
+import { familyOf, reasoningOptions } from "./reasoning.js";
 
 const LABELS: Record<ReasoningLevel, string> = {
   none: "None (no reasoning)",
@@ -54,7 +54,8 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
     validate: (v) => (v.trim() ? true : "Provide a model ID"),
   });
 
-  const availableReasoning = reasoningOptions(baseURL);
+  const availableReasoning = reasoningOptions(baseURL, model);
+  const mimo = familyOf(baseURL, model) === "mimo";
   const defaultReasoning = existing?.reasoning && availableReasoning.includes(existing.reasoning)
     ? existing.reasoning
     : availableReasoning.includes("high") ? "high" : availableReasoning[0];
@@ -62,7 +63,7 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
     message: "Default reasoning level:",
     default: defaultReasoning,
     choices: availableReasoning.map((l) => ({
-      name: isXiaomiMimoEndpoint(baseURL)
+      name: mimo
         ? (l === "none" ? "off - thinking disabled" : "on - thinking enabled")
         : `${l} - ${LABELS[l]}`,
       value: l,
@@ -112,7 +113,7 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
 
   const finalKey = (apiKey || (existing?.apiKey ?? "")).trim();
 
-  // Start from the stored file so fields the wizard does not edit (provider, modelProfiles,
+  // Start from the stored file so fields the wizard does not edit (modelProfiles,
   // permissions, bypassPermissions, askAfter*, tokenWeights, prices...) are preserved.
   const config: AppConfig = {
     ...(existing ?? {}),

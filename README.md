@@ -25,7 +25,7 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 - 💻 **CLI interativa limpa**: fluxo contínuo de terminal (scroll nativo preservado, funciona em tmux e SSH), Markdown colorido, `thinking:` discreto, barra de status ao vivo e comandos `/`.
 - 🎨 **Acabamento de terminal**: autocomplete de `@arquivo` e `/comando` no prompt (`Tab` aceita, `↑`/`↓` escolhem), saída de `execute_command` e progresso MCP aparecendo em tempo real abaixo do cartão da ferramenta, diff colorido com numeração de linhas (inclusive em `write_file`), **agentes customizáveis** em `~/.siliconflower/agents/*.md` ou `.siliconflower/agents/*.md` (`/agent <nome>`, e delegáveis por `run_task` com `agent`) e **comandos `/` próprios** em `~/.siliconflower/commands/*.md` ou `.siliconflower/commands/*.md` (`/commands`, `$ARGUMENTS`).
 - ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
-- 🔌 **O modelo que você quiser**: DeepSeek, SiliconFlow, OpenRouter, OpenAI, Xiaomi MiMo ou qualquer API compatível com a da OpenAI, além de adaptadores nativos para Anthropic Messages (com `cache_control`), Google Gemini e OpenAI Responses; catálogo de janelas/limites por modelo, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
+- 🔌 **Modelos chineses em primeira linha**: DeepSeek, Xiaomi MiMo, Qwen (Alibaba Model Studio) e GLM (Zhipu/Z.AI), na API OpenAI-compatible de cada um ou via gateways chineses como SiliconFlow; `thinking`/`enable_thinking`, `preserve_thinking`/`clear_thinking`, `reasoning_effort` e `max_completion_tokens` conforme o endpoint, devolução integral do `reasoning_content` com histórico/cache completos, thinking-only tratado por modelo, áudio e vídeo no MiMo (nativo ou no Alibaba) e no Qwen-Omni, vídeo em Qwen não-Omni no Alibaba e no Qwen3-VL (SiliconFlow), catálogo de janelas/limites por modelo, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
 - 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
 - 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo.
 - 🧠 **Inteligência de código**: diagnósticos LSP automáticos depois de cada edição (via `lsp_diagnostics` do MCP conectado ou cliente LSP nativo com `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright` e `gopls`), edição segura com stale check e mini-diff colorido, `grep_content` via ripgrep respeitando `.gitignore` e `repo_map` com C/C++.
@@ -140,7 +140,7 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 
 ```json
 {
-  "baseURL": "https://api.siliconflow.com/v1",
+  "baseURL": "https://api.siliconflow.cn/v1",
   "apiKey": "sk-...",
   "model": "deepseek-ai/DeepSeek-V4-Pro",
   "reasoning": "high"
@@ -149,7 +149,7 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 
 `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem esses campos sem gravar nada.
 
-Campos opcionais além desses (e dos detalhados no [Guia de uso](docs/GUIA.md)): `provider`/`modelProfiles`, `permissions`, `hooks` (incluindo `onPromptSubmit`, `onCompact` e `onTurnEnd`), `mcpServers` (com `"sampling": false` por servidor se quiser desligar `sampling`) e `prices` para o `/cost`.
+Campos opcionais além desses (e dos detalhados no [Guia de uso](docs/GUIA.md)): `modelProfiles`, `permissions`, `hooks` (incluindo `onPromptSubmit`, `onCompact` e `onTurnEnd`), `mcpServers` (com `"sampling": false` por servidor se quiser desligar `sampling`) e `prices` para o `/cost`. A chamada é sempre Chat Completions compatível com OpenAI; `provider` não é mais necessário (valores antigos de outros protocolos são ignorados).
 
 ---
 

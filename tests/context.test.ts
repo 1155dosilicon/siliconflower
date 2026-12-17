@@ -105,7 +105,7 @@ describe("compressHistory over the budget", () => {
     expect(out.at(-1)!.content.length).toBeGreaterThan(out.at(-3)!.content.length);
   });
 
-  test("keeps a shortened reasoning on tool calls when the provider requires it (Xiaomi MiMo)", () => {
+  test("keeps the complete reasoning on tool calls when the provider requires it (Xiaomi MiMo)", () => {
     const messages: ChatMessage[] = [
       { role: "user", content: "oi" },
       { ...call("c1", "{}"), reasoning: "r".repeat(5_000) },
@@ -113,8 +113,7 @@ describe("compressHistory over the budget", () => {
       { role: "assistant", content: "fim", reasoning: "pensamento final" },
     ];
     const mimo = compressHistory(messages, 50_000, { keepToolCallReasoning: true });
-    expect(mimo[1]!.reasoning?.length).toBeGreaterThan(0);
-    expect(mimo[1]!.reasoning!.length).toBeLessThan(500);
+    expect(mimo[1]!.reasoning).toBe("r".repeat(5_000));
     expect(mimo[3]!.reasoning).toBeUndefined();
     expect(compressHistory(messages, 50_000)[1]!.reasoning).toBeUndefined();
   });

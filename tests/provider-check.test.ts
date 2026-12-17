@@ -38,11 +38,12 @@ describe("provider check", () => {
     expect(check.message).toContain("recusa");
   });
 
-  test("a model of another family is not sent the DeepSeek parameters", async () => {
+  test("a Qwen model gets its own thinking parameter, not DeepSeek's thinking object", async () => {
     const provider = scripted([ok()]);
     await checkProvider(target("qwen3-max"), provider.fetchImpl);
     expect(provider.bodies[0]?.thinking).toBeUndefined();
-    expect(provider.bodies[0]?.reasoning_effort).toBeUndefined();
+    expect(provider.bodies[0]?.enable_thinking).toBe(true);
+    expect(provider.bodies[0]?.reasoning_effort).toBe("high");
   });
 
   test("a refused key fails and the key never reaches the message", async () => {

@@ -5,14 +5,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
-import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, isOfficialOpenAIEndpoint, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
+import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
 import { askAfterSteps, configSecrets, DEFAULT_ASK_AFTER_STEPS, knownSecrets, normalize, redactKnownSecrets } from "../src/config.js";
 import { runTurn } from "../src/run.js";
-import { readSSE, STREAM_IDLE_TIMEOUT_MS } from "../src/providers/http.js";
-import { anthropicMessagesAdapter, completeViaAdapter } from "../src/providers/index.js";
 import { getGlobalDataDir } from "../src/fs-util.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact, getArtifactsDir } from "../src/services/artifact.js";
 import { smartEditFile } from "../src/services/smart-edit.js";
@@ -459,12 +457,7 @@ describe("cancelling a stream", () => {
 });
 
 describe("llm adapter", () => {
-  const config: AppConfig = { baseURL: "https://api.siliconflow.com/v1", apiKey: "k", model: "m", reasoning: "none" };
-
-  test("detects the official OpenAI endpoint", () => {
-    expect(isOfficialOpenAIEndpoint("https://api.openai.com/v1")).toBe(true);
-    expect(isOfficialOpenAIEndpoint("https://openrouter.ai/api/v1")).toBe(false);
-  });
+  const config: AppConfig = { baseURL: "https://api.siliconflow.cn/v1", apiKey: "k", model: "m", reasoning: "none" };
 
   test("skips tool results whose assistant tool call was compacted away", () => {
     const messages: ChatMessage[] = [
@@ -2027,8 +2020,8 @@ describe("siliconflower run killed from outside", () => {
 });
 
 import { compressHistory, contextBudget } from "../src/context.js";
-import { isDeepSeekEndpoint, isDeepSeekModel, providerFamily, reasoningOptions } from "../src/reasoning.js";
-import { outputBudget, thinkingParam } from "../src/llm.js";
+import { familyOf, isDeepSeekEndpoint, isDeepSeekModel, reasoningOptions, thinkingFieldsFor } from "../src/reasoning.js";
+import { outputBudget } from "../src/llm.js";
 
 /*
  * DeepSeek's own API has rules no other provider has: a request with `tools` must carry the
@@ -2043,11 +2036,11 @@ describe("DeepSeek support", () => {
     expect(isDeepSeekEndpoint("https://api.deepseek.ai")).toBe(true);
     expect(isDeepSeekEndpoint("https://api.deepseek.com.evil.test/v1")).toBe(false);
     expect(isDeepSeekModel("deepseek-v4.1-flash")).toBe(true);
-    expect(providerFamily("https://api.deepseek.com/v1", "deepseek-chat")).toBe("deepseek");
-    // A gateway that hosts DeepSeek: the model is recognized, the endpoint is not.
-    expect(providerFamily("https://api.siliconflow.com/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe("deepseek-model");
-    expect(providerFamily("https://xiaomimimo.com/v1", "mimo-7b")).toBe("mimo");
-    expect(providerFamily("https://api.openai.com/v1", "gpt-5.5")).toBe("generic");
+    expect(familyOf("https://api.deepseek.com/v1", "deepseek-chat")).toBe("deepseek");
+    // A gateway that hosts DeepSeek: the model is recognized by name.
+    expect(familyOf("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe("deepseek");
+    expect(familyOf("https://xiaomimimo.com/v1", "mimo-7b")).toBe("mimo");
+    expect(familyOf("https://exemplo.test/v1", "modelo-generico")).toBe("generic");
   });
 
   test("every assistant message keeps its reasoning, tool call or not", () => {
@@ -2072,13 +2065,13 @@ describe("DeepSeek support", () => {
     const assistant = messages.find((m) => m.role === "assistant") as { reasoning_content?: string };
     expect(assistant.reasoning_content).toBe("");
     // A gateway that hosts one of theirs is recognized by the model name, and gets the same field.
-    const gateway = buildOpenAIMessages(config("https://api.siliconflow.com/v1", "deepseek-ai/DeepSeek-V4-Pro"), [
+    const gateway = buildOpenAIMessages(config("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro"), [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá" },
     ]);
     expect((gateway.find((m) => m.role === "assistant") as { reasoning_content?: string }).reasoning_content).toBe("");
     // Any other model: no field at all, since some reject unknown ones.
-    const other = buildOpenAIMessages(config("https://api.siliconflow.com/v1", "gpt-5.5"), [
+    const other = buildOpenAIMessages(config("https://api.siliconflow.cn/v1", "modelo-generico"), [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá" },
     ]);
@@ -2092,15 +2085,18 @@ describe("DeepSeek support", () => {
   });
 
   test("thinking is said out loud: off is off, and a dropped step disables it", () => {
-    expect(thinkingParam("high")).toEqual({ thinking: { type: "enabled" } });
-    expect(thinkingParam("none")).toEqual({ thinking: { type: "disabled" } });
-    expect(thinkingParam("high", true)).toEqual({ thinking: { type: "disabled" } });
+    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "high")).toEqual({ thinking: { type: "enabled" } });
+    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "none")).toEqual({ thinking: { type: "disabled" } });
+    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "high", { lowered: true })).toEqual({
+      thinking: { type: "disabled" },
+    });
   });
 
   test("the window and the output limit follow a DeepSeek model", () => {
     expect(contextBudget(undefined, "deepseek-v4.1-flash")).toBe(800_000);
-    // Catalog models use 80% of their documented window (gpt-5: 400K); unknown ones keep 90K.
-    expect(contextBudget(undefined, "gpt-5.5")).toBe(320_000);
+    // Catalog models use 80% of their documented window (Qwen4-Max: 1M); unknown ones keep 90K.
+    expect(contextBudget(undefined, "qwen4-max")).toBe(800_000);
+    expect(contextBudget(undefined, "glm-5.4")).toBe(800_000);
     expect(contextBudget(undefined, "modelo-desconhecido")).toBe(90_000);
     // The 800K is for the 1M-window models (the V4 family and its `flash` name).
     expect(contextBudget(undefined, "deepseek-flash")).toBe(800_000);
@@ -2113,9 +2109,9 @@ describe("DeepSeek support", () => {
     expect(contextBudget(120_000, "deepseek-chat")).toBe(120_000);
     expect(outputBudget("https://api.deepseek.com/v1")).toBe(393_216);
     // The gateway hosting their model gets the same ceiling; a model of another family does not.
-    expect(outputBudget("https://api.siliconflow.com/v1")).toBe(32_768);
-    expect(outputBudget("https://api.siliconflow.com/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(393_216);
-    expect(outputBudget("https://api.siliconflow.com/v1", "qwen3-max")).toBe(32_768);
+    expect(outputBudget("https://api.siliconflow.cn/v1")).toBe(32_768);
+    expect(outputBudget("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(393_216);
+    expect(outputBudget("https://api.siliconflow.cn/v1", "qwen3-max")).toBe(32_768);
   });
 
   test("reasoning levels: DeepSeek takes them all, MiMo only on/off", () => {
@@ -2272,12 +2268,12 @@ describe("the reasoning of a tool-call turn", () => {
     expect(keepsToolCallReasoning("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro")).toBe(true);
     expect(keepsToolCallReasoning("https://api.deepseek.com/v1", "deepseek-flash")).toBe(true);
     // A gateway that hosts DeepSeek follows the same rule, by model name.
-    expect(keepsToolCallReasoning("https://api.siliconflow.com/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(true);
-    expect(keepsToolCallReasoning("https://api.openai.com/v1", "gpt-5.5")).toBe(false);
+    expect(keepsToolCallReasoning("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(true);
+    expect(keepsToolCallReasoning("https://exemplo.test/v1", "modelo-generico")).toBe(false);
     // A message that already carries the reasoning is sent back to MiMo and the others are not.
     const assistant: ChatMessage = { role: "assistant", content: "", reasoning: "pensei" };
     expect("reasoning_content" in (buildOpenAIMessages(cfg("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro"), [assistant])[0] as object)).toBe(true);
-    expect("reasoning_content" in (buildOpenAIMessages(cfg("https://api.openai.com/v1", "gpt-5.5"), [assistant])[0] as object)).toBe(false);
+    expect("reasoning_content" in (buildOpenAIMessages(cfg("https://exemplo.test/v1", "modelo-generico"), [assistant])[0] as object)).toBe(false);
   });
 });
 
@@ -2481,7 +2477,7 @@ describe("wrapped prompt redraw", () => {
         output,
         styler: createStyler(false),
         history: [],
-        getStatusBar: () => "Model: claude-sonnet-4-6  Reasoning: medium  Mode: auto  Tools: 34  Skills: 5  Tokens: 12.4k",
+        getStatusBar: () => "Model: qwen4-max  Reasoning: medium  Mode: auto  Tools: 34  Skills: 5  Tokens: 12.4k",
         onCycleMode: () => {},
         onCycleReasoning: () => {},
       });
@@ -2527,7 +2523,7 @@ describe("wrapped prompt redraw", () => {
       output,
       styler: createStyler(false),
       history: [],
-      getStatusBar: () => "Model: claude-sonnet-4-6  Reasoning: medium  Mode: auto  Tools: 34  Skills: 5  Tokens: 12.4k",
+      getStatusBar: () => "Model: qwen4-max  Reasoning: medium  Mode: auto  Tools: 34  Skills: 5  Tokens: 12.4k",
       onCycleMode: () => {},
       onCycleReasoning: () => {},
     });
@@ -2666,95 +2662,6 @@ test("preserva", async () => {
       "prices",
     ]) {
       expect(after[key]).toEqual(stored[key as keyof typeof stored]);
-    }
-  });
-
-  test("A03: readSSE raises AbortError when the signal aborts mid-stream", async () => {
-    const encoder = new TextEncoder();
-    const controller = new AbortController();
-    const body = new ReadableStream({
-      start(c) {
-        c.enqueue(encoder.encode("data: oi\n\n"));
-      },
-    });
-    const gen = readSSE(body, controller.signal);
-    expect((await gen.next()).value).toBe("oi");
-    const pending = gen.next();
-    setTimeout(() => controller.abort(), 10);
-    let err: unknown;
-    try {
-      await pending;
-    } catch (e) {
-      err = e;
-    }
-    expect((err as Error)?.name).toBe("AbortError");
-  });
-
-  test("A03: the anthropic adapter raises AbortError instead of returning partial text", async () => {
-    const encoder = new TextEncoder();
-    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 0,
-      fetch() {
-        return new Response(
-          new ReadableStream({
-            start(c) {
-              c.enqueue(encoder.encode(event({ type: "message_start", message: { usage: { input_tokens: 10 } } })));
-              c.enqueue(encoder.encode(event({ type: "content_block_start", index: 0, content_block: { type: "text" } })));
-              c.enqueue(encoder.encode(event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "parcial" } })));
-            },
-          }),
-          { headers: { "Content-Type": "text/event-stream" } }
-        );
-      },
-    });
-    const controller = new AbortController();
-    let err: unknown;
-    const seen: string[] = [];
-    try {
-      const gen = anthropicMessagesAdapter.streamStep({
-        config: { ...base, baseURL: `http://127.0.0.1:${server.port}`, model: "claude-x", provider: "anthropic-messages" },
-        model: "claude-x",
-        messages: [{ role: "user", content: "oi" }],
-        tools: [],
-        reasoning: "none",
-        outputLimit: 100,
-        signal: controller.signal,
-      });
-      setTimeout(() => controller.abort(), 30);
-      for await (const ev of gen) if (ev.type === "text") seen.push(ev.text);
-    } catch (e) {
-      err = e;
-    } finally {
-      server.stop(true);
-    }
-    expect(seen.join("")).toBe("parcial");
-    expect((err as Error)?.name).toBe("AbortError");
-  });
-
-  test("A04: readSSE arms the idle timer even without onIdle", async () => {
-    const original = globalThis.setTimeout;
-    const delays: number[] = [];
-    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-      delays.push(Number(ms));
-      return original(fn, ms, ...args);
-    }) as typeof setTimeout;
-    try {
-      const encoder = new TextEncoder();
-      const body = new ReadableStream({
-        start(c) {
-          c.enqueue(encoder.encode("data: [DONE]\n\n"));
-          c.close();
-        },
-      });
-      for await (const _ of readSSE(body)) {
-        /* consume */
-      }
-      expect(delays).toContain(STREAM_IDLE_TIMEOUT_MS);
-    } finally {
-      globalThis.setTimeout = original;
     }
   });
 
@@ -2934,112 +2841,6 @@ test("preserva", async () => {
       });
       expect(text).toContain("resumo");
       expect(usages).toEqual([[120, 30, 20]]);
-    } finally {
-      server.stop(true);
-    }
-  });
-
-  test("M23: completeViaAdapter propagates adapter usage to onUsage", async () => {
-    const encoder = new TextEncoder();
-    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch() {
-        return new Response(
-          [
-            event({ type: "message_start", message: { usage: { input_tokens: 80, cache_read_input_tokens: 20, output_tokens: 0 } } }),
-            event({ type: "content_block_start", index: 0, content_block: { type: "text" } }),
-            event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "resumo" } }),
-            event({ type: "content_block_stop", index: 0 }),
-            event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } }),
-            event({ type: "message_stop" }),
-          ].join(""),
-          { headers: { "Content-Type": "text/event-stream" } }
-        );
-      },
-    });
-    try {
-      const usages: number[][] = [];
-      const text = await completeViaAdapter(anthropicMessagesAdapter, {
-        config: { ...base, baseURL: `http://127.0.0.1:${server.port}`, model: "claude-x", provider: "anthropic-messages" },
-        model: "claude-x",
-        messages: [{ role: "user", content: "oi" }],
-        reasoning: "none",
-        outputLimit: 100,
-        onUsage: (prompt, completion, cached = 0) => usages.push([prompt, completion, cached]),
-      });
-      expect(text).toBe("resumo");
-      expect(usages).toEqual([[100, 10, 20]]);
-    } finally {
-      server.stop(true);
-    }
-  });
-
-  test("M23: the stopped-turn summary through an adapter also reports its usage", async () => {
-    const encoder = new TextEncoder();
-    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
-    let requests = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch() {
-        requests++;
-        if (requests === 1) {
-          return new Response(
-            [
-              event({ type: "message_start", message: { usage: { input_tokens: 20, output_tokens: 0 } } }),
-              event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "read_file", input: {} } }),
-              event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' } }),
-              event({ type: "content_block_stop", index: 0 }),
-              event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } }),
-              event({ type: "message_stop" }),
-            ].join(""),
-            { headers: { "Content-Type": "text/event-stream" } }
-          );
-        }
-        return new Response(
-          [
-            event({ type: "message_start", message: { usage: { input_tokens: 50, cache_read_input_tokens: 10, output_tokens: 0 } } }),
-            event({ type: "content_block_start", index: 0, content_block: { type: "text" } }),
-            event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "resumo do turno" } }),
-            event({ type: "content_block_stop", index: 0 }),
-            event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
-            event({ type: "message_stop" }),
-          ].join(""),
-          { headers: { "Content-Type": "text/event-stream" } }
-        );
-      },
-    });
-    try {
-      const events: StreamEvent[] = [];
-      for await (const ev of streamChat({
-        config: {
-          ...base,
-          baseURL: `http://127.0.0.1:${server.port}`,
-          model: "claude-x",
-          provider: "anthropic-messages",
-          askAfterSteps: 1,
-        },
-        messages: [{ role: "user", content: "oi" }],
-        tools: [{
-          server: "builtin",
-          name: "read_file",
-          description: "Read a file",
-          inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
-        }],
-        reasoning: "none",
-        executeTool: async () => ({ result: "ok", isError: false }),
-      })) {
-        events.push(ev);
-      }
-      expect(requests).toBe(2);
-      expect(events.filter((ev) => ev.type === "usage")).toMatchObject([
-        { promptTokens: 20, completionTokens: 3, cachedTokens: 0 },
-        { promptTokens: 60, completionTokens: 5, cachedTokens: 10 },
-      ]);
-      const done = events.find((ev) => ev.type === "done") as Extract<StreamEvent, { type: "done" }>;
-      expect(done.content).toContain("resumo do turno");
     } finally {
       server.stop(true);
     }

@@ -41,8 +41,8 @@ describe("Fase 8 — /cost com preços configuráveis", () => {
     // Gateway prefix (provider/model) matches the prefix key.
     expect(resolveModelPrice({ "deepseek-v4": { input: 1 } }, "deepseek-ai/DeepSeek-V4-Pro")?.key).toBe("deepseek-v4");
     // A prefix of the model name wins over a catalog id; opus/sonnet are distinct entries.
-    expect(resolveModelPrice({ "claude-sonnet-4": { input: 3 } }, "claude-sonnet-4-20250514")?.key).toBe("claude-sonnet-4");
-    expect(resolveModelPrice({ "claude-opus-4": { input: 3 } }, "claude-sonnet-4-20250514")).toBeUndefined();
+    expect(resolveModelPrice({ "qwen3.8-max": { input: 3 } }, "qwen3.8-max-0902")?.key).toBe("qwen3.8-max");
+    expect(resolveModelPrice({ "glm-5.4": { input: 3 } }, "qwen3.8-max-0902")).toBeUndefined();
     expect(resolveModelPrice(PRICES, "desconhecido-sem-preco")).toBeUndefined();
     expect(resolveModelPrice(undefined, "meu-modelo")).toBeUndefined();
   });

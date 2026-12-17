@@ -58,7 +58,7 @@ program
   .argument("[message...]", "the message; without it, it is read from stdin")
   .option("-c, --continue", "continue the project's most recent conversation")
   .option("--resume <id>", "continue the saved conversation with this id (see --json)")
-  .option("-a, --attach <files...>", "attach images or PDFs (up to 4)")
+  .option("-a, --attach <files...>", "attach images, audio or video (up to 4)")
   .option("--stdin", "also read stdin and append it to the message (e.g. a log piped in)")
   .option("--json", "print one line of JSON at the end (answer, error, tools used, conversation id)")
   .option("-q, --quiet", "do not list the tools on stderr")

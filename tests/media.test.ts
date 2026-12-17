@@ -19,7 +19,7 @@ function file(name: string, content: string | Uint8Array = "conteudo"): string {
 }
 
 const MIMO: AppConfig = { baseURL: "https://api.xiaomimimo.com/v1", apiKey: "k", model: "mimo-v2.6-pro", reasoning: "none" };
-const OTHER: AppConfig = { baseURL: "https://api.openai.com/v1", apiKey: "k", model: "m", reasoning: "none" };
+const OTHER: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "m", reasoning: "none" };
 
 function sse(chunks: unknown[]): Response {
   const body = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";

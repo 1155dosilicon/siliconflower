@@ -305,18 +305,19 @@ describe("Fase 8 — cliente MCP: elicitation, sampling, completion e logging", 
       await provider.close();
     });
 
-    test("resolveSamplingModel respeita o catálogo e só aceita o mesmo protocolo", () => {
-      const gemini: AppConfig = {
-        baseURL: "https://generativelanguage.googleapis.com",
+    test("resolveSamplingModel respeita o catálogo chinês (todos falam o mesmo protocolo)", () => {
+      const qwen: AppConfig = {
+        baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         apiKey: "k",
-        model: "gemini-2.5-flash",
+        model: "qwen4-max",
         reasoning: "none",
       };
-      expect(resolveSamplingModel(gemini, { hints: [{ name: "gemini-2.5-pro" }] })).toBe("gemini-2.5-pro");
-      expect(resolveSamplingModel(gemini, { hints: [{ name: "gpt-5" }] })).toBe("gemini-2.5-flash");
-      expect(resolveSamplingModel(gemini, { hints: [{ name: "modelo-que-nao-existe" }] })).toBe("gemini-2.5-flash");
-      expect(resolveSamplingModel(gemini, { hints: [{}] })).toBe("gemini-2.5-flash");
-      expect(resolveSamplingModel(gemini, undefined)).toBe("gemini-2.5-flash");
+      expect(resolveSamplingModel(qwen, { hints: [{ name: "qwen3.8-max" }] })).toBe("qwen3.8-max");
+      expect(resolveSamplingModel(qwen, { hints: [{ name: "glm-5.4" }] })).toBe("glm-5.4");
+      expect(resolveSamplingModel(qwen, { hints: [{ name: "gpt-5" }] })).toBe("qwen4-max");
+      expect(resolveSamplingModel(qwen, { hints: [{ name: "modelo-que-nao-existe" }] })).toBe("qwen4-max");
+      expect(resolveSamplingModel(qwen, { hints: [{}] })).toBe("qwen4-max");
+      expect(resolveSamplingModel(qwen, undefined)).toBe("qwen4-max");
     });
 
     test("samplingOutputLimit limita maxTokens pelo outputBudget do modelo", () => {

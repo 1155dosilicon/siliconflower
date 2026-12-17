@@ -463,7 +463,7 @@ describe("MCP fase 2 — lazy loading e ferramentas nativas", () => {
 
 describe("MCP fase 2 — sessão, CLI e runtime", () => {
   const baseConfig = (mcpServers: AppConfig["mcpServers"]): AppConfig => ({
-    baseURL: "https://api.siliconflow.com/v1",
+    baseURL: "https://api.siliconflow.cn/v1",
     apiKey: "sk-test",
     model: "teste",
     reasoning: "none",

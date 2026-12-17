@@ -1,39 +1,45 @@
-import type { ProviderId } from "../types.js";
-
 /**
  * Catalog of known models: context window and output limit, so the budget follows the model
- * instead of a fixed 90K ceiling. Gateway names carry a prefix (`anthropic/claude-...`,
- * `deepseek-ai/DeepSeek-V4-Pro`), so entries match on the model id they contain.
+ * instead of a fixed 90K ceiling. Gateway names carry a prefix (`deepseek-ai/DeepSeek-V4-Pro`,
+ * `Pro/zai-org/GLM-5.4`), so entries match on the model id they contain.
  */
 export interface ModelSpec {
   /** Id shown by `/model` and accepted in `modelProfiles`. */
   id: string;
-  /** Adapter used when `provider` is not set in config.json; the endpoint host decides the rest. */
-  provider: ProviderId;
   contextWindow: number;
   maxOutputTokens: number;
+  /**
+   * Output ceiling when thinking is explicitly disabled, for models whose documented limit is
+   * smaller without thinking (qwen4-max: 262144 with thinking, 131072 without).
+   */
+  maxOutputTokensNoThinking?: number;
   /** Tested against the lowercased model name. */
   match: RegExp;
 }
 
 const K1 = 1_000_000;
+const K262 = 262_144;
+const K131 = 131_072;
+const K65 = 65_536;
+const K16 = 16_384;
 const K200 = 200_000;
-const K400 = 400_000;
 
 export const MODEL_CATALOG: ModelSpec[] = [
-  { id: "deepseek-v4", provider: "openai-chat", contextWindow: K1, maxOutputTokens: 393_216, match: /deepseek.*(v4|flash)/ },
-  { id: "claude-opus-4", provider: "anthropic-messages", contextWindow: K200, maxOutputTokens: 64_000, match: /claude.*opus-4/ },
-  { id: "claude-sonnet-4", provider: "anthropic-messages", contextWindow: K200, maxOutputTokens: 64_000, match: /claude.*sonnet-4/ },
-  { id: "claude-3-7", provider: "anthropic-messages", contextWindow: K200, maxOutputTokens: 64_000, match: /claude-3[-.]?7/ },
-  { id: "claude-3-5", provider: "anthropic-messages", contextWindow: K200, maxOutputTokens: 8_192, match: /claude-3[-.]?5/ },
-  { id: "claude", provider: "anthropic-messages", contextWindow: K200, maxOutputTokens: 64_000, match: /claude/ },
-  { id: "gemini-2.5", provider: "google-gemini", contextWindow: 1_048_576, maxOutputTokens: 65_536, match: /gemini-2\.5/ },
-  { id: "gemini-2.0", provider: "google-gemini", contextWindow: 1_048_576, maxOutputTokens: 8_192, match: /gemini-(2\.0|1\.5)/ },
-  { id: "gemini", provider: "google-gemini", contextWindow: 1_048_576, maxOutputTokens: 65_536, match: /gemini/ },
-  { id: "gpt-5", provider: "openai-responses", contextWindow: K400, maxOutputTokens: 128_000, match: /gpt-5/ },
-  { id: "gpt-4.1", provider: "openai-chat", contextWindow: 1_047_576, maxOutputTokens: 32_768, match: /gpt-4\.1/ },
-  { id: "gpt-4o", provider: "openai-chat", contextWindow: 128_000, maxOutputTokens: 16_384, match: /gpt-4o/ },
-  { id: "o3", provider: "openai-responses", contextWindow: K200, maxOutputTokens: 100_000, match: /(^|[^a-z0-9])o[34](-|$|\/)/ },
+  { id: "deepseek-v4", contextWindow: K1, maxOutputTokens: 393_216, match: /deepseek.*(v4|flash)/ },
+  { id: "mimo-v2.6", contextWindow: K1, maxOutputTokens: K131, match: /mimo/ },
+  { id: "qwen3.5-omni", contextWindow: K262, maxOutputTokens: K65, match: /qwen3\.5[-_.]?omni/ },
+  { id: "qwen3-omni", contextWindow: 65_536, maxOutputTokens: K16, match: /qwen3[-_.]?omni/ },
+  { id: "qwen4", contextWindow: K1, maxOutputTokens: K262, maxOutputTokensNoThinking: K131, match: /qwen[-_.]?4/ },
+  { id: "qwen3.8", contextWindow: K1, maxOutputTokens: K131, match: /qwen3\.8/ },
+  { id: "qwen3.7", contextWindow: K1, maxOutputTokens: K131, match: /qwen3\.7/ },
+  { id: "qwen3.6", contextWindow: K1, maxOutputTokens: K65, match: /qwen3\.6/ },
+  { id: "qwen3.5", contextWindow: K1, maxOutputTokens: K65, match: /qwen3\.5/ },
+  { id: "qwen3", contextWindow: K131, maxOutputTokens: 32_768, match: /qwen3/ },
+  { id: "qwen", contextWindow: K131, maxOutputTokens: 32_768, match: /qwen/ },
+  { id: "glm-5.4", contextWindow: K1, maxOutputTokens: K131, match: /glm[-_.]?5\.4/ },
+  { id: "glm-5.3", contextWindow: K1, maxOutputTokens: K131, match: /glm[-_.]?5\.3/ },
+  { id: "glm-5.2", contextWindow: K1, maxOutputTokens: K131, match: /glm[-_.]?5\.2/ },
+  { id: "glm", contextWindow: K200, maxOutputTokens: K131, match: /glm|zhipu/ },
 ];
 
 /** The catalog entry for a model name (with or without a gateway prefix). */
@@ -47,11 +53,15 @@ export function contextWindowFor(model: string): number | undefined {
   return modelSpec(model)?.contextWindow;
 }
 
-export function maxOutputFor(model: string): number | undefined {
-  return modelSpec(model)?.maxOutputTokens;
+export function maxOutputFor(model: string, opts: { thinking?: boolean } = {}): number | undefined {
+  const spec = modelSpec(model);
+  if (!spec) return undefined;
+  return opts.thinking === false && spec.maxOutputTokensNoThinking !== undefined
+    ? spec.maxOutputTokensNoThinking
+    : spec.maxOutputTokens;
 }
 
 /** Short list for `/model` and docs: one line per catalog id. */
-export function catalogSummary(): { id: string; provider: ProviderId; contextWindow: number; maxOutputTokens: number }[] {
-  return MODEL_CATALOG.map(({ id, provider, contextWindow, maxOutputTokens }) => ({ id, provider, contextWindow, maxOutputTokens }));
+export function catalogSummary(): { id: string; contextWindow: number; maxOutputTokens: number }[] {
+  return MODEL_CATALOG.map(({ id, contextWindow, maxOutputTokens }) => ({ id, contextWindow, maxOutputTokens }));
 }
