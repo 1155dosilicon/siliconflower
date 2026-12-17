@@ -4,7 +4,7 @@
 > **Base auditada:** `main` em `f69bd5b` + diff não-commitado em `src/cli/ansi.ts`, `src/cli/index.ts` e `src/cli/prompt.ts` (redraw do banner no resize).
 > **Escopo:** caça a bugs reais e reproduzíveis no código-fonte e na CLI instalada. **Nenhum código-fonte foi alterado** nesta auditoria; os reps ficaram em `/tmp` (efêmeros) e os passos de reprodução estão resumidos em cada item.
 > **Objetivo:** servir de checklist para correção em fases futuras (proposta: Fases 9–12).
-> **Status:** Fases 9 e 10 mergeadas na `main` (PRs #41 e #42); Fase 11 implementada na branch `fix/fase-11-provedores-ferramentas` (PR #43, 16 itens com testes em `tests/fase-11-*.test.ts`); Fase 12 pendente.
+> **Status:** Fases 9, 10 e 11 mergeadas na `main` (PRs #41, #42 e #43); Fase 12 pendente.
 
 ## Baseline verificado
 
