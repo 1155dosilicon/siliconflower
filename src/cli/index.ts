@@ -6,7 +6,7 @@ import { log } from "../logger.js";
 import { ConversationStore } from "../services/conversations.js";
 import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
 import type { AppConfig } from "../types.js";
-import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, formatUnifiedDiff } from "./ansi.js";
+import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, formatUnifiedDiff, type Styler } from "./ansi.js";
 import { handleSlashCommand, SLASH_COMMANDS } from "./commands.js";
 import { loadCommands } from "../commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
@@ -23,6 +23,23 @@ export interface StartCliOptions {
 
 const TOOL_ARGS_PREVIEW_CHARS = 120;
 const THINKING_PREVIEW_CHARS = 180;
+
+/** Terminal width for the header, with the same fallback as the prompt/resize code (0/NaN/undefined → 80). */
+export function headerColumns(columns: number | undefined): number {
+  return Math.max(1, columns || 80);
+}
+
+/**
+ * Banner lines (logo + divider) at a normalized terminal width. A transient `columns=0` or a
+ * missing width must not fall back to the compact logo or a 1-column divider while the resize
+ * accounting uses the `cols()` fallback.
+ */
+export function renderBannerLines(columns: number | undefined, styler: Styler): string[] {
+  const width = headerColumns(columns);
+  const logo = renderLogo(width);
+  const artLines = logo.art.split("\n").map((line) => styler.bold(styler.brightMagenta(line)));
+  return [...artLines, divider(width, styler)];
+}
 
 function oneLine(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -96,14 +113,10 @@ export async function startCli(
   let headerExtraLines: string[] = [];
   let renderedHeaderLines: string[] = [];
 
-  const renderBannerLines = (): string[] => {
-    const logo = renderLogo(out.columns ?? 120);
-    const artLines = logo.art.split("\n").map((line) => s.bold(s.brightMagenta(line)));
-    return [...artLines, divider(out.columns ?? 80, s)];
-  };
+  const renderBanner = (): string[] => renderBannerLines(out.columns, s);
 
   const drawHeader = () => {
-    const lines = [...renderBannerLines(), ...headerExtraLines];
+    const lines = [...renderBanner(), ...headerExtraLines];
     renderedHeaderLines = lines;
     out.write(`${lines.join("\n")}\n`);
   };
@@ -119,7 +132,7 @@ export async function startCli(
 
   const redrawHeaderOnResize = (columns: number) => {
     if (!headerActive || renderedHeaderLines.length === 0) return;
-    const width = Math.max(1, columns);
+    const width = headerColumns(columns);
     const rows = renderedHeaderLines.reduce((total, line) => total + visualRowCount(line, width), 0);
     if (rows > 0) out.write(`\x1b[${rows}A`);
     out.write("\r\x1b[J");

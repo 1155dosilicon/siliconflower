@@ -217,6 +217,8 @@ export interface CostSummary {
 const STATUS_FLASH_MS = 1200;
 const MAX_TOOL_ACTIVITIES = 300;
 const MAX_TOOL_TEXT_CHARS = 50_000;
+/** Owner id of each session's MCP client hooks, unique within the process. */
+let nextClientHookOwner = 0;
 
 function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n\n[... ${text.length - max} caracteres omitidos na interface]` : text;
@@ -236,6 +238,8 @@ export class AgentSession {
   private readonly summarize: typeof summarizeHistory;
   private readonly runtime: WorkspaceRuntime;
   private readonly ownsRuntime: boolean;
+  /** Identity of this session's hooks on the shared McpManager (see registerClientHooks). */
+  private readonly clientHookOwner = `session-${++nextClientHookOwner}`;
   private state: SessionState;
   private readonly stateListeners = new Set<(state: SessionState) => void>();
   private readonly streamListeners = new Set<(event: StreamEvent) => void>();
@@ -550,8 +554,9 @@ export class AgentSession {
     const mcp = this.runtime.mcp;
     this.mcp = mcp;
     // MCP capabilities handled by this session: elicitation asks the user in the terminal and
-    // sampling completes through the configured provider.
-    this.runtime.mcp.setClientHooks({
+    // sampling completes through the configured provider. Registered under this session's
+    // owner id, so sessions sharing the runtime do not overwrite or clear each other's hooks.
+    this.runtime.mcp.registerClientHooks(this.clientHookOwner, {
       elicit: (server, params, signal) =>
         this.elicitForMcp(server, params as { message?: string; requestedSchema?: unknown }, signal),
       sample: (_server, params, signal) => sampleViaProvider(this.runtimeConfig(undefined, "main"), params, signal),
@@ -721,10 +726,12 @@ export class AgentSession {
     const pendingWork: Promise<unknown>[] = [];
     if (this.turn) pendingWork.push(this.turn); // what the aborted turn did must still be saved
     pendingWork.push(resolveHooks(this.config.hooks, this.cwd).then((hooks) => (hooks ? runHook("onSessionEnd", hooks, { cwd: this.cwd }) : undefined)));
+    // Hooks belong to the session that registered them: remove only ours, so a shared runtime
+    // keeps serving the other open sessions.
+    this.runtime.mcp.unregisterClientHooks(this.clientHookOwner);
     // A shared runtime belongs to whoever created it (e.g. `siliconflower mcp`): only a
     // session that created its own runtime closes the MCP connections.
     if (this.ownsRuntime) {
-      this.runtime.mcp.setClientHooks(undefined);
       pendingWork.push(this.runtime.close());
     }
     await Promise.allSettled(pendingWork);

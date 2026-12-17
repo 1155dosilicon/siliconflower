@@ -66,6 +66,29 @@ export interface RunResult {
   stopped: RunStop | null;
 }
 
+/**
+ * One JSON line for a `run --json` that failed before the turn existed (missing/invalid config,
+ * bad `--max-steps`, missing attachment, ...). Same shape as `RunResult`, with `ok: false` and
+ * `error`, so scripts and the MCP server can read the failure as they read a turn result.
+ */
+export function formatRunErrorJson(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const result: RunResult = {
+    ok: false,
+    cancelled: false,
+    text: "",
+    error: message,
+    conversationId: null,
+    tools: [],
+    tokens: 0,
+    turnTokens: 0,
+    turnCost: 0,
+    cachedTokens: 0,
+    stopped: null,
+  };
+  return `${JSON.stringify(result)}\n`;
+}
+
 const TOOL_LINE_CHARS = 160;
 
 function oneLine(text: string, max: number): string {

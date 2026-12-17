@@ -317,8 +317,14 @@ export class McpManager {
   private activeTools = new Set<string>();
   private changeListeners = new Set<() => void>();
   private oauthCache = new Map<string, { token: string; expiresAt: number }>();
-  /** Handlers for server-initiated requests (elicitation, sampling); set by the session. */
-  private clientHooks: McpClientHooks = {};
+  /** Fallback handlers for server-initiated requests (elicitation, sampling). */
+  private defaultClientHooks: McpClientHooks = {};
+  /**
+   * Handlers registered by owner (one per session): a shared manager can have several sessions
+   * attached, and closing one must not drop the handlers of another.
+   */
+  private clientHookSets = new Map<string, { hooks: McpClientHooks; seq: number }>();
+  private clientHookSeq = 0;
   /** Last `logging/setLevel` requested by each server (informative). */
   private logLevels = new Map<string, string>();
   /** Recent `notifications/message` lines per server (shown by `/mcp <servidor>`). */
@@ -333,9 +339,32 @@ export class McpManager {
     this.cwd = resolve(cwd);
   }
 
-  /** Sets the handlers used to answer server-initiated elicitation and sampling requests. */
+  /** Sets the fallback handlers used when no registered owner provides the capability. */
   setClientHooks(hooks: McpClientHooks | undefined): void {
-    this.clientHooks = hooks ?? {};
+    this.defaultClientHooks = hooks ?? {};
+  }
+
+  /**
+   * Registers the handlers of one owner (a session) for server-initiated elicitation and
+   * sampling. When several owners are registered, the most recent registration wins; removing
+   * an owner only removes its own handlers.
+   */
+  registerClientHooks(owner: string, hooks: McpClientHooks): void {
+    this.clientHookSets.set(owner, { hooks, seq: ++this.clientHookSeq });
+  }
+
+  /** Removes the handlers registered by `owner`; other owners are left untouched. */
+  unregisterClientHooks(owner: string): void {
+    this.clientHookSets.delete(owner);
+  }
+
+  /** The most recent registered handler for `kind`, then the fallback set by `setClientHooks`. */
+  private hookFor<K extends keyof McpClientHooks>(kind: K): McpClientHooks[K] {
+    let chosen: { hooks: McpClientHooks; seq: number } | undefined;
+    for (const entry of this.clientHookSets.values()) {
+      if (entry.hooks[kind] && (!chosen || entry.seq > chosen.seq)) chosen = entry;
+    }
+    return chosen ? chosen.hooks[kind] : this.defaultClientHooks[kind];
   }
 
   /** Called whenever the offered tools or server state change (list_changed, activation, reconnect). */
@@ -656,7 +685,8 @@ export class McpManager {
         await log("warn", `[MCP:${name}] elicitation em modo "${String(params.mode)}" não suportada; respondendo decline`);
         return { action: "decline" as const };
       }
-      if (!this.clientHooks.elicit) {
+      const elicit = this.hookFor("elicit");
+      if (!elicit) {
         await log(
           "warn",
           `[MCP:${name}] elicitation recebida sem terminal interativo; respondendo decline: ${String((params as { message?: string }).message ?? "").slice(0, 160)}`
@@ -664,7 +694,7 @@ export class McpManager {
         return { action: "decline" as const };
       }
       try {
-        return await this.clientHooks.elicit(name, params, extra.signal);
+        return await elicit(name, params, extra.signal);
       } catch (e) {
         await log("warn", `[MCP:${name}] elicitation falhou: ${e instanceof Error ? e.message : String(e)}`);
         return { action: "cancel" as const };
@@ -673,10 +703,11 @@ export class McpManager {
     // The SDK only lets the sampling handler be registered when the capability is announced.
     if (cfg.sampling !== false) {
       client.setRequestHandler(CreateMessageRequestSchema, async (req, extra) => {
-        if (!this.clientHooks.sample) {
+        const sample = this.hookFor("sample");
+        if (!sample) {
           throw new McpError(ErrorCode.InternalError, `sampling solicitado por "${name}" sem provedor configurado nesta sessão`);
         }
-        const result = await this.clientHooks.sample(name, req.params, extra.signal);
+        const result = await sample(name, req.params, extra.signal);
         if (!result) throw new McpError(ErrorCode.InternalError, `sampling de "${name}" falhou: o provedor não respondeu`);
         return result as CreateMessageResult;
       });

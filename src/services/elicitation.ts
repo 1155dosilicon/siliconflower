@@ -150,12 +150,20 @@ export async function handleElicitation(opts: ElicitationOptions): Promise<Elici
           content[field.name] = value;
         } else if (field.kind === "number") {
           const answer = (await opts.ask(question, undefined, controller.signal)).trim().replace(",", ".");
-          const number = Number(answer);
-          if (!Number.isFinite(number)) {
-            await log("warn", `Elicitação do servidor MCP "${opts.server}": valor não numérico para "${field.name}"; respondendo decline`);
-            return { action: "decline" };
+          if (!answer) {
+            // Number("") is 0: an empty answer must not be sent to the server as the number zero.
+            if (field.required) {
+              await log("warn", `Elicitação do servidor MCP "${opts.server}": campo numérico obrigatório "${field.name}" ficou vazio; respondendo decline`);
+              return { action: "decline" };
+            }
+          } else {
+            const number = Number(answer);
+            if (!Number.isFinite(number)) {
+              await log("warn", `Elicitação do servidor MCP "${opts.server}": valor não numérico para "${field.name}"; respondendo decline`);
+              return { action: "decline" };
+            }
+            content[field.name] = number;
           }
-          content[field.name] = number;
         } else if (field.kind === "array") {
           const answer = await opts.ask(question, undefined, controller.signal);
           content[field.name] = answer

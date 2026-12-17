@@ -47,6 +47,24 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Fase 11 (B07) — `reconnect` concorrente do MCP**: reconexões simultâneas do mesmo servidor compartilham a mesma tentativa e não vazam clientes/processos (`src/mcp.ts`, `tests/fase-11-mcp-diag.test.ts`).
 - **Fase 11 (B14) — abort do `rg` registrado cedo**: o listener de abort do `grep_content` é instalado antes da checagem para abort no intervalo interromper o processo (`src/grep.ts`, `tests/fase-11-ferramentas.test.ts`).
 - **Fase 11 (B16) — diagnósticos MCP em extensões sem idioma**: extensões sem entrada em `languageForFile` também consultam `lsp_diagnostics` de um MCP conectado (`src/services/diagnostics.ts`, `tests/fase-11-mcp-diag.test.ts`).
+- **Fase 12 (M15/B27) — `doctor` com perfis e servidores desabilitados**: `doctor` aceita config válida só com `modelProfiles.main` (resolve o modelo pelo perfil) e exclui servidores `enabled:false` do denominador de falhas (`src/doctor.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (M24) — LRU do servidor MCP não fecha runtime em uso**: runtimes em uso por um `ask` ativo deixam de ser evictados e fechados (`src/mcp-server.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (M25) — hooks MCP por sessão**: os hooks de cliente no `McpManager` compartilhado deixam de ser sobrescritos por outra sessão e são limpos ao fechar a sessão dona (`src/session.ts`, `src/mcp.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (M26) — expansão de `$ARGUMENTS` sem padrões de substituição**: comandos `/` customizados usam reposição literal e preservam indentação quando sem argumentos (`src/commands.ts`, `tests/fase-12-comandos-web.test.ts`).
+- **Fase 12 (M27) — `conversation_id` validado na entrada**: `parseAsk` usa a mesma regra da store (minúsculas, números e `-`), rejeitando maiúsculas antes de chamar a store (`src/mcp-server.ts`, `src/services/conversations.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (B06) — abort do web**: `webFetch`/`webSearch` respeitam `signal` já abortado na entrada e distinguem cancelamento externo de tempo limite (`src/services/web.ts`, `tests/fase-12-comandos-web.test.ts`).
+- **Fase 12 (B08) — envio concorrente a subagente**: a checagem de `running` e a marcação do envio são atômicas, impedindo dois `send_subagent_message` concorrentes no mesmo histórico (`src/services/subagent.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (B09) — campo numérico vazio na elicitation**: valor vazio vira ausente/inválido em vez de `0` (`src/services/elicitation.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (B10) — poda de tarefas em background por conclusão**: tarefas terminadas são podadas pela ordem de conclusão, não de inserção (`src/services/background-tasks.ts`, `tests/fase-12-servicos.test.ts`).
+- **Fase 12 (B17) — diff unificado com `---`/`+++` no conteúdo**: `formatUnifiedDiff` só reconhece cabeçalho antes do primeiro `@@`, mantendo cor e numeração do hunk (`src/cli/ansi.ts`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B18) — `mcp --model` com config sem modelo**: a validação inclui o `--model` informado (`src/index.tsx`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B19) — `run --json` em erro de pré-voo**: erros de config, `--max-steps` e anexo emitem a linha JSON `{ok:false,error}` prometida (`src/index.tsx`, `src/run.ts`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B20) — comando desconhecido rejeitado**: `siliconflower <desconhecido>` volta a sair com erro em vez de abrir a CLI/help com exit 0 (`src/index.tsx`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B21) — cancelar `upgrade` interrompe a consulta ao GitHub**: `runUpgrade` repassa `opts.signal` a `fetchLatestRelease` (`src/update.ts`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B22) — rotação de log sem perda de linhas**: a rotação serializa/faz rename+cópia sem sobrescrever linhas concorrentes (`src/logger.ts`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B23) — `parsePrices` só aceita números reais**: `true` e arrays como `[5]` deixam de virar preço numérico (`src/cost.ts`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B26) — largura do cabeçalho da CLI normalizada**: `renderBannerLines` usa a mesma largura normalizada de `redrawHeaderOnResize`/`cols()`, inclusive com `columns` 0/NaN (`src/cli/index.ts`, `tests/fase-12-cli.test.ts`).
+- **Fase 12 (B28) — `exitWorktree` com comparação exata no Linux**: caminhos deixam de ser comparados com `toLowerCase()` (`src/services/worktree.ts`, `tests/fase-12-servicos.test.ts`).
 
 ## [0.21.0] - 2026-12-16
 
