@@ -27,6 +27,18 @@ export interface PromptOptions {
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
+/**
+ * Text pasted into the prompt is untrusted terminal input: ESC/control characters would be
+ * written back by `draw()` and could inject terminal sequences (e.g. OSC 52 clipboard writes).
+ * Keep newlines as line breaks, turn tabs into spaces and drop C0/C1 controls (including DEL).
+ */
+export function sanitizePastedText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, "  ")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
 /** Number of physical terminal rows a single logical line occupies at `columns` width. */
 export function visualRowCount(line: string, columns: number): number {
   const width = Math.max(1, columns);
@@ -239,7 +251,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
         if (pasting) {
           const endIdx = data.indexOf(PASTE_END);
           const chunk = endIdx === -1 ? data : data.slice(0, endIdx);
-          insert(chunk.replace(/\r\n?/g, "\n"));
+          insert(sanitizePastedText(chunk));
           data = endIdx === -1 ? "" : data.slice(endIdx);
           continue;
         }
@@ -417,7 +429,9 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
           if (acceptSuggestion()) draw();
           continue;
         }
-        if (ch >= " ") {
+        // Control characters that are not handled above (including 8-bit C1 controls) are
+        // dropped instead of being echoed into the terminal and sent to the model.
+        if (ch >= " " && !(ch >= "\u007f" && ch <= "\u009f")) {
           insert(ch);
         }
       }

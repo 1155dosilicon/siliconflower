@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { ensureDir, getWorkspaceDataDir } from "./fs-util.js";
+import { ensureDir, getWorkspaceDataDir, tempSiblingPath } from "./fs-util.js";
 import { resolveWorkspaceRoot } from "./project.js";
 import type { McpOAuthConfig, McpServerConfig, McpTransport } from "./types.js";
 
@@ -45,8 +45,16 @@ export function trustedMcpFile(cwd: string = process.cwd()): string {
   return join(getWorkspaceDataDir(cwd), TRUSTED_MCP_FILE);
 }
 
-function hashOf(raw: string): string {
-  return createHash("sha256").update(raw).digest("hex");
+/**
+ * Trust hash of a `.mcp.json`: the raw file plus the servers after `${VAR}` expansion. Changing
+ * a variable used by the file changes what runs, so it must invalidate the approval and ask again.
+ */
+function hashOf(raw: string, expandedServers: Record<string, McpServerConfig>): string {
+  return createHash("sha256")
+    .update(raw)
+    .update("\0")
+    .update(JSON.stringify(expandedServers))
+    .digest("hex");
 }
 
 /** Expands `${VAR}` and `${VAR:-default}` in a string; missing variables become empty and are reported. */
@@ -137,7 +145,10 @@ export function expandProjectServer(
   return { config, warnings };
 }
 
-/** Reads `<workspace-root>/.mcp.json`; null when the file does not exist. */
+/**
+ * Reads `<workspace-root>/.mcp.json`; null when the file does not exist. The hash covers the
+ * raw content and the expanded servers (see `hashOf`).
+ */
 export async function readProjectMcp(cwd: string = process.cwd(), env: NodeJS.ProcessEnv = process.env): Promise<LoadedProjectMcp | null> {
   const path = projectMcpPath(cwd);
   let raw: string;
@@ -167,7 +178,7 @@ export async function readProjectMcp(cwd: string = process.cwd(), env: NodeJS.Pr
     for (const warning of expanded.warnings) warnings.push(`${name}: ${warning}`);
     if (expanded.config) servers[name] = expanded.config;
   }
-  return { path, hash: hashOf(raw), servers, warnings };
+  return { path, hash: hashOf(raw, servers), servers, warnings };
 }
 
 interface TrustEntry {
@@ -204,7 +215,7 @@ export async function trustProjectMcp(cwd: string, filePath: string, hash: strin
   await ensureDir(join(target, ".."));
   const map = await readTrustedMap(cwd);
   map[resolve(filePath)] = { hash, approvedAt: new Date().toISOString() };
-  const temp = `${target}.${process.pid}.tmp`;
+  const temp = tempSiblingPath(target);
   try {
     await writeFile(temp, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
     await rename(temp, target);
@@ -240,8 +251,9 @@ export function projectMcpProposal(loaded: LoadedProjectMcp): ProjectMcpProposal
 
 /**
  * Loads the project `.mcp.json` and enforces explicit approval: a file whose content hash
- * was never trusted is only used after `confirm` returns true; the approval saves the hash
- * in the workspace data dir, so editing the file asks again.
+ * (raw file plus expanded `${VAR}` values) was never trusted is only used after `confirm`
+ * returns true; the approval saves the hash in the workspace data dir, so editing the file
+ * or changing a variable it uses asks again.
  */
 export async function resolveProjectMcpServers(
   cwd: string = process.cwd(),

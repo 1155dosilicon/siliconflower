@@ -32,6 +32,8 @@ export interface DiagnosticsOptions {
   lsp?: LspManager | null;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Session-owned store of already reported diagnostics (see SessionContext). */
+  store?: DiagnosticsStore;
 }
 
 /**
@@ -235,11 +237,72 @@ export async function collectDiagnostics(
   return null;
 }
 
-const seenDiagnostics = new Map<string, Set<string>>();
+/** Weak references to every store, so the test hook can clear them all without keeping them alive. */
+const liveDiagnosticsStores = new Set<WeakRef<DiagnosticsStore>>();
+
+/**
+ * Per-file diagnostics already reported to the model. Each session owns one (through
+ * SessionContext), so another session or workspace starts clean, and old files are evicted
+ * (LRU) so long sessions do not grow without bound.
+ */
+export class DiagnosticsStore {
+  private readonly seen = new Map<string, Set<string>>();
+  private readonly maxFiles: number;
+
+  constructor(maxFiles = 500) {
+    this.maxFiles = Math.max(1, Math.floor(maxFiles));
+    if (liveDiagnosticsStores.size > 256) {
+      for (const ref of liveDiagnosticsStores) if (!ref.deref()) liveDiagnosticsStores.delete(ref);
+    }
+    liveDiagnosticsStores.add(new WeakRef(this));
+  }
+
+  get size(): number {
+    return this.seen.size;
+  }
+
+  get(filePath: string): Set<string> | undefined {
+    return this.seen.get(filePath);
+  }
+
+  set(filePath: string, signatures: Iterable<string>): void {
+    // Re-insert so a file touched again becomes the most recent one.
+    this.seen.delete(filePath);
+    this.seen.set(filePath, new Set(signatures));
+    while (this.seen.size > this.maxFiles) {
+      const oldest = this.seen.keys().next().value;
+      if (oldest === undefined) break;
+      this.seen.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.seen.clear();
+  }
+}
+
+/** Process-wide fallback for direct calls without a session context (tests, internal calls). */
+export const defaultDiagnosticsStore = new DiagnosticsStore();
+/** Diagnostics state keyed by an owner already shared with the call (e.g. a session's FileStateStore). */
+const diagnosticsStoresByOwner = new WeakMap<object, DiagnosticsStore>();
+
+/** Diagnostics store owned by `owner`, created on first use. */
+export function diagnosticsStoreFor(owner: object): DiagnosticsStore {
+  let store = diagnosticsStoresByOwner.get(owner);
+  if (!store) {
+    store = new DiagnosticsStore();
+    diagnosticsStoresByOwner.set(owner, store);
+  }
+  return store;
+}
 
 /** Test hook: forget which diagnostics were already reported per file. */
 export function resetDiagnosticsState(): void {
-  seenDiagnostics.clear();
+  for (const ref of liveDiagnosticsStores) {
+    const store = ref.deref();
+    if (store) store.clear();
+    else liveDiagnosticsStores.delete(ref);
+  }
 }
 
 function signature(d: Diagnostic): string {
@@ -259,9 +322,10 @@ export async function diagnosticsFeedback(
     const snapshot = await collectDiagnostics(filePath, opts);
     if (!snapshot) return "";
     const key = resolve(filePath);
-    const previous = seenDiagnostics.get(key) ?? new Set<string>();
+    const store = opts.store ?? defaultDiagnosticsStore;
+    const previous = store.get(key) ?? new Set<string>();
     const current = snapshot.diagnostics.map(signature);
-    seenDiagnostics.set(key, new Set(current));
+    store.set(key, current);
     const fresh = snapshot.diagnostics.filter((d) => d.severity === "error" && !previous.has(signature(d)));
     if (fresh.length === 0) return "";
     const label = snapshot.source === "mcp" && snapshot.server ? `lsp_diagnostics (${snapshot.server})` : "LSP nativo";

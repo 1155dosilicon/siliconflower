@@ -2,6 +2,8 @@ import { log } from "../logger.js";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
+export type DnsResolver = (hostname: string, options: { all: true }) => Promise<{ address: string }[]>;
+
 const NAMED_ENTITIES: Record<string, string> = {
   nbsp: " ",
   amp: "&",
@@ -172,7 +174,7 @@ const BROWSER_HEADERS: Record<string, string> = {
  */
 export async function webFetch(
   url: string,
-  options: { timeoutMs?: number; maxChars?: number; signal?: AbortSignal } = {}
+  options: { timeoutMs?: number; maxChars?: number; signal?: AbortSignal; resolver?: DnsResolver } = {}
 ): Promise<{ url: string; title?: string; content: string; isError: boolean }> {
   const timeoutMs = clampNumber(options.timeoutMs, 1000, 120000, 15000);
   const maxChars = clampNumber(options.maxChars, 100, 200000, 15000);
@@ -189,9 +191,14 @@ export async function webFetch(
     const onExternalAbort = () => controller.abort();
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
     try {
-      const response = await fetchPublicWithRedirects(targetUrl, controller.signal, BROWSER_HEADERS);
+      const { response, url: finalUrl } = await fetchPublicWithRedirects(
+        targetUrl,
+        controller.signal,
+        BROWSER_HEADERS,
+        options.resolver
+      );
 
-      targetUrl = response.url || targetUrl;
+      targetUrl = finalUrl || targetUrl;
       if (!response.ok) {
         return {
           url: targetUrl,
@@ -251,19 +258,67 @@ function clampNumber(value: number | undefined, min: number, max: number, fallba
 async function fetchPublicWithRedirects(
   initialUrl: string,
   signal: AbortSignal,
-  headers: Record<string, string>
-): Promise<Response> {
+  headers: Record<string, string>,
+  resolver?: DnsResolver
+): Promise<{ response: Response; url: string }> {
   let current = new URL(initialUrl);
   for (let redirect = 0; redirect <= 5; redirect++) {
-    await assertPublicUrl(current, signal);
-    const response = await fetch(current, { signal, headers, redirect: "manual" });
-    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    // Resolve and validate once, then connect to the validated IP: fetch never resolves the
+    // hostname again, so a DNS-rebinding answer between the check and the connection cannot
+    // redirect the request to a private address.
+    const addresses = await assertPublicUrl(current, signal, resolver);
+    const response = await fetchPinnedRequest(current, addresses, signal, headers);
+    if (![301, 302, 303, 307, 308].includes(response.status)) return { response, url: current.href };
     const location = response.headers.get("location");
-    if (!location) return response;
+    if (!location) return { response, url: current.href };
     if (redirect === 5) throw new Error("Limite de redirecionamentos excedido");
     current = new URL(location, current);
   }
   throw new Error("Limite de redirecionamentos excedido");
+}
+
+/**
+ * Fetches a URL that has already been validated. IP literals need no pinning; a hostname is
+ * connected through the validated addresses (URL rewritten to the IP, original Host header and
+ * TLS server name kept) so the DNS answer cannot change between validation and connection.
+ */
+async function fetchPinnedRequest(
+  url: URL,
+  addresses: string[],
+  signal: AbortSignal,
+  headers: Record<string, string>
+): Promise<Response> {
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  // Bun's fetch verifies the certificate against `tls.serverName` when the URL is an IP, which
+  // makes IP pinning work with HTTPS. Other runtimes (Node+tsx fallback) ignore that option and
+  // would fail the certificate check on the IP, so they keep fetching the validated URL.
+  const canPinTls = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+  if (isIP(hostname) || !canPinTls) {
+    return fetch(url, { signal, headers, redirect: "manual" });
+  }
+
+  // IPv4 first: a host with both families stays reachable even when IPv6 is blackholed, and
+  // the remaining validated addresses are still tried if the first connection fails.
+  const ordered = [...addresses].sort((a, b) => (isIP(a) === 4 ? 0 : 1) - (isIP(b) === 4 ? 0 : 1));
+  let lastError: unknown;
+  for (const address of ordered) {
+    if (signal.aborted) throw new DOMException("Abortado", "AbortError");
+    const pinned = new URL(url.href);
+    pinned.hostname = isIP(address) === 6 ? `[${address}]` : address;
+    try {
+      return await fetch(pinned, {
+        signal,
+        headers: { ...headers, Host: url.host },
+        redirect: "manual",
+        // Bun's fetch checks the certificate against `tls.serverName` when the URL is an IP.
+        ...(url.protocol === "https:" ? { tls: { serverName: hostname } } : {}),
+      });
+    } catch (err) {
+      if (signal.aborted || (err as { name?: string })?.name === "AbortError") throw err;
+      lastError = err;
+    }
+  }
+  throw lastError ?? new Error(`Não foi possível conectar a nenhum endereço público de ${hostname}`);
 }
 
 /**
@@ -273,7 +328,7 @@ async function fetchPublicWithRedirects(
 export function lookupAll(
   hostname: string,
   signal: AbortSignal,
-  resolver: (hostname: string, options: { all: true }) => Promise<{ address: string }[]> = lookup
+  resolver: DnsResolver = lookup
 ): Promise<{ address: string }[]> {
   if (signal.aborted) return Promise.reject(new DOMException("Abortado", "AbortError"));
   return new Promise((resolve, reject) => {
@@ -285,7 +340,7 @@ export function lookupAll(
   });
 }
 
-async function assertPublicUrl(url: URL, signal: AbortSignal): Promise<void> {
+async function assertPublicUrl(url: URL, signal: AbortSignal, resolver?: DnsResolver): Promise<string[]> {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error(`Protocolo não permitido: ${url.protocol}`);
   }
@@ -293,39 +348,98 @@ async function assertPublicUrl(url: URL, signal: AbortSignal): Promise<void> {
   if (hostname === "localhost" || hostname.endsWith(".localhost")) {
     throw new Error("Acesso a localhost não é permitido");
   }
-  const addresses = isIP(hostname) ? [{ address: hostname }] : await lookupAll(hostname, signal);
+  const addresses = isIP(hostname) ? [{ address: hostname }] : await lookupAll(hostname, signal, resolver);
   if (addresses.length === 0 || addresses.some(({ address }) => isPrivateAddress(address))) {
     throw new Error("Acesso a endereço de rede privado ou reservado não é permitido");
   }
+  return addresses.map(({ address }) => address);
 }
 
-/**
- * Extracts the embedded IPv4 address from IPv4-mapped (::ffff:a.b.c.d / ::ffff:7f00:1),
- * IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::/96) IPv6 forms. WHATWG URL serializes
- * `[::ffff:127.0.0.1]` as `[::ffff:7f00:1]`, so the hex form must be handled too.
- */
-function embeddedIPv4(ipv6: string): string | undefined {
-  const m = ipv6.match(/^(?:::ffff:|::|64:ff9b::)(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/);
-  if (!m) return undefined;
-  if (m[1]) return m[1];
-  const hi = parseInt(m[2], 16);
-  const lo = parseInt(m[3], 16);
+/** Splits an IPv6 literal into its eight 16-bit groups (`undefined` when malformed). */
+function ipv6ToHextets(ipv6: string): number[] | undefined {
+  let text = ipv6.toLowerCase();
+  // A dotted IPv4 suffix counts as two groups (e.g. ::ffff:127.0.0.1).
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (dotted) {
+    const parts = dotted[1]!.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return undefined;
+    const hi = ((parts[0]! << 8) | parts[1]!).toString(16);
+    const lo = ((parts[2]! << 8) | parts[3]!).toString(16);
+    text = `${text.slice(0, dotted.index)}${hi}:${lo}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const parse = (part: string): number[] =>
+    part === "" ? [] : part.split(":").map((group) => (/^[0-9a-f]{1,4}$/.test(group) ? parseInt(group, 16) : NaN));
+  const left = parse(halves[0]!);
+  const right = halves.length === 2 ? parse(halves[1]!) : [];
+  if ([...left, ...right].some((n) => Number.isNaN(n))) return undefined;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  const zeros = 8 - left.length - right.length;
+  if (zeros < 1) return undefined;
+  return [...left, ...Array<number>(zeros).fill(0), ...right];
+}
+
+function ipv4FromHextets(hi: number, lo: number): string {
   return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
 }
 
+function ipv4FromObfuscatedHextets(hi: number, lo: number): string {
+  return ipv4FromHextets((~hi) & 0xffff, (~lo) & 0xffff);
+}
+
+/**
+ * Embedded IPv4 addresses of an IPv6 literal, for every transition mechanism that can carry one:
+ * IPv4-mapped (::ffff:a.b.c.d / ::ffff:7f00:1), IPv4-compatible (::a.b.c.d), NAT64
+ * (64:ff9b::/96), 6to4 (2002:AABB:CCDD::/48) and Teredo (2001:0000::/32; the server is plain
+ * IPv4 and the client is XORed with 0xffffffff). WHATWG URL serializes `[::ffff:127.0.0.1]`
+ * as `[::ffff:7f00:1]`, so the hex forms must be handled too.
+ */
+function embeddedIPv4s(ipv6: string): string[] {
+  const h = ipv6ToHextets(ipv6);
+  if (!h) return [];
+  const zeroes = (from: number, to: number) => h.slice(from, to).every((n) => n === 0);
+  const out: string[] = [];
+  // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96).
+  if (zeroes(0, 5) && (h[5] === 0 || h[5] === 0xffff)) {
+    out.push(ipv4FromHextets(h[6]!, h[7]!));
+  }
+  // IPv4-translated (::ffff:0:0:0/96).
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+    out.push(ipv4FromHextets(h[6]!, h[7]!));
+  }
+  // NAT64 well-known prefix (64:ff9b::/96).
+  if (h[0] === 0x0064 && h[1] === 0xff9b && zeroes(2, 6)) {
+    out.push(ipv4FromHextets(h[6]!, h[7]!));
+  }
+  // 6to4 (2002::/16): the IPv4 address sits in the 32 bits right after the prefix.
+  if (h[0] === 0x2002) {
+    out.push(ipv4FromHextets(h[1]!, h[2]!));
+  }
+  // Teredo (2001:0000::/32): server IPv4 in the next 32 bits, client IPv4 XORed in the last 32.
+  if (h[0] === 0x2001 && h[1] === 0x0000) {
+    out.push(ipv4FromHextets(h[2]!, h[3]!));
+    out.push(ipv4FromObfuscatedHextets(h[6]!, h[7]!));
+  }
+  return out;
+}
+
 export function isPrivateAddress(address: string): boolean {
-  const normalized = address.toLowerCase();
+  const normalized = address.toLowerCase().replace(/^\[|\]$/g, "");
   const version = isIP(normalized);
   if (version === 6) {
-    if (normalized === "::1" || normalized === "::") return true;
-    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // Unique local (RFC 4193)
-    if (/^fe[89ab]/.test(normalized)) return true; // Link-local
-    if (normalized.startsWith("ff")) return true; // Multicast
+    const h = ipv6ToHextets(normalized);
+    if (!h) return false;
+    if (h.every((n) => n === 0) || (h.slice(0, 7).every((n) => n === 0) && h[7] === 1)) return true; // :: and ::1
+    if ((h[0]! & 0xfe00) === 0xfc00) return true; // Unique local (RFC 4193)
+    if ((h[0]! & 0xffc0) === 0xfe80) return true; // Link-local
+    if ((h[0]! & 0xff00) === 0xff00) return true; // Multicast
+    const embedded = embeddedIPv4s(normalized);
+    if (embedded.length > 0) return embedded.some((ipv4) => isPrivateAddress(ipv4));
+    return false;
   }
-  const mapped = version === 6 ? embeddedIPv4(normalized) : undefined;
-  const ipv4 = mapped ?? (version === 4 ? normalized : undefined);
-  if (!ipv4) return false;
-  const [a, b, c] = ipv4.split(".").map(Number);
+  if (version !== 4) return false;
+  const [a, b, c] = normalized.split(".").map(Number);
   return (
     a === 0 || // Current network (RFC 1122)
     a === 10 || // Private network RFC 1918
@@ -397,7 +511,12 @@ export function parseDuckDuckGoHtml(html: string, maxResults = 8): SearchResult[
       let rawUrl = titleMatch[1];
       const uddgMatch = /uddg=([^&]+)/i.exec(rawUrl);
       if (uddgMatch) {
-        rawUrl = decodeURIComponent(uddgMatch[1]);
+        try {
+          rawUrl = decodeURIComponent(uddgMatch[1]);
+        } catch {
+          // Malformed percent-encoding in one result must not break the whole search.
+          continue;
+        }
       } else if (rawUrl.startsWith("//")) {
         rawUrl = "https:" + rawUrl;
       }
@@ -420,7 +539,11 @@ export function parseDuckDuckGoHtml(html: string, maxResults = 8): SearchResult[
       let rawUrl = match[1];
       const uddgMatch = /uddg=([^&]+)/i.exec(rawUrl);
       if (uddgMatch) {
-        rawUrl = decodeURIComponent(uddgMatch[1]);
+        try {
+          rawUrl = decodeURIComponent(uddgMatch[1]);
+        } catch {
+          continue;
+        }
       }
       if (!rawUrl.startsWith("http") || seenUrls.has(rawUrl)) continue;
       seenUrls.add(rawUrl);

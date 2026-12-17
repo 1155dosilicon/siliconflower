@@ -51,11 +51,414 @@ const MAX_TESTED_LINE_CHARS = 2_000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 /**
- * A repetition applied to a group that already repeats, like `(a+)+` or `(\w*)*`: on a line
- * that almost matches, the time doubles with every character and the whole agent freezes.
+ * Lightweight parser behind the ReDoS guard. It does not validate the regex; it only tracks
+ * enough structure to spot the shapes that make backtracking explode:
+ * - a group that can repeat many times and already contains a quantifier (`(a+)+`,
+ *   `((a+))+`, `(\w*)*`, `(a{0,3}){2,}`);
+ * - a repeated group whose alternatives can match the same text (`(a|aa)+`, `(a|a)+`,
+ *   `((a|aa))+`, `(a|a?)+`).
+ * Escaped parentheses and parentheses inside character classes are ignored.
+ */
+type FirstSet = Set<string> | null; // null means any character
+
+const NO_FIRST: FirstSet = new Set<string>();
+const ANY_FIRST: FirstSet = null;
+const DIGITS_FIRST: FirstSet = new Set("0123456789".split(""));
+const WORD_FIRST: FirstSet = new Set("abcdefghijklmnopqrstuvwxyz0123456789_".split(""));
+
+function unionFirst(a: FirstSet, b: FirstSet): FirstSet {
+  if (a === null || b === null) return null;
+  if (a.size === 0) return b;
+  if (b.size === 0) return a;
+  const out = new Set(a);
+  for (const ch of b) out.add(ch);
+  return out;
+}
+
+function firstOverlaps(a: FirstSet, b: FirstSet): boolean {
+  if (a === null) return b === null ? true : b.size > 0;
+  if (b === null) return a.size > 0;
+  if (a.size === 0 || b.size === 0) return false;
+  for (const ch of a) if (b.has(ch)) return true;
+  return false;
+}
+
+interface RegexPart {
+  first: FirstSet;
+  nullable: boolean;
+  /** Exact text when the part is a plain literal (used to compare `(a|aa)`-style alternatives). */
+  literal?: string;
+  /** Has a quantifier that can match a variable number of times (`*`, `+`, `?`, `{m,n}`). */
+  hasQuantifier: boolean;
+  /** Contains an alternation whose alternatives can match the same prefix. */
+  hasAmbiguousAlternation: boolean;
+  /** Contains a repeated group that is itself risky. */
+  unsafe: boolean;
+}
+
+interface Quantifier {
+  min: number;
+  max: number | null;
+  /** `{n}` with min === max: repeating it cannot multiply backtracking paths. */
+  fixed: boolean;
+}
+
+function literalPart(ch: string): RegexPart {
+  return {
+    first: new Set([ch.toLowerCase()]),
+    nullable: false,
+    literal: ch,
+    hasQuantifier: false,
+    hasAmbiguousAlternation: false,
+    unsafe: false,
+  };
+}
+
+function emptyPart(overrides: Partial<RegexPart> & Pick<RegexPart, "first" | "nullable">): RegexPart {
+  return { hasQuantifier: false, hasAmbiguousAlternation: false, unsafe: false, ...overrides };
+}
+
+function quantify(part: RegexPart, q: Quantifier | undefined): RegexPart {
+  if (!q) return part;
+  return {
+    first: q.max === 0 ? NO_FIRST : part.first,
+    nullable: q.min === 0 ? true : part.nullable,
+    literal: undefined,
+    hasQuantifier: part.hasQuantifier || !q.fixed,
+    hasAmbiguousAlternation: part.hasAmbiguousAlternation,
+    unsafe: part.unsafe,
+  };
+}
+
+/** True when a quantifier applied to a group can repeat it more than once. */
+function canRepeatMany(q: Quantifier): boolean {
+  return q.max === null || q.max > 1;
+}
+
+function alternationAmbiguous(alternatives: RegexPart[]): boolean {
+  if (alternatives.length < 2) return false;
+  if (alternatives.some((alt) => alt.nullable)) return true;
+  const literals = alternatives.map((alt) => alt.literal);
+  if (literals.every((lit): lit is string => lit !== undefined)) {
+    // Plain literals are only ambiguous when one is a prefix of another (including equal).
+    const lowered = literals.map((lit) => lit.toLowerCase());
+    for (let a = 0; a < lowered.length; a++) {
+      for (let b = a + 1; b < lowered.length; b++) {
+        if (lowered[a]!.startsWith(lowered[b]!) || lowered[b]!.startsWith(lowered[a]!)) return true;
+      }
+    }
+    return false;
+  }
+  for (let a = 0; a < alternatives.length; a++) {
+    for (let b = a + 1; b < alternatives.length; b++) {
+      if (firstOverlaps(alternatives[a]!.first, alternatives[b]!.first)) return true;
+    }
+  }
+  return false;
+}
+
+class PatternSafety {
+  private index = 0;
+
+  constructor(private readonly pattern: string) {}
+
+  parse(): boolean {
+    return this.parseAlternation(false).unsafe;
+  }
+
+  private parseAlternation(inGroup: boolean): RegexPart {
+    const alternatives: RegexPart[] = [this.parseSequence(inGroup)];
+    while (this.index < this.pattern.length && this.pattern[this.index] === "|") {
+      this.index++;
+      alternatives.push(this.parseSequence(inGroup));
+    }
+    let first: FirstSet = NO_FIRST;
+    for (const alt of alternatives) first = unionFirst(first, alt.first);
+    return {
+      first,
+      nullable: alternatives.some((alt) => alt.nullable),
+      literal: alternatives.length === 1 ? alternatives[0]!.literal : undefined,
+      hasQuantifier: alternatives.some((alt) => alt.hasQuantifier),
+      hasAmbiguousAlternation:
+        alternationAmbiguous(alternatives) || alternatives.some((alt) => alt.hasAmbiguousAlternation),
+      unsafe: alternatives.some((alt) => alt.unsafe),
+    };
+  }
+
+  private parseSequence(inGroup: boolean): RegexPart {
+    let first: FirstSet = NO_FIRST;
+    let firstDone = false;
+    let nullable = true;
+    let literal: string | undefined = "";
+    let hasQuantifier = false;
+    let hasAmbiguousAlternation = false;
+    let unsafe = false;
+    while (this.index < this.pattern.length) {
+      const ch = this.pattern[this.index];
+      if (ch === "|" || (inGroup && ch === ")")) break;
+      const atom = this.parseAtom();
+      if (!firstDone) {
+        first = unionFirst(first, atom.first);
+        if (!atom.nullable) firstDone = true;
+      }
+      nullable = nullable && atom.nullable;
+      literal = literal !== undefined && atom.literal !== undefined ? literal + atom.literal : undefined;
+      hasQuantifier = hasQuantifier || atom.hasQuantifier;
+      hasAmbiguousAlternation = hasAmbiguousAlternation || atom.hasAmbiguousAlternation;
+      unsafe = unsafe || atom.unsafe;
+    }
+    return { first, nullable, literal, hasQuantifier, hasAmbiguousAlternation, unsafe };
+  }
+
+  private parseAtom(): RegexPart {
+    const ch = this.pattern[this.index]!;
+    if (ch === "(") return this.parseGroup();
+    if (ch === "[") return this.applyQuantifier(this.parseClass());
+    if (ch === "\\") return this.applyQuantifier(this.parseEscape());
+    if (ch === ".") {
+      this.index++;
+      return this.applyQuantifier(emptyPart({ first: ANY_FIRST, nullable: false }));
+    }
+    if (ch === "^" || ch === "$") {
+      this.index++;
+      return this.applyQuantifier(emptyPart({ first: NO_FIRST, nullable: true }));
+    }
+    this.index++;
+    return this.applyQuantifier(literalPart(ch));
+  }
+
+  private applyQuantifier(part: RegexPart): RegexPart {
+    return quantify(part, this.parseQuantifier());
+  }
+
+  private parseQuantifier(): Quantifier | undefined {
+    const ch = this.pattern[this.index];
+    let q: Quantifier | undefined;
+    if (ch === "*") {
+      q = { min: 0, max: null, fixed: false };
+      this.index++;
+    } else if (ch === "+") {
+      q = { min: 1, max: null, fixed: false };
+      this.index++;
+    } else if (ch === "?") {
+      q = { min: 0, max: 1, fixed: false };
+      this.index++;
+    } else if (ch === "{") {
+      const match = /^\{(\d+)(?:,(\d*))?\}/.exec(this.pattern.slice(this.index));
+      if (match) {
+        const min = Number(match[1]);
+        if (match[2] === undefined) q = { min, max: min, fixed: true };
+        else if (match[2] === "") q = { min, max: null, fixed: false };
+        else {
+          const max = Number(match[2]);
+          q = { min, max, fixed: min === max };
+        }
+        this.index += match[0].length;
+      }
+    }
+    if (!q) return undefined;
+    if (this.pattern[this.index] === "?") this.index++; // lazy modifier
+    return q;
+  }
+
+  private parseGroup(): RegexPart {
+    this.index++; // "("
+    let zeroWidth = false;
+    const pattern = this.pattern;
+    if (pattern[this.index] === "?") {
+      const next = pattern[this.index + 1];
+      if (next === ":" || next === "=" || next === "!") {
+        zeroWidth = next === "=" || next === "!";
+        this.index += 2;
+      } else if (next === "<") {
+        const after = pattern[this.index + 2];
+        if (after === "=" || after === "!") {
+          zeroWidth = true;
+          this.index += 3;
+        } else {
+          this.index += 2;
+          const close = pattern.indexOf(">", this.index);
+          this.index = close === -1 ? pattern.length : close + 1;
+        }
+      } else if (next === ">") {
+        this.index += 2;
+      } else {
+        // Inline flags such as `(?i:...)`: skip the flags and keep the group body.
+        const colon = pattern.indexOf(":", this.index + 1);
+        const close = pattern.indexOf(")", this.index + 1);
+        if (colon !== -1 && (close === -1 || colon < close)) this.index = colon + 1;
+        else if (close !== -1) this.index = close;
+      }
+    }
+    const body = this.parseAlternation(true);
+    if (pattern[this.index] === ")") this.index++;
+    const base = emptyPart({
+      first: zeroWidth ? NO_FIRST : body.first,
+      nullable: zeroWidth ? true : body.nullable,
+      literal: zeroWidth ? undefined : body.literal,
+      hasQuantifier: body.hasQuantifier,
+      hasAmbiguousAlternation: body.hasAmbiguousAlternation,
+      unsafe: body.unsafe,
+    });
+    const q = this.parseQuantifier();
+    if (!q) return base;
+    if (canRepeatMany(q) && (body.hasQuantifier || body.hasAmbiguousAlternation)) base.unsafe = true;
+    return quantify(base, q);
+  }
+
+  private parseEscape(): RegexPart {
+    const pattern = this.pattern;
+    this.index++; // "\\"
+    if (this.index >= pattern.length) return literalPart("\\");
+    const ch = pattern[this.index++]!;
+    if (ch === "b" || ch === "B") return emptyPart({ first: NO_FIRST, nullable: true });
+    if (ch === "d") return emptyPart({ first: DIGITS_FIRST, nullable: false });
+    if (ch === "w") return emptyPart({ first: WORD_FIRST, nullable: false });
+    if (ch === "D" || ch === "W" || ch === "s" || ch === "S") {
+      return emptyPart({ first: ANY_FIRST, nullable: false });
+    }
+    if (ch === "p" || ch === "P") {
+      if (pattern[this.index] === "{") {
+        const close = pattern.indexOf("}", this.index);
+        if (close !== -1) this.index = close + 1;
+      }
+      return emptyPart({ first: ANY_FIRST, nullable: false });
+    }
+    if (ch >= "1" && ch <= "9") {
+      while (this.index < pattern.length && pattern[this.index]! >= "0" && pattern[this.index]! <= "9") {
+        this.index++;
+      }
+      return emptyPart({ first: ANY_FIRST, nullable: true });
+    }
+    if (ch === "k" && pattern[this.index] === "<") {
+      const close = pattern.indexOf(">", this.index);
+      if (close !== -1) this.index = close + 1;
+      return emptyPart({ first: ANY_FIRST, nullable: true });
+    }
+    if (ch === "x") {
+      const hex = pattern.slice(this.index, this.index + 2);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        this.index += 2;
+        return literalPart(String.fromCharCode(parseInt(hex, 16)));
+      }
+      return emptyPart({ first: ANY_FIRST, nullable: false });
+    }
+    if (ch === "u") {
+      const braced = /^\{([0-9a-fA-F]+)\}/.exec(pattern.slice(this.index));
+      if (braced) {
+        this.index += braced[0].length;
+        const code = parseInt(braced[1]!, 16);
+        if (code <= 0x10ffff) return literalPart(String.fromCodePoint(code));
+        return emptyPart({ first: ANY_FIRST, nullable: false });
+      }
+      const hex = pattern.slice(this.index, this.index + 4);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        this.index += 4;
+        return literalPart(String.fromCharCode(parseInt(hex, 16)));
+      }
+      return emptyPart({ first: ANY_FIRST, nullable: false });
+    }
+    if (ch === "c") {
+      if (this.index < pattern.length) this.index++;
+      return emptyPart({ first: ANY_FIRST, nullable: false });
+    }
+    if (ch === "0") return literalPart("\0");
+    return literalPart(ch);
+  }
+
+  private parseClass(): RegexPart {
+    const pattern = this.pattern;
+    this.index++; // "["
+    let negated = false;
+    if (pattern[this.index] === "^") {
+      negated = true;
+      this.index++;
+    }
+    const bodyStart = this.index;
+    if (pattern[this.index] === "]") this.index++; // leading "]" is a literal member
+    while (this.index < pattern.length && pattern[this.index] !== "]") {
+      if (pattern[this.index] === "\\" && this.index + 1 < pattern.length) this.index++;
+      this.index++;
+    }
+    const bodyEnd = this.index;
+    if (pattern[this.index] === "]") this.index++;
+    if (negated) return emptyPart({ first: ANY_FIRST, nullable: false });
+    if (bodyStart === bodyEnd) return emptyPart({ first: NO_FIRST, nullable: false });
+
+    const readToken = (pos: number): { char?: string; set?: FirstSet; next: number } => {
+      if (pattern[pos] !== "\\") return { char: pattern[pos]!, next: pos + 1 };
+      let k = pos + 1;
+      if (k >= bodyEnd) return { char: "\\", next: pos + 1 };
+      const esc = pattern[k++]!;
+      if (esc === "d") return { set: DIGITS_FIRST, next: k };
+      if (esc === "w") return { set: WORD_FIRST, next: k };
+      if (esc === "D" || esc === "W" || esc === "s" || esc === "S") return { set: ANY_FIRST, next: k };
+      if (esc === "p" || esc === "P") {
+        if (pattern[k] === "{") {
+          const close = pattern.indexOf("}", k);
+          if (close !== -1 && close < bodyEnd) k = close + 1;
+        }
+        return { set: ANY_FIRST, next: k };
+      }
+      if (esc === "x") {
+        const hex = pattern.slice(k, k + 2);
+        if (/^[0-9a-fA-F]{2}$/.test(hex) && k + 2 <= bodyEnd) {
+          return { char: String.fromCharCode(parseInt(hex, 16)), next: k + 2 };
+        }
+        return { set: ANY_FIRST, next: k };
+      }
+      if (esc === "u") {
+        const hex = pattern.slice(k, k + 4);
+        if (/^[0-9a-fA-F]{4}$/.test(hex) && k + 4 <= bodyEnd) {
+          return { char: String.fromCharCode(parseInt(hex, 16)), next: k + 4 };
+        }
+        return { set: ANY_FIRST, next: k };
+      }
+      if (esc === "c" && k < bodyEnd) return { char: pattern[k++]!, next: k };
+      if (esc === "b") return { char: "\b", next: k };
+      return { char: esc, next: k };
+    };
+
+    const chars = new Set<string>();
+    let any = false;
+    let k = bodyStart;
+    while (k < bodyEnd) {
+      const token = readToken(k);
+      if (token.set !== undefined) {
+        if (token.set === null) any = true;
+        else for (const ch of token.set) chars.add(ch);
+        k = token.next;
+        continue;
+      }
+      if (k + 1 < bodyEnd && pattern[token.next] === "-" && token.next + 1 < bodyEnd) {
+        const endToken = readToken(token.next + 1);
+        if (endToken.char !== undefined) {
+          const from = token.char!.codePointAt(0)!;
+          const to = endToken.char.codePointAt(0)!;
+          if (from <= to && to - from <= 256) {
+            for (let cp = from; cp <= to; cp++) chars.add(String.fromCodePoint(cp).toLowerCase());
+            k = endToken.next;
+            continue;
+          }
+        }
+        any = true;
+        k = endToken.next;
+        continue;
+      }
+      chars.add(token.char!.toLowerCase());
+      k = token.next;
+    }
+    return emptyPart({ first: any ? ANY_FIRST : chars, nullable: false });
+  }
+}
+
+/**
+ * True when `pattern` has a shape that can make JavaScript's regex engine backtrack
+ * exponentially: nested repetition (`(a+)+`, `((a+))+`, `(\w*)*`) or ambiguity inside a
+ * repeated group (`(a|aa)+`, `(a|a)+`, `((a|aa))+`).
  */
 export function hasNestedRepetition(pattern: string): boolean {
-  return /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\d*\})/.test(pattern);
+  return new PatternSafety(pattern).parse();
 }
 
 function escapeRegex(text: string): string {
@@ -104,7 +507,7 @@ export async function searchContent(opts: GrepOptions): Promise<GrepMatch[]> {
   } = opts;
   if (hasNestedRepetition(pattern)) {
     throw new Error(
-      "padrão com repetição aninhada, como (a+)+ ou (\\w*)*, pode travar a busca. Reescreva sem repetir um grupo que já repete."
+      "padrão com repetição aninhada ou alternância ambígua, como (a+)+, ((a+))+, (a|aa)+ ou (\\w*)*, pode travar a busca. Reescreva sem repetir um grupo que já repete nem repetir alternativas que casam o mesmo início."
     );
   }
   const limit = Number.isFinite(maxMatches) && maxMatches > 0 ? Math.floor(maxMatches) : GREP_MAX_MATCHES;

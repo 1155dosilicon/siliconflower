@@ -1,6 +1,7 @@
 import { mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { tempSiblingPath } from "../fs-util.js";
 import type { ChatMessage, TodoItem } from "../types.js";
 
 const VALID_ID = /^[a-z0-9-]{1,64}$/;
@@ -211,7 +212,7 @@ export class ConversationStore {
         if (header && stampOf(header) !== expected) id = newConversationId();
       }
       const target = this.file(id);
-      const temp = `${target}.${process.pid}.tmp`;
+      const temp = tempSiblingPath(target);
       await writeFile(temp, `${JSON.stringify({ ...summary, id })}\n${JSON.stringify(body)}\n`, "utf8");
       await this.replace(temp, target);
     });
@@ -227,7 +228,7 @@ export class ConversationStore {
       if (end === -1) throw new Error("arquivo de conversa incompleto");
       const header: unknown = JSON.parse(text.slice(0, end));
       if (!isSummary(header)) throw new Error("arquivo de conversa em formato inválido");
-      const temp = `${target}.${process.pid}.tmp`;
+      const temp = tempSiblingPath(target);
       await writeFile(temp, `${JSON.stringify({ ...header, title })}${text.slice(end)}`, "utf8");
       await this.replace(temp, target);
     });

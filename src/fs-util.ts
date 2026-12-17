@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { join, basename, resolve } from "node:path";
 import { homedir } from "node:os";
 import { resolveWorkspaceRoot } from "./project.js";
@@ -24,6 +24,8 @@ const BLOCKED_PATHS = [
   "/etc",
   "/root",
   "/boot",
+  // Process metadata: environ, cmdline and mem expose secrets of processes of the same user.
+  "/proc",
 ];
 
 /**
@@ -44,7 +46,7 @@ export function isPathBlocked(p: string): boolean {
 
 /**
  * The global config.json (it holds the API key) and the temporary copies written while saving
- * it (`config.json.<pid>.tmp`). Only this exact file: other config.json files stay accessible.
+ * it (`config.json.<pid>.<random>.tmp`). Only this exact file: other config.json files stay accessible.
  * The program itself (config.ts, doctor.ts) reads it directly, without this check.
  */
 function isGlobalConfigFile(p: string): boolean {
@@ -99,6 +101,14 @@ export function getWorkspaceId(cwd: string = process.cwd()): string {
  */
 export function getWorkspaceDataDir(cwd: string = process.cwd()): string {
   return join(getGlobalDataDir(), "workspaces", getWorkspaceId(resolveWorkspaceRoot(cwd)));
+}
+
+/**
+ * A sibling temporary path for writing `target` atomically: process id plus random bytes for
+ * every write, so concurrent writes in the same process never share a temporary file.
+ */
+export function tempSiblingPath(target: string): string {
+  return `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 }
 
 /** Creates a directory recursively (like `mkdir -p`). */

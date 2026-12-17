@@ -13,7 +13,12 @@ import { defaultBackgroundTasks, type BackgroundTasks } from "./services/backgro
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
 import { smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
-import { diagnosticsFeedback } from "./services/diagnostics.js";
+import {
+  defaultDiagnosticsStore,
+  diagnosticsFeedback,
+  diagnosticsStoreFor,
+  type DiagnosticsStore,
+} from "./services/diagnostics.js";
 import type { LspManager } from "./services/lsp.js";
 import { generateRepoMap, findSymbolInRepo } from "./services/repomap.js";
 import { saveMemory, recallMemories, forgetMemory } from "./services/memory.js";
@@ -58,6 +63,8 @@ export interface ToolContext {
   subagents?: SubagentRegistry;
   /** Fingerprints of files read/written by the model, for the stale-file check. */
   fileStates?: FileStateStore;
+  /** Post-edit diagnostics already reported in this session (new errors per file). */
+  diagnostics?: DiagnosticsStore;
   /** Native LSP client (lazy) for post-edit diagnostics. */
   lsp?: LspManager;
 }
@@ -87,6 +94,16 @@ const defaultFileStates = new FileStateStore();
 /** File-state store of the call: the session's own, or the process default (tests/direct calls). */
 function fileStatesOf(ctx?: ToolContext): FileStateStore {
   return ctx?.fileStates ?? defaultFileStates;
+}
+
+/**
+ * Diagnostics store of the call: the session's own, the store mapped to its file-state owner
+ * (subagents inherit the parent session's fileStates), or the bounded process default.
+ */
+function diagnosticsStoreOf(ctx?: ToolContext): DiagnosticsStore {
+  if (ctx?.diagnostics) return ctx.diagnostics;
+  if (ctx?.fileStates) return diagnosticsStoreFor(ctx.fileStates);
+  return defaultDiagnosticsStore;
 }
 
 /** Result of a tool stopped by the turn's cancel: the turn is ending, nothing more to say. */
@@ -1437,6 +1454,7 @@ export async function runBuiltin(
         mcp: ctx?.mcp,
         lsp: ctx?.lsp,
         signal: turnSignal,
+        store: diagnosticsStoreOf(ctx),
       });
       if (feedback) res = { ...res, result: `${res.result}\n\n${feedback}` };
     }
