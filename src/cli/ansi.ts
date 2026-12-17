@@ -115,7 +115,7 @@ export function visibleLength(text: string): number {
 }
 
 export function divider(columns = process.stdout.columns ?? 80, styler = createStyler()): string {
-  const width = Math.max(20, Math.min(columns, 140));
+  const width = Math.max(1, Math.min(Math.floor(columns) || 1, 140));
   return styler.gray("─".repeat(width));
 }
 

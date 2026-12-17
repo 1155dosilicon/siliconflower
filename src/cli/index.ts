@@ -89,18 +89,51 @@ export async function startCli(
   });
   const history: string[] = [];
 
-  const printBanner = () => {
+  // The banner (logo + divider) and startup notices sit above the idle prompt. While no
+  // conversation output exists, a resize erases and redraws them at the new width instead of
+  // letting the terminal reflow the wide ASCII art into broken, wrapped fragments.
+  let headerActive = true;
+  let headerExtraLines: string[] = [];
+  let renderedHeaderLines: string[] = [];
+
+  const renderBannerLines = (): string[] => {
     const logo = renderLogo(out.columns ?? 120);
-    out.write(`${s.bold(s.brightMagenta(logo.art))}\n`);
-    out.write(`${divider(out.columns ?? 80, s)}\n`);
+    const artLines = logo.art.split("\n").map((line) => s.bold(s.brightMagenta(line)));
+    return [...artLines, divider(out.columns ?? 80, s)];
+  };
+
+  const drawHeader = () => {
+    const lines = [...renderBannerLines(), ...headerExtraLines];
+    renderedHeaderLines = lines;
+    out.write(`${lines.join("\n")}\n`);
+  };
+
+  const writeHeaderLine = (text: string) => {
+    out.write(`${text}\n`);
+    if (headerActive) {
+      const lines = text.split("\n");
+      headerExtraLines.push(...lines);
+      renderedHeaderLines.push(...lines);
+    }
+  };
+
+  const redrawHeaderOnResize = (columns: number) => {
+    if (!headerActive || renderedHeaderLines.length === 0) return;
+    const width = Math.max(1, columns);
+    const rows = renderedHeaderLines.reduce((total, line) => total + visualRowCount(line, width), 0);
+    if (rows > 0) out.write(`\x1b[${rows}A`);
+    out.write("\r\x1b[J");
+    drawHeader();
   };
 
   const clearScreen = () => {
     out.write("\x1b[2J\x1b[H");
-    printBanner();
+    headerActive = true;
+    headerExtraLines = [];
+    drawHeader();
   };
 
-  printBanner();
+  drawHeader();
 
   // Passive update check: runs while the session starts and never delays the prompt for long.
   const updateAbort = new AbortController();
@@ -109,14 +142,14 @@ export async function startCli(
   if (options.resumeId) {
     await session.loadConversations();
     if (!(await session.resumeConversation(options.resumeId))) {
-      out.write(s.red(`Conversa "${options.resumeId}" não encontrada neste projeto.\n`));
+      writeHeaderLine(s.red(`Conversa "${options.resumeId}" não encontrada neste projeto.`));
     } else {
-      out.write(s.gray(`Conversa ${options.resumeId} retomada.\n`));
+      writeHeaderLine(s.gray(`Conversa ${options.resumeId} retomada.`));
     }
   } else if (options.continueLatest) {
     await session.loadConversations({ resumeLatest: true });
     const id = session.getState().conversationId;
-    if (id) out.write(s.gray(`Conversa recente retomada (${id}).\n`));
+    if (id) writeHeaderLine(s.gray(`Conversa recente retomada (${id}).`));
   } else {
     await session.loadConversations();
   }
@@ -153,11 +186,11 @@ export async function startCli(
 
   const startError = session.getState().error;
   if (startError) {
-    out.write(`${s.yellow(`Aviso: ${startError}`)}\n`);
+    writeHeaderLine(s.yellow(`Aviso: ${startError}`));
   }
 
   const notice = await promiseWithin(pendingNotice, 250);
-  if (notice) out.write(`${s.yellow(notice)}\n`);
+  if (notice) writeHeaderLine(s.yellow(notice));
 
   let shuttingDown = false;
   const shutdown = async () => {
@@ -183,6 +216,7 @@ export async function startCli(
         history,
         styler: s,
         getStatusBar: () => formatStatusBar(session.getState(), session.config.baseURL, s),
+        redrawHeader: redrawHeaderOnResize,
         onCycleMode: () => session.cycleMode(),
         onCycleReasoning: () => session.cycleReasoning(),
         subscribeWakeup: (emit) => session.onWakeup(emit),
@@ -199,6 +233,7 @@ export async function startCli(
         continue;
       }
       if (ev.type === "wakeup") {
+        headerActive = false;
         out.write(`${s.bold(s.magenta("🔔"))} ${s.gray(oneLine(ev.text, 240))}\n`);
         await runInteractiveTurn(session, ev.text, s);
         out.write("\n");
@@ -209,6 +244,7 @@ export async function startCli(
 
       const raw = ev.text.trim();
       if (!raw) continue;
+      headerActive = false;
       if (history[history.length - 1] !== raw) history.push(raw);
 
       const slash = await handleSlashCommand(raw, {
