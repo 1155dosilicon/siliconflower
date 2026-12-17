@@ -80,6 +80,7 @@ function oneLine(text: string, max: number): string {
 export async function runTurn(session: AgentSession, options: RunOptions, io: RunIO): Promise<RunResult> {
   const stream = Boolean(options.stream) && !options.json;
   const tools: RunTool[] = [];
+  const toolIndexById = new Map<string, number>();
   // What leaves this process (the answer, tool lines, the JSON an MCP client reads) goes
   // without the API key, as tool results already reach the model. Streamed text is redacted
   // chunk by chunk, so a key split across two chunks would pass: only a terminal streams.
@@ -102,6 +103,7 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
         }
         break;
       case "tool_call":
+        toolIndexById.set(ev.id, tools.length);
         tools.push({ name: ev.name, args: redact(ev.args) });
         if (!options.quiet) {
           if (stream && wroteText && !endsWithNewline) {
@@ -112,7 +114,10 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
         }
         break;
       case "tool_result": {
-        const tool = [...tools].reverse().find((t) => t.name === ev.name && t.isError === undefined);
+        const byId = toolIndexById.get(ev.id);
+        const tool = byId !== undefined
+          ? tools[byId]
+          : [...tools].reverse().find((t) => t.name === ev.name && t.isError === undefined);
         if (tool) tool.isError = ev.isError;
         if (ev.isError && !options.quiet) io.err(`   ✗ ${oneLine(ev.result, TOOL_LINE_CHARS)}\n`);
         break;

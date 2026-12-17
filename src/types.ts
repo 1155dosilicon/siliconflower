@@ -146,6 +146,8 @@ export interface ChatMessage {
   toolCalls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];
   /** Files sent with a user message: `tool` messages only carry text in these APIs. */
   media?: MediaAttachment[];
+  /** Injected while the turn was running (steering): never a turn boundary. */
+  steering?: boolean;
 }
 
 export interface ToolResult {

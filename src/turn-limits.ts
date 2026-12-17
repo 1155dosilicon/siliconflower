@@ -104,18 +104,29 @@ export class TurnBudget {
   /** The first budget used up, if any. */
   exceeded(): LimitHit | null {
     const usage = this.usage();
-    if (this.limits.steps && this.steps >= this.next.steps) return { reason: "steps", limit: this.limits.steps, ...usage };
-    if (this.limits.tokens && this.tokens >= this.next.tokens) return { reason: "tokens", limit: this.limits.tokens, ...usage };
-    if (this.limits.minutes && usage.elapsedMs >= this.next.ms) return { reason: "time", limit: this.limits.minutes, ...usage };
+    if (this.limits.steps && this.steps >= this.next.steps) return { reason: "steps", limit: this.next.steps, ...usage };
+    if (this.limits.tokens && this.tokens >= this.next.tokens) return { reason: "tokens", limit: this.next.tokens, ...usage };
+    if (this.limits.minutes && usage.elapsedMs >= this.next.ms) {
+      return { reason: "time", limit: Math.round(this.next.ms / 60_000), ...usage };
+    }
     return null;
   }
 
   /** The user went on: every budget already used up gets another full allowance from here. */
   extend(): void {
     const elapsed = this.elapsedMs();
-    if (this.limits.steps && this.steps >= this.next.steps) this.next.steps = this.steps + this.limits.steps;
-    if (this.limits.tokens && this.tokens >= this.next.tokens) this.next.tokens = this.tokens + this.limits.tokens;
-    if (this.limits.minutes && elapsed >= this.next.ms) this.next.ms = elapsed + this.limits.minutes * 60_000;
+    if (this.limits.steps && this.steps >= this.next.steps) {
+      this.next.steps = this.steps + this.limits.steps;
+      this.landed.steps = false;
+    }
+    if (this.limits.tokens && this.tokens >= this.next.tokens) {
+      this.next.tokens = this.tokens + this.limits.tokens;
+      this.landed.tokens = false;
+    }
+    if (this.limits.minutes && elapsed >= this.next.ms) {
+      this.next.ms = elapsed + this.limits.minutes * 60_000;
+      this.landed.time = false;
+    }
   }
 
   /**
@@ -125,18 +136,18 @@ export class TurnBudget {
   landingNotice(): string {
     const parts: string[] = [];
     const near = (used: number, limit: number) => limit > 0 && used < limit && limit - used <= Math.max(1, Math.round(limit * LANDING_SHARE));
-    if (!this.landed.steps && near(this.steps, this.limits.steps)) {
+    if (!this.landed.steps && near(this.steps, this.next.steps)) {
       this.landed.steps = true;
-      parts.push(`restam ${this.limits.steps - this.steps} de ${this.limits.steps} passos`);
+      parts.push(`restam ${this.next.steps - this.steps} de ${this.next.steps} passos`);
     }
-    if (!this.landed.tokens && near(this.tokens, this.limits.tokens)) {
+    if (!this.landed.tokens && near(this.tokens, this.next.tokens)) {
       this.landed.tokens = true;
-      parts.push(`restam ~${formatTokenCount(this.limits.tokens - this.tokens)} de ${formatTokenCount(this.limits.tokens)} tokens de custo`);
+      parts.push(`restam ~${formatTokenCount(this.next.tokens - this.tokens)} de ${formatTokenCount(this.next.tokens)} tokens de custo`);
     }
-    const limitMs = this.limits.minutes * 60_000;
-    if (!this.landed.time && near(this.elapsedMs(), limitMs)) {
+    if (!this.landed.time && near(this.elapsedMs(), this.next.ms)) {
       this.landed.time = true;
-      parts.push(`restam ~${Math.max(1, Math.round((limitMs - this.elapsedMs()) / 60_000))} de ${this.limits.minutes} min`);
+      const minutes = Math.round(this.next.ms / 60_000);
+      parts.push(`restam ~${Math.max(1, Math.round((this.next.ms - this.elapsedMs()) / 60_000))} de ${minutes} min`);
     }
     if (!parts.length) return "";
     return `\n\n[Aviso automático do siliconflower: este turno está perto do limite (${parts.join("; ")}). Encaminhe para terminar: conclua só o essencial e responda com o que fez, o que descobriu e o que falta. Não comece nada grande agora.]`;

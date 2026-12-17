@@ -5,11 +5,14 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
-import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, isOfficialOpenAIEndpoint, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat } from "../src/llm.js";
+import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, isOfficialOpenAIEndpoint, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
-import { askAfterSteps, DEFAULT_ASK_AFTER_STEPS, knownSecrets, normalize, redactKnownSecrets } from "../src/config.js";
+import { askAfterSteps, configSecrets, DEFAULT_ASK_AFTER_STEPS, knownSecrets, normalize, redactKnownSecrets } from "../src/config.js";
+import { runTurn } from "../src/run.js";
+import { readSSE, STREAM_IDLE_TIMEOUT_MS } from "../src/providers/http.js";
+import { anthropicMessagesAdapter, completeViaAdapter } from "../src/providers/index.js";
 import { getGlobalDataDir } from "../src/fs-util.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact, getArtifactsDir } from "../src/services/artifact.js";
 import { smartEditFile } from "../src/services/smart-edit.js";
@@ -19,7 +22,7 @@ import { GREP_MAX_MATCHES, searchContent } from "../src/grep.js";
 import { getBackgroundTask, killAllBackgroundTasks, startBackgroundCommand } from "../src/services/background-tasks.js";
 import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.js";
 import { EventEmitter } from "node:events";
-import { REPEAT_STOP_AT } from "../src/turn-limits.js";
+import { REPEAT_STOP_AT, TurnBudget } from "../src/turn-limits.js";
 import { computePromptLayout, readPrompt, visualRowCount } from "../src/cli/prompt.js";
 import { createStyler } from "../src/cli/ansi.js";
 
@@ -2580,5 +2583,525 @@ describe("wrapped prompt redraw", () => {
 
     const ev = await promise;
     expect(ev).toEqual({ type: "submit", text: "/mode " });
+  });
+});
+
+describe("Fase 9 — auditoria 0.21.0", () => {
+  const base: AppConfig = { baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
+  const sseResponse = (chunks: unknown[]) =>
+    new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  const chunk = (delta: unknown, finish_reason: string | null = null) => ({
+    id: "x",
+    object: "chat.completion.chunk",
+    model: "m",
+    choices: [{ index: 0, delta, finish_reason }],
+  });
+
+  test("A02: runSetup preserves the stored fields it does not edit", async () => {
+    const dir = join(tmp, "wizard_preserve");
+    await mkdir(dir, { recursive: true });
+    const stored = {
+      baseURL: "https://exemplo.com/v1",
+      apiKey: "sk-chave-existente-1234",
+      model: "m1",
+      provider: "openai-chat",
+      reasoning: "high",
+      mode: "sistema",
+      system: "prompt fixo",
+      modelProfiles: { main: "m1", compaction: "mc" },
+      permissions: { allow: ["read_file"], deny: ["execute_command:*"] },
+      bypassPermissions: true,
+      askAfterSteps: 7,
+      askAfterTokens: 1234,
+      askAfterMinutes: 9,
+      tokenWeights: { prefill: 1, cacheHit: 1 },
+      prices: { m1: { input: 2, output: 10 } },
+      contextTokens: 64000,
+      mcpServers: { a: { command: "x", env: { TOKEN: "segredo-1234" } } },
+      hooks: ["echo ok"],
+    };
+    await writeFile(join(dir, "config.json"), JSON.stringify(stored), "utf8");
+    const afterFile = join(dir, "after.json");
+    const script = join(tmp, "wizard-preserve.test.ts");
+    await writeFile(
+      script,
+      `import { test, mock } from "bun:test";
+import { writeFile } from "node:fs/promises";
+process.env.SILICONFLOWER_DATA_DIR = ${JSON.stringify(dir)};
+mock.module("@inquirer/prompts", () => ({
+  input: async (q: any) => q.default ?? "",
+  password: async () => "",
+  confirm: async (q: any) => (/MCP/.test(String(q.message)) ? false : (q.default ?? true)),
+  select: async (q: any) => q.default ?? q.choices?.[0]?.value,
+  editor: async () => "",
+}));
+test("preserva", async () => {
+  const { loadStoredConfig } = await import(${JSON.stringify(join(process.cwd(), "src", "config.ts"))});
+  const { runSetup } = await import(${JSON.stringify(join(process.cwd(), "src", "wizard.ts"))});
+  await runSetup(await loadStoredConfig());
+  await writeFile(${JSON.stringify(afterFile)}, JSON.stringify(await loadStoredConfig()));
+});
+`,
+      "utf8"
+    );
+    const res = Bun.spawnSync(["bun", "test", script], {
+      cwd: process.cwd(),
+      env: { ...process.env, SILICONFLOWER_DATA_DIR: dir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(res.exitCode, res.stderr.toString()).toBe(0);
+    const after = JSON.parse(await readFile(afterFile, "utf8")) as Record<string, unknown>;
+    for (const key of [
+      "provider",
+      "modelProfiles",
+      "permissions",
+      "bypassPermissions",
+      "askAfterSteps",
+      "askAfterTokens",
+      "askAfterMinutes",
+      "tokenWeights",
+      "prices",
+    ]) {
+      expect(after[key]).toEqual(stored[key as keyof typeof stored]);
+    }
+  });
+
+  test("A03: readSSE raises AbortError when the signal aborts mid-stream", async () => {
+    const encoder = new TextEncoder();
+    const controller = new AbortController();
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(encoder.encode("data: oi\n\n"));
+      },
+    });
+    const gen = readSSE(body, controller.signal);
+    expect((await gen.next()).value).toBe("oi");
+    const pending = gen.next();
+    setTimeout(() => controller.abort(), 10);
+    let err: unknown;
+    try {
+      await pending;
+    } catch (e) {
+      err = e;
+    }
+    expect((err as Error)?.name).toBe("AbortError");
+  });
+
+  test("A03: the anthropic adapter raises AbortError instead of returning partial text", async () => {
+    const encoder = new TextEncoder();
+    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch() {
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(event({ type: "message_start", message: { usage: { input_tokens: 10 } } })));
+              c.enqueue(encoder.encode(event({ type: "content_block_start", index: 0, content_block: { type: "text" } })));
+              c.enqueue(encoder.encode(event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "parcial" } })));
+            },
+          }),
+          { headers: { "Content-Type": "text/event-stream" } }
+        );
+      },
+    });
+    const controller = new AbortController();
+    let err: unknown;
+    const seen: string[] = [];
+    try {
+      const gen = anthropicMessagesAdapter.streamStep({
+        config: { ...base, baseURL: `http://127.0.0.1:${server.port}`, model: "claude-x", provider: "anthropic-messages" },
+        model: "claude-x",
+        messages: [{ role: "user", content: "oi" }],
+        tools: [],
+        reasoning: "none",
+        outputLimit: 100,
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 30);
+      for await (const ev of gen) if (ev.type === "text") seen.push(ev.text);
+    } catch (e) {
+      err = e;
+    } finally {
+      server.stop(true);
+    }
+    expect(seen.join("")).toBe("parcial");
+    expect((err as Error)?.name).toBe("AbortError");
+  });
+
+  test("A04: readSSE arms the idle timer even without onIdle", async () => {
+    const original = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      delays.push(Number(ms));
+      return original(fn, ms, ...args);
+    }) as typeof setTimeout;
+    try {
+      const encoder = new TextEncoder();
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(encoder.encode("data: [DONE]\n\n"));
+          c.close();
+        },
+      });
+      for await (const _ of readSSE(body)) {
+        /* consume */
+      }
+      expect(delays).toContain(STREAM_IDLE_TIMEOUT_MS);
+    } finally {
+      globalThis.setTimeout = original;
+    }
+  });
+
+  test("A05: the openai-chat usage event includes cachedTokens", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return sseResponse([
+          chunk({ content: "ok" }),
+          chunk({}, "stop"),
+          {
+            id: "x",
+            object: "chat.completion.chunk",
+            model: "m",
+            choices: [],
+            usage: {
+              prompt_tokens: 1000,
+              completion_tokens: 500,
+              total_tokens: 1500,
+              prompt_tokens_details: { cached_tokens: 200 },
+            },
+          },
+        ]);
+      },
+    });
+    try {
+      const events: StreamEvent[] = [];
+      for await (const ev of streamChat({
+        config: { ...base, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        messages: [{ role: "user", content: "oi" }],
+        tools: [],
+        reasoning: "none",
+        executeTool: async () => ({ result: "", isError: false }),
+      })) {
+        events.push(ev);
+      }
+      expect(events.find((e) => e.type === "usage")).toMatchObject({ promptTokens: 1000, completionTokens: 500, cachedTokens: 200 });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("M07: two parallel permission questions are queued, not overwritten", async () => {
+    const cwd = join(tmp, "perm_parallel");
+    await mkdir(cwd, { recursive: true });
+    await writeFile(join(cwd, "a.txt"), "conteudo A", "utf8");
+    await writeFile(join(cwd, "b.txt"), "conteudo B", "utf8");
+    const permissionConfig: AppConfig = { ...base, permissions: { ask: ["read_file"] } };
+    const session = new AgentSession(permissionConfig, {}, {
+      interactive: true,
+      cwd,
+      stream: async function* (opts) {
+        const results = await Promise.all([
+          opts.executeTool("read_file", { path: join(cwd, "a.txt") }),
+          opts.executeTool("read_file", { path: join(cwd, "b.txt") }),
+        ]);
+        const text = results.map((r) => r.result).join("|");
+        yield { type: "done", content: text, reasoning: "", messages: [{ role: "assistant", content: text }] };
+      },
+    });
+    try {
+      const turn = session.send("oi");
+      await until(() => session.getState().question !== null);
+      const first = session.getState().question;
+      expect(first).not.toBeNull();
+      expect(session.answer("Sim")).toBe(true);
+      await until(() => {
+        const q = session.getState().question;
+        return q !== null && q.question !== first!.question;
+      });
+      expect(session.getState().question).not.toBeNull();
+      expect(session.answer("Sim")).toBe(true);
+      await Promise.race([
+        turn,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("HANG: turno preso na fila de perguntas")), 3000)),
+      ]);
+      const last = session.getState().messages.at(-1)!.content;
+      expect(last).toContain("conteudo A");
+      expect(last).toContain("conteudo B");
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("M08: tool_result is matched by id, not by name order", async () => {
+    const session = new AgentSession(base, {}, {
+      interactive: false,
+      stream: async function* () {
+        yield { type: "tool_call", id: "a", name: "read_file", args: '{"path":"a.txt"}' };
+        yield { type: "tool_call", id: "b", name: "read_file", args: '{"path":"b.txt"}' };
+        yield { type: "tool_result", id: "a", name: "read_file", result: "falhou", isError: true };
+        yield { type: "tool_result", id: "b", name: "read_file", result: "ok", isError: false };
+        yield { type: "done", content: "fim", reasoning: "", messages: [{ role: "assistant", content: "fim" }] };
+      },
+    });
+    const result = await runTurn(session, { prompt: "oi", quiet: true }, { out: () => {}, err: () => {} });
+    expect(result.tools).toEqual([
+      { name: "read_file", args: '{"path":"a.txt"}', isError: true },
+      { name: "read_file", args: '{"path":"b.txt"}', isError: false },
+    ]);
+    await session.close();
+  });
+
+  test("M13: malformed mcpServers entries never break configSecrets or normalize", () => {
+    const normalized = normalize({
+      ...base,
+      mcpServers: {
+        bom: { command: "x", env: { TOKEN: "segredo-123456" }, headers: { Authorization: "Bearer xyz" } },
+        nulo: null,
+        lista: [] as never,
+      },
+    } as Partial<AppConfig>);
+    expect(Object.keys(normalized.mcpServers)).toEqual(["bom"]);
+    expect(() => configSecrets(normalized)).not.toThrow();
+    expect(configSecrets(normalized)).toContain("segredo-123456");
+    expect(() => configSecrets({ ...normalized, mcpServers: { evil: null as never } })).not.toThrow();
+  });
+
+  test("M21: extend resets the landing notice and reports the extended limit", () => {
+    const budget = new TurnBudget({ steps: 10, tokens: 0, minutes: 0 });
+    budget.steps = 9;
+    expect(budget.landingNotice()).toContain("restam 1 de 10 passos");
+    budget.steps = 10;
+    expect(budget.exceeded()).toMatchObject({ reason: "steps", limit: 10 });
+    budget.extend();
+    budget.steps = 19;
+    expect(budget.landingNotice()).toContain("restam 1 de 20 passos");
+    expect(budget.landingNotice()).toBe("");
+    budget.steps = 20;
+    expect(budget.exceeded()).toMatchObject({ reason: "steps", limit: 20 });
+  });
+
+  test("M22: a provider without usage still reports estimated tokens and cost", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return sseResponse([chunk({ content: "ok" }), chunk({}, "stop")]);
+      },
+    });
+    const session = new AgentSession({ ...base, baseURL: `http://127.0.0.1:${server.port}/v1` }, {}, { interactive: false });
+    try {
+      const result = await runTurn(session, { prompt: "oi", quiet: true }, { out: () => {}, err: () => {} });
+      expect(result.turnTokens).toBeGreaterThan(0);
+      expect(session.getState().turnTokens).toBeGreaterThan(0);
+      expect(session.getState().apiTokens).toBeGreaterThan(0);
+      expect(session.costSummary().turn.tokens).toBeGreaterThan(0);
+      expect(result.turnCost).toBeGreaterThan(0);
+    } finally {
+      await session.close();
+      server.stop(true);
+    }
+  });
+
+  test("M23: semantic compaction usage reaches onUsage and the session cost", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        return Response.json({
+          id: "x",
+          object: "chat.completion",
+          created: 0,
+          model: "m",
+          choices: [{ index: 0, message: { role: "assistant", content: "## Objetivo\nresumo" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150, prompt_tokens_details: { cached_tokens: 20 } },
+        });
+      },
+    });
+    try {
+      const usages: number[][] = [];
+      const text = await summarizeHistory({
+        config: { ...base, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        messages: [{ role: "user", content: "oi" }],
+        onUsage: (prompt, completion, cached = 0) => usages.push([prompt, completion, cached]),
+      });
+      expect(text).toContain("resumo");
+      expect(usages).toEqual([[120, 30, 20]]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("M23: completeViaAdapter propagates adapter usage to onUsage", async () => {
+    const encoder = new TextEncoder();
+    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response(
+          [
+            event({ type: "message_start", message: { usage: { input_tokens: 80, cache_read_input_tokens: 20, output_tokens: 0 } } }),
+            event({ type: "content_block_start", index: 0, content_block: { type: "text" } }),
+            event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "resumo" } }),
+            event({ type: "content_block_stop", index: 0 }),
+            event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } }),
+            event({ type: "message_stop" }),
+          ].join(""),
+          { headers: { "Content-Type": "text/event-stream" } }
+        );
+      },
+    });
+    try {
+      const usages: number[][] = [];
+      const text = await completeViaAdapter(anthropicMessagesAdapter, {
+        config: { ...base, baseURL: `http://127.0.0.1:${server.port}`, model: "claude-x", provider: "anthropic-messages" },
+        model: "claude-x",
+        messages: [{ role: "user", content: "oi" }],
+        reasoning: "none",
+        outputLimit: 100,
+        onUsage: (prompt, completion, cached = 0) => usages.push([prompt, completion, cached]),
+      });
+      expect(text).toBe("resumo");
+      expect(usages).toEqual([[100, 10, 20]]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("M23: the stopped-turn summary through an adapter also reports its usage", async () => {
+    const encoder = new TextEncoder();
+    const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        requests++;
+        if (requests === 1) {
+          return new Response(
+            [
+              event({ type: "message_start", message: { usage: { input_tokens: 20, output_tokens: 0 } } }),
+              event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "read_file", input: {} } }),
+              event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' } }),
+              event({ type: "content_block_stop", index: 0 }),
+              event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } }),
+              event({ type: "message_stop" }),
+            ].join(""),
+            { headers: { "Content-Type": "text/event-stream" } }
+          );
+        }
+        return new Response(
+          [
+            event({ type: "message_start", message: { usage: { input_tokens: 50, cache_read_input_tokens: 10, output_tokens: 0 } } }),
+            event({ type: "content_block_start", index: 0, content_block: { type: "text" } }),
+            event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "resumo do turno" } }),
+            event({ type: "content_block_stop", index: 0 }),
+            event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
+            event({ type: "message_stop" }),
+          ].join(""),
+          { headers: { "Content-Type": "text/event-stream" } }
+        );
+      },
+    });
+    try {
+      const events: StreamEvent[] = [];
+      for await (const ev of streamChat({
+        config: {
+          ...base,
+          baseURL: `http://127.0.0.1:${server.port}`,
+          model: "claude-x",
+          provider: "anthropic-messages",
+          askAfterSteps: 1,
+        },
+        messages: [{ role: "user", content: "oi" }],
+        tools: [{
+          server: "builtin",
+          name: "read_file",
+          description: "Read a file",
+          inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        }],
+        reasoning: "none",
+        executeTool: async () => ({ result: "ok", isError: false }),
+      })) {
+        events.push(ev);
+      }
+      expect(requests).toBe(2);
+      expect(events.filter((ev) => ev.type === "usage")).toMatchObject([
+        { promptTokens: 20, completionTokens: 3, cachedTokens: 0 },
+        { promptTokens: 60, completionTokens: 5, cachedTokens: 10 },
+      ]);
+      const done = events.find((ev) => ev.type === "done") as Extract<StreamEvent, { type: "done" }>;
+      expect(done.content).toContain("resumo do turno");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("B24: compressHistory never leaves an orphan tool message or overruns the budget", async () => {
+    const { compressHistory, estimateMessagesTokens } = await import("../src/context.js");
+    const messages: ChatMessage[] = [
+      { role: "user", content: "pedido ".repeat(40) },
+      { role: "assistant", content: "", toolCalls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+      { role: "tool", toolCallId: "c1", content: "x".repeat(200) },
+    ];
+    const out = compressHistory(messages, 50);
+    expect(out.some((m, i) => m.role === "tool" && out[i - 1]?.role !== "assistant")).toBe(false);
+    expect(out[0]?.role).not.toBe("tool");
+    expect(estimateMessagesTokens(out)).toBeLessThanOrEqual(50);
+  });
+
+  test("B25: editLastMessage skips steering messages and removes the whole turn", async () => {
+    const seen: ChatMessage[][] = [];
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const session = new AgentSession(base, {}, {
+      interactive: false,
+      stream: async function* (opts) {
+        seen.push(opts.messages);
+        calls++;
+        if (calls === 1) {
+          started();
+          await gate;
+          const steered = opts.takeSteering?.() ?? [];
+          yield {
+            type: "done",
+            content: "fim",
+            reasoning: "",
+            messages: [
+              ...steered.map((text) => ({ role: "user" as const, content: text, steering: true })),
+              { role: "assistant" as const, content: "fim" },
+            ],
+          };
+        } else {
+          yield { type: "done", content: "resposta nova", reasoning: "", messages: [{ role: "assistant" as const, content: "resposta nova" }] };
+        }
+      },
+    });
+    try {
+      const turn = session.send("original");
+      await ready;
+      expect(session.steer("ajuste")).toBe(true);
+      release();
+      await turn;
+      expect(session.getState().messages.map((m) => m.content)).toEqual(["original", "ajuste", "fim"]);
+      const edit = session.editLastMessage("novo");
+      expect(edit).not.toBe(false);
+      await edit;
+      expect(session.getState().messages.map((m) => m.content)).toEqual(["novo", "resposta nova"]);
+      expect(seen[1]!.map((m) => m.content)).toEqual(["novo"]);
+    } finally {
+      await session.close();
+    }
   });
 });

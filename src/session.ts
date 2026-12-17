@@ -83,6 +83,8 @@ export interface UIMessage {
   role: "user" | "assistant";
   content: string;
   reasoning?: string;
+  /** Steering injected during a turn: not the start of a turn. */
+  steering?: boolean;
 }
 
 /** A file the user attached in the interface: its name and its content in Base64. */
@@ -264,12 +266,14 @@ export class AgentSession {
   private schemaTokens?: { toolCount: number; revision: number; tokens: number };
   private toolIndexCache?: { revision: number; mode: Mode; agent: string | null; text: string | undefined };
   private abort: AbortController | null = null;
-  private pending: {
+  private pendingQueue: {
+    question: string;
     resolve: (answer: string) => void;
     reject: (err: Error) => void;
     options?: string[];
     shortcuts?: { key: string; value: string }[];
-  } | null = null;
+    detach?: () => void;
+  }[] = [];
   /** Calls approved for the whole session ("Esta sessão" in the permission prompt). */
   private sessionAllowed = new Set<string>();
   private statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -743,7 +747,7 @@ export class AgentSession {
     const cleanText = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").trim();
     if (!cleanText) return false;
     this.steering.push(cleanText);
-    this.patch({ messages: [...this.state.messages, { role: "user", content: cleanText }] });
+    this.patch({ messages: [...this.state.messages, { role: "user", content: cleanText, steering: true }] });
     return true;
   }
 
@@ -846,6 +850,21 @@ export class AgentSession {
       messages: split.oldMessages,
       plan: this.context.todos.get(),
       inputBudget: Math.min(budget, 60_000),
+      onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
+        this.addUsageCost(promptTokens, completionTokens, cachedTokens);
+        this.patch({
+          ...(promptTokens + completionTokens > 0 ? { apiTokens: promptTokens + completionTokens } : {}),
+          turnTokens: this.state.turnTokens + promptTokens + completionTokens,
+          cachedTokens: this.state.cachedTokens + cachedTokens,
+        });
+        this.emitStream({
+          type: "usage",
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          cachedTokens,
+        });
+      },
     });
     if (!summary) return undefined;
     const replacement = buildSummaryMessage(summary, split.oldMessages.length, this.context.todos.get());
@@ -1228,7 +1247,7 @@ export class AgentSession {
 
   /** Answers the pending ask_question. Returns false when the answer was not accepted. */
   answer(raw: string): boolean {
-    const pending = this.pending;
+    const pending = this.pendingQueue[0];
     if (!pending) return false;
     const text = raw.replace(/[\x00-\x1F\x7F]/g, "").trim();
     if (!text) return false;
@@ -1272,8 +1291,8 @@ export class AgentSession {
       for (let i = list.length - 1; i >= 0; i--) if (match(list[i]!)) return i;
       return -1;
     };
-    const shownIndex = lastIndex(this.state.messages, (m) => m.role === "user");
-    const historyIndex = lastIndex(this.history, (m) => m.role === "user" && !isToolMediaMessage(m));
+    const shownIndex = lastIndex(this.state.messages, (m) => m.role === "user" && !m.steering);
+    const historyIndex = lastIndex(this.history, (m) => m.role === "user" && !isToolMediaMessage(m) && !m.steering);
     if (shownIndex === -1 || historyIndex === -1) return false;
 
     const media = this.history[historyIndex]!.media ?? [];
@@ -1313,8 +1332,8 @@ export class AgentSession {
       for (let i = list.length - 1; i >= 0; i--) if (match(list[i]!)) return i;
       return -1;
     };
-    const shownIndex = lastIndex(this.state.messages, (m) => m.role === "user");
-    const historyIndex = lastIndex(this.history, (m) => m.role === "user" && !isToolMediaMessage(m));
+    const shownIndex = lastIndex(this.state.messages, (m) => m.role === "user" && !m.steering);
+    const historyIndex = lastIndex(this.history, (m) => m.role === "user" && !isToolMediaMessage(m) && !m.steering);
     if (historyIndex !== -1) this.history = this.history.slice(0, historyIndex);
     if (shownIndex !== -1) {
       this.activities = this.activities.filter((a) => a.afterMessage <= shownIndex);
@@ -1621,8 +1640,11 @@ export class AgentSession {
         commitInterrupted(isAbort ? "[interrompido pelo usuário]" : `[${errMsg}]`);
       }
     } finally {
-      this.pending?.reject(new Error("operação encerrada"));
-      this.pending = null;
+      const pending = this.pendingQueue.splice(0);
+      for (const entry of pending) {
+        entry.detach?.();
+        entry.reject(new Error("operação encerrada"));
+      }
       this.abort = null;
       if (controller.signal.aborted) this.steering = [];
       this.patch({ question: null, streaming: false, liveText: "" });
@@ -1919,25 +1941,51 @@ export class AgentSession {
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       if (signal?.aborted) return reject(new Error("operação cancelada"));
+      const entry: (typeof this.pendingQueue)[number] = {
+        question,
+        options,
+        shortcuts,
+        resolve: () => {},
+        reject,
+      };
+      const remove = () => {
+        const idx = this.pendingQueue.indexOf(entry);
+        if (idx === -1) return false;
+        this.pendingQueue.splice(idx, 1);
+        return true;
+      };
       const onAbort = () => {
-        this.pending = null;
-        this.patch({ question: null });
+        const wasHead = this.pendingQueue[0] === entry;
+        if (!remove()) return;
+        signal?.removeEventListener("abort", onAbort);
+        if (wasHead) this.showNextQuestion(false);
         reject(new Error("operação cancelada"));
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.pending = {
-        options,
-        shortcuts,
-        resolve: (answer) => {
-          signal?.removeEventListener("abort", onAbort);
-          this.pending = null;
-          this.patch({ question: null, status: "processando..." });
-          resolve(answer);
-        },
-        reject,
+      entry.detach = () => signal?.removeEventListener("abort", onAbort);
+      entry.resolve = (answer) => {
+        const wasHead = this.pendingQueue[0] === entry;
+        remove();
+        signal?.removeEventListener("abort", onAbort);
+        if (wasHead) this.showNextQuestion(true);
+        resolve(answer);
       };
-      this.patch({ question: { question, options, ...(shortcuts ? { shortcuts } : {}) }, status: "aguardando sua resposta..." });
+      this.pendingQueue.push(entry);
+      if (this.pendingQueue.length === 1) this.showNextQuestion(false);
     });
+  }
+
+  /** Shows the question at the head of the queue, or clears it when none is left. */
+  private showNextQuestion(processingWhenEmpty: boolean): void {
+    const next = this.pendingQueue[0];
+    if (next) {
+      this.patch({
+        question: { question: next.question, options: next.options, ...(next.shortcuts ? { shortcuts: next.shortcuts } : {}) },
+        status: "aguardando sua resposta...",
+      });
+    } else {
+      this.patch(processingWhenEmpty ? { question: null, status: "processando..." } : { question: null });
+    }
   }
 
   private flashStatus(status: string): void {

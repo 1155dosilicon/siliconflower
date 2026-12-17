@@ -168,6 +168,8 @@ export interface SummarizeHistoryOptions {
   /** Token budget for the transcript sent to the summarizing call. */
   inputBudget?: number;
   signal?: AbortSignal;
+  /** Usage of the summarizing request, so its tokens can enter the turn budget and costs. */
+  onUsage?: (promptTokens: number, completionTokens: number, cachedTokens?: number) => void;
 }
 
 const SUMMARY_SYSTEM_PROMPT = `Você resume conversas entre um usuário e um agente de programação. Escreva em português do Brasil, de forma técnica e concisa (no máximo ~700 palavras). Não invente nada que não esteja na conversa: o resumo substitui as mensagens antigas no contexto do agente.`;
@@ -203,6 +205,7 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
         reasoning: "none",
         outputLimit: summaryTokens,
         signal,
+        onUsage: opts.onUsage,
       });
       if (!text) {
         void log("warn", "Compactação semântica: o modelo não escreveu resumo; usando a compactação determinística");
@@ -230,6 +233,11 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
       } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
       { signal }
     );
+    if (res.usage) {
+      const prompt = res.usage.prompt_tokens ?? 0;
+      const completion = res.usage.completion_tokens ?? Math.max(0, (res.usage.total_tokens ?? 0) - prompt);
+      opts.onUsage?.(prompt, completion, cachedInputTokens(res.usage));
+    }
     const text = res.choices?.[0]?.message?.content?.trim();
     if (!text) {
       void log("warn", "Compactação semântica: o modelo não escreveu resumo; usando a compactação determinística");
@@ -418,6 +426,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     yield* appendText(`${header}\n\n`);
     const adapter = adapterForConfig(config)!;
     const compressed = compressHistory(pruneMedia(history), historyBudget, { plan });
+    const usages: { promptTokens: number; completionTokens: number; cachedTokens: number }[] = [];
     const summary = await completeViaAdapter(adapter, {
       config,
       model: config.model,
@@ -425,7 +434,21 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       reasoning: "low",
       outputLimit,
       signal,
+      onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
+        budget.addUsage(promptTokens, completionTokens, cachedTokens);
+        usages.push({ promptTokens, completionTokens, cachedTokens });
+      },
     });
+    throwIfAborted(signal);
+    for (const u of usages) {
+      yield {
+        type: "usage",
+        promptTokens: u.promptTokens,
+        completionTokens: u.completionTokens,
+        totalTokens: u.promptTokens + u.completionTokens,
+        cachedTokens: u.cachedTokens,
+      };
+    }
     const text = summary ?? "[Não consegui escrever o resumo.]";
     yield* appendText(text);
     turn.push({ role: "assistant", content: `${header}\n\n${text}` });
@@ -488,17 +511,16 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         const chunks = withIdleTimeout(stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>, signal, () => controller.abort());
         for await (const chunk of chunks) {
           if (chunk.usage) {
-            budget.addUsage(
-              chunk.usage.prompt_tokens ?? 0,
-              chunk.usage.completion_tokens ?? Math.max(0, (chunk.usage.total_tokens ?? 0) - (chunk.usage.prompt_tokens ?? 0)),
-              cachedInputTokens(chunk.usage)
-            );
+            const prompt = chunk.usage.prompt_tokens ?? 0;
+            const completion = chunk.usage.completion_tokens ?? Math.max(0, (chunk.usage.total_tokens ?? 0) - prompt);
+            const cached = cachedInputTokens(chunk.usage);
+            budget.addUsage(prompt, completion, cached);
             yield {
               type: "usage",
               totalTokens: chunk.usage.total_tokens,
               promptTokens: chunk.usage.prompt_tokens,
               completionTokens: chunk.usage.completion_tokens,
-              cachedTokens: cachedInputTokens(chunk.usage),
+              cachedTokens: cached,
             };
           }
           const delta = chunk.choices?.[0]?.delta as { content?: string | null; reasoning_content?: string; reasoning?: string } | undefined;
@@ -550,7 +572,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       for (const raw of takeSteering()) {
         const text = raw.trim();
         if (!text) continue;
-        const steerMsg: ChatMessage = { role: "user", content: text };
+        const steerMsg: ChatMessage = { role: "user", content: text, steering: true };
         history.push(steerMsg);
         turn.push(steerMsg);
         void log("info", `LLM step ${step}: ajuste do usuario injetado no turno: ${text.slice(0, 120)}`);
@@ -566,14 +588,28 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     ) {
       const split = splitHistoryForCompaction(history, historyBudget);
       if (split) {
+        const compactionUsages: { promptTokens: number; completionTokens: number; cachedTokens: number }[] = [];
         const summary = await summarizeHistory({
           config,
           messages: split.oldMessages,
           plan,
           inputBudget: Math.min(historyBudget, 60_000),
           signal,
+          onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
+            budget.addUsage(promptTokens, completionTokens, cachedTokens);
+            compactionUsages.push({ promptTokens, completionTokens, cachedTokens });
+          },
         });
         throwIfAborted(signal);
+        for (const u of compactionUsages) {
+          yield {
+            type: "usage",
+            promptTokens: u.promptTokens,
+            completionTokens: u.completionTokens,
+            totalTokens: u.promptTokens + u.completionTokens,
+            cachedTokens: u.cachedTokens,
+          };
+        }
         if (summary) {
           history.splice(0, split.cutIndex, buildSummaryMessage(summary, split.oldMessages.length, plan));
           semanticCompacted = true;
@@ -792,12 +828,14 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
             gotUsage = true;
             const prompt = chunk.usage.prompt_tokens ?? 0;
             const completion = chunk.usage.completion_tokens ?? Math.max(0, (chunk.usage.total_tokens ?? 0) - prompt);
-            budget.addUsage(prompt, completion, cachedInputTokens(chunk.usage));
+            const cached = cachedInputTokens(chunk.usage);
+            budget.addUsage(prompt, completion, cached);
             yield {
               type: "usage",
               totalTokens: chunk.usage.total_tokens,
               promptTokens: chunk.usage.prompt_tokens,
               completionTokens: chunk.usage.completion_tokens,
+              cachedTokens: cached,
             };
           }
           const choice = chunk.choices?.[0];
@@ -860,7 +898,16 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       // A provider without usage in the stream still spends tokens: estimate them.
       if (!gotUsage) {
         const written = content.length + thinking.length + [...argBuffers.values()].reduce((n, b) => n + b.args.length, 0);
-        budget.addUsage(estimateTokens(JSON.stringify(working)), Math.ceil(written / 3.5));
+        const prompt = estimateTokens(JSON.stringify(working));
+        const completion = Math.ceil(written / 3.5);
+        budget.addUsage(prompt, completion);
+        yield {
+          type: "usage",
+          totalTokens: prompt + completion,
+          promptTokens: prompt,
+          completionTokens: completion,
+          cachedTokens: 0,
+        };
       }
 
       // Only thinking, cut at the output limit: there is no answer to continue, and "continue"
@@ -901,6 +948,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
             priorThinking: stepPriorThinking,
             onUsage: (promptTokens, completionTokens, cachedTokens) => budget.addUsage(promptTokens, completionTokens, cachedTokens),
           });
+          throwIfAborted(signal);
           content = result.content;
           thinking = result.thinking;
           pendingCalls.push(...result.toolCalls);
@@ -943,7 +991,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
             history.push(said);
           }
           for (const text of pendingSteer) {
-            const steerMsg: ChatMessage = { role: "user", content: text };
+            const steerMsg: ChatMessage = { role: "user", content: text, steering: true };
             history.push(steerMsg);
             turn.push(steerMsg);
             void log("info", `LLM step ${step}: ajuste do usuario injetado no turno: ${text.slice(0, 120)}`);

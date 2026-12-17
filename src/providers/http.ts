@@ -83,9 +83,8 @@ export async function* readSSE(
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   const resetIdle = () => {
-    if (!onIdle) return;
     if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => { timedOut = true; onIdle(); void reader.cancel().catch(() => {}); }, STREAM_IDLE_TIMEOUT_MS);
+    idleTimer = setTimeout(() => { timedOut = true; onIdle?.(); void reader.cancel().catch(() => {}); }, STREAM_IDLE_TIMEOUT_MS);
   };
   const onAbort = () => { void reader.cancel().catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -104,6 +103,7 @@ export async function* readSSE(
         if (line.startsWith("data:")) yield line.slice(5).trimStart();
       }
     }
+    if (signal?.aborted) throw new DOMException("Abortado", "AbortError");
     if (timedOut) throw new Error(`A API parou de enviar dados por ${Math.round(STREAM_IDLE_TIMEOUT_MS / 1000)}s no meio da resposta (stream travado).`);
     if (buffer.startsWith("data:")) yield buffer.slice(5).trimStart();
   } finally {
