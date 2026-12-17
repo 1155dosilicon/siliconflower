@@ -22,6 +22,7 @@
 | 8 | ✅ mergeada na `main` | `feat/fase-8` (apagada) | #39 |
 | 9 | ✅ mergeada na `main` | `fix/fase-9-auditoria` (apagada) | #41 |
 | 10 | ✅ mergeada na `main` | `fix/fase-10-seguranca` (apagada) | #42 |
+| 11 | 🚧 em andamento | `fix/fase-11-provedores-ferramentas` | — |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 

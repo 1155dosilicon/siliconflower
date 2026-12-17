@@ -1,4 +1,4 @@
-import { readFile, writeFile, readdir, stat, rename, rm, access, realpath } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat, rename, rm, access, realpath, cp, lstat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolve, isAbsolute, dirname, basename, parse, relative } from "node:path";
@@ -143,6 +143,43 @@ function isDangerousDeleteTarget(path: string, cwd: string = process.cwd()): boo
     const rel = relative(target, protectedDir);
     return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
   });
+}
+
+/**
+ * Moves a file or directory. `rename` fails with EXDEV between filesystems (e.g. /tmp and
+ * /home on different disks); in that case copy recursively and then remove the source.
+ */
+async function movePath(src: string, dst: string): Promise<void> {
+  try {
+    await rename(src, dst);
+    return;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+  }
+  const [srcInfo, dstInfo] = await Promise.all([lstat(src), lstat(dst).catch(() => null)]);
+  let cleanDestinationOnError = !dstInfo;
+  if (dstInfo) {
+    if (srcInfo.isDirectory()) {
+      if (!dstInfo.isDirectory()) {
+        throw Object.assign(new Error(`destino não é um diretório: ${dst}`), { code: "ENOTDIR" });
+      }
+      const existing = await readdir(dst);
+      if (existing.length > 0) {
+        throw Object.assign(new Error(`destino não está vazio: ${dst}`), { code: "ENOTEMPTY" });
+      }
+      await rm(dst, { recursive: true, force: true });
+      cleanDestinationOnError = true;
+    } else if (dstInfo.isDirectory()) {
+      throw Object.assign(new Error(`destino é um diretório: ${dst}`), { code: "EISDIR" });
+    }
+  }
+  try {
+    await cp(src, dst, { recursive: true, force: true, verbatimSymlinks: true, preserveTimestamps: true });
+  } catch (e) {
+    if (cleanDestinationOnError) await rm(dst, { recursive: true, force: true }).catch(() => {});
+    throw e;
+  }
+  await rm(src, { recursive: true, force: true });
 }
 
 // Below the general cut of tool outputs (context.ts): a page of whole lines and where to go
@@ -912,7 +949,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (await isPathBlockedSafe(src) || await isPathBlockedSafe(dst)) return { result: `Acesso bloqueado`, isError: true };
       try {
         await ensureDir(dirname(dst));
-        await rename(src, dst);
+        await movePath(src, dst);
         await log("info", `move_path: ${src} -> ${dst}`);
         return { result: `Movido: ${src} -> ${dst}`, isError: false };
       } catch (e) {

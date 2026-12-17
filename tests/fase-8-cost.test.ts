@@ -32,7 +32,7 @@ describe("Fase 8 — /cost com preços configuráveis", () => {
     expect(parsePrices({})).toBeUndefined();
   });
 
-  test("casamento por prefixo: exato > catálogo > prefixo, e o mais específico vence", () => {
+  test("casamento por prefixo: exato > prefixo do nome > catálogo, e o mais específico vence", () => {
     // Exact key wins over the shorter prefix.
     expect(resolveModelPrice(PRICES, "meu-modelo")?.key).toBe("meu-modelo");
     // Unknown model matches by prefix.
@@ -40,8 +40,9 @@ describe("Fase 8 — /cost com preços configuráveis", () => {
     expect(resolveModelPrice({ meu: { input: 100 } }, "meu-outro")?.key).toBe("meu");
     // Gateway prefix (provider/model) matches the prefix key.
     expect(resolveModelPrice({ "deepseek-v4": { input: 1 } }, "deepseek-ai/DeepSeek-V4-Pro")?.key).toBe("deepseek-v4");
-    // Catalog id matches a model the catalog knows.
-    expect(resolveModelPrice({ "claude-opus-4": { input: 3 } }, "claude-sonnet-4-20250514")?.key).toBe("claude-opus-4");
+    // A prefix of the model name wins over a catalog id; opus/sonnet are distinct entries.
+    expect(resolveModelPrice({ "claude-sonnet-4": { input: 3 } }, "claude-sonnet-4-20250514")?.key).toBe("claude-sonnet-4");
+    expect(resolveModelPrice({ "claude-opus-4": { input: 3 } }, "claude-sonnet-4-20250514")).toBeUndefined();
     expect(resolveModelPrice(PRICES, "desconhecido-sem-preco")).toBeUndefined();
     expect(resolveModelPrice(undefined, "meu-modelo")).toBeUndefined();
   });

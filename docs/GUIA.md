@@ -212,7 +212,7 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 }
 ```
 
-- O casamento usa o nome exato, o id do catálogo (`modelSpec`, como `claude-opus-4`) ou um prefixo do nome (`deepseek-ai/...` casa com `deepseek-v4`); em empate vence a chave mais específica (mais longa). Sem `cacheHit`, os tokens do cache são cobrados pelo preço de entrada; sem `currency`, considera-se `USD`.
+- O casamento usa o nome exato, depois um prefixo do nome (`deepseek-ai/...` casa com `deepseek`, `claude-sonnet-4` casa com `claude-sonnet-4-5`) e, por último, o id do catálogo (`modelSpec`); em empate vence a chave mais específica (mais longa). O prefixo do nome vence o id do catálogo para um id genérico não cobrar de um modelo o preço de outro. Sem `cacheHit`, os tokens do cache são cobrados pelo preço de entrada; sem `currency`, considera-se `USD`.
 - `/cost` mostra os tokens de entrada, cache e saída e o custo do turno e da sessão em moeda; se o modelo atual não tiver preço, mostra os tokens e um exemplo de configuração. Nada é consultado na rede: você é a fonte dos preços.
 - `run --json` ganha `turnCostMoney`, `sessionCost` e `currency` quando há preço, mantendo `turnTokens`/`turnCost`/`cachedTokens` como estão.
 

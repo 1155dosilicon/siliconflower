@@ -53,8 +53,10 @@ export function parsePrices(value: unknown): PriceTable | undefined {
 
 /**
  * The price for a model: the most specific (longest) key that matches. A key matches the exact
- * model name, the catalog id of the model (`modelSpec`, e.g. `claude-opus-4`) or a prefix of
- * the model name (`deepseek-ai/...` matches `deepseek`). Unknown models still match by prefix.
+ * model name, a prefix of the model name (`claude-sonnet-4` for `claude-sonnet-4-5`,
+ * `deepseek` for `deepseek-ai/...`) or, as a fallback, the catalog id of the model
+ * (`modelSpec`, e.g. `claude-opus-4`). The model name prefix wins over the catalog id: a
+ * generic catalog id must never charge a cheaper model the price of another one.
  */
 export function resolveModelPrice(
   prices: PriceTable | undefined,
@@ -70,8 +72,8 @@ export function resolveModelPrice(
     if (!key) continue;
     let tier = -1;
     if (name === key) tier = 3;
-    else if (specId && specId === key) tier = 2;
-    else if (name.startsWith(key) || name.includes(`/${key}`)) tier = 1;
+    else if (name.startsWith(key) || name.includes(`/${key}`)) tier = 2;
+    else if (specId && specId === key) tier = 1;
     else if (name.includes(key)) tier = 0;
     if (tier < 0) continue;
     if (!best || tier > best.tier || (tier === best.tier && key.length > best.key.length)) {

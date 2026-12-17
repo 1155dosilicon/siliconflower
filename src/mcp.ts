@@ -326,6 +326,8 @@ export class McpManager {
   /** Bumped on every state change; memoizes lazy selection for the hot path (estimateTokens). */
   private revision = 0;
   private toolCache: { revision: number; lazy: boolean; offered: McpTool[]; deferred: McpTool[] } | undefined;
+  /** One reconnect attempt in flight per server: concurrent callers share it instead of racing. */
+  private reconnects = new Map<string, Promise<ConnectedServer>>();
 
   constructor(cwd: string = process.cwd()) {
     this.cwd = resolve(cwd);
@@ -754,24 +756,43 @@ export class McpManager {
   }
 
   /**
+   * Runs one reconnect attempt per server name. Concurrent callers (parallel tool calls,
+   * `/mcp reconnect`, resource/prompt reads) share the same promise: only one `connect()`
+   * runs, so the previous client/process is closed once and no fresh connection is leaked
+   * when the last `servers.set()` wins. The entry is removed when the attempt settles, so a
+   * failed reconnect is retried by the next call.
+   */
+  private dedupeReconnect(name: string, attempt: () => Promise<ConnectedServer>): Promise<ConnectedServer> {
+    const inFlight = this.reconnects.get(name);
+    if (inFlight) return inFlight;
+    const promise = attempt().finally(() => {
+      if (this.reconnects.get(name) === promise) this.reconnects.delete(name);
+    });
+    this.reconnects.set(name, promise);
+    return promise;
+  }
+
+  /**
    * A server that died is started again before the next call. The call itself is never
    * repeated: it may have had an effect before the connection dropped.
    */
-  private async reconnect(server: ConnectedServer): Promise<ConnectedServer> {
-    await log("info", `[MCP] reconectando "${server.name}"`);
-    await server.transport.close().catch(() => {});
-    const previousTools = server.tools;
-    const previousInstructions = server.instructions;
-    const previousResources = server.resources;
-    const previousPrompts = server.prompts;
-    await this.connect(server.name, server.config);
-    const fresh = this.servers.get(server.name)!;
-    // The schemas the model already has stay valid even if the list could not be read again.
-    if (!fresh.tools.length) fresh.tools = previousTools;
-    if (!fresh.instructions && previousInstructions) fresh.instructions = previousInstructions;
-    if (!fresh.resources.length) fresh.resources = previousResources;
-    if (!fresh.prompts.length) fresh.prompts = previousPrompts;
-    return fresh;
+  private reconnect(server: ConnectedServer): Promise<ConnectedServer> {
+    return this.dedupeReconnect(server.name, async () => {
+      await log("info", `[MCP] reconectando "${server.name}"`);
+      await server.transport.close().catch(() => {});
+      const previousTools = server.tools;
+      const previousInstructions = server.instructions;
+      const previousResources = server.resources;
+      const previousPrompts = server.prompts;
+      await this.connect(server.name, server.config);
+      const fresh = this.servers.get(server.name)!;
+      // The schemas the model already has stay valid even if the list could not be read again.
+      if (!fresh.tools.length) fresh.tools = previousTools;
+      if (!fresh.instructions && previousInstructions) fresh.instructions = previousInstructions;
+      if (!fresh.resources.length) fresh.resources = previousResources;
+      if (!fresh.prompts.length) fresh.prompts = previousPrompts;
+      return fresh;
+    });
   }
 
   /** `/mcp reconnect <servidor>`: closes and connects again, refreshing tools/resources/prompts. */
@@ -794,7 +815,10 @@ export class McpManager {
     if (cfg.enabled === false) this.configs.set(name, { ...cfg, enabled: true });
     this.disabledServers.delete(name);
     try {
-      await this.connect(name, this.configs.get(name)!);
+      await this.dedupeReconnect(name, async () => {
+        await this.connect(name, this.configs.get(name)!);
+        return this.servers.get(name)!;
+      });
       this.failures = this.failures.filter((f) => f.server !== name);
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);

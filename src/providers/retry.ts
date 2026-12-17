@@ -1,6 +1,4 @@
 import type { StreamEvent } from "../types.js";
-import { estimateTokens } from "../context.js";
-import { hasMediaData, rejectMedia } from "../services/media.js";
 import { log } from "../logger.js";
 import {
   ContextOverflowError,
@@ -108,6 +106,9 @@ export async function* runProviderStep(
       const result = next.value;
       if (!gotUsage) {
         // A provider without usage in the stream still spends tokens: estimate them.
+        // Imported here (not at module load) so an adapter never pulls context -> media ->
+        // providers/index into the import cycle at startup (see B04).
+        const { estimateTokens } = await import("../context.js");
         const prompt = estimateTokens(req.system ?? req.config.system ?? "") + estimateTokens(JSON.stringify(req.messages));
         const written = content.length + thinking.length + result.toolCalls.reduce((n, c) => n + c.name.length + c.args.length, 0);
         const completion = Math.ceil(written / 3.5);
@@ -135,18 +136,24 @@ export async function* runProviderStep(
         if (req.signal?.aborted) throw err;
         continue;
       }
-      if (isPayloadRejection(err) && hasMediaData(req.messages) && mediaRetries < 2) {
-        mediaRetries++;
-        void log("warn", `Provedor recusou um pedido com mídia; repetindo sem ela: ${describeApiError(err)}`);
-        rejectMedia(req.messages);
-        yield { type: "retry", message: "⚠️ o provedor recusou o anexo; repetindo sem o arquivo..." };
-        continue;
-      }
-      if (isOutputLimitRejection(err) && outputRetries < 1 && state.outputLimit > FALLBACK_OUTPUT_TOKENS) {
+      // Before blaming the media: a 400 for the output ceiling is not a refusal of the file.
+      const outputLimitRejection = isOutputLimitRejection(err);
+      if (outputLimitRejection && outputRetries < 1 && state.outputLimit > FALLBACK_OUTPUT_TOKENS) {
         outputRetries++;
         state.outputLimit = FALLBACK_OUTPUT_TOKENS;
         void log("warn", `Provedor recusou o limite de saída; repetindo com ${state.outputLimit}: ${describeApiError(err)}`);
         continue;
+      }
+      if (!outputLimitRejection && isPayloadRejection(err) && mediaRetries < 2) {
+        // Same reason as estimateTokens: media imports providers/index (B04).
+        const { hasMediaData, rejectMedia } = await import("../services/media.js");
+        if (hasMediaData(req.messages)) {
+          mediaRetries++;
+          void log("warn", `Provedor recusou um pedido com mídia; repetindo sem ela: ${describeApiError(err)}`);
+          rejectMedia(req.messages);
+          yield { type: "retry", message: "⚠️ o provedor recusou o anexo; repetindo sem o arquivo..." };
+          continue;
+        }
       }
       if (isTransientFailure(err) && transientRetries < TRANSIENT_RETRIES) {
         transientRetries++;

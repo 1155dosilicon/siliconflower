@@ -82,6 +82,7 @@ export async function* readSSE(
   const reader = body.getReader();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let finished = false;
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => { timedOut = true; onIdle?.(); void reader.cancel().catch(() => {}); }, STREAM_IDLE_TIMEOUT_MS);
@@ -93,7 +94,10 @@ export async function* readSSE(
     for (;;) {
       if (signal?.aborted) throw new DOMException("Abortado", "AbortError");
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        finished = true;
+        break;
+      }
       resetIdle();
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
       let idx: number;
@@ -109,6 +113,11 @@ export async function* readSSE(
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
     signal?.removeEventListener("abort", onAbort);
+    // Leaving early (consumer break/throw, abort, idle timeout): close the body too, otherwise
+    // the HTTP connection stays open until the provider decides to finish the stream.
+    if (!finished) {
+      try { await reader.cancel(); } catch { /* stream already errored or closed */ }
+    }
     try { reader.releaseLock(); } catch { /* already released */ }
   }
 }

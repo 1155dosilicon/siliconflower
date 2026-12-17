@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, rm, writeFile, symlink, rmdir } from "node:fs/promises";
+import { chmod, lstat, mkdir, rm, writeFile, symlink, rmdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { withoutSecrets } from "../shell.js";
@@ -146,22 +146,38 @@ export class SnapshotManager {
     if (diff.code !== 0) throw new Error(`git diff falhou: ${diff.stderr.trim()}`);
     const restored: string[] = [];
     const deleted: string[] = [];
-    for (const entry of parseNameStatus(diff.stdout)) {
+    const entries = parseNameStatus(diff.stdout);
+    const insideRoot = (abs: string): boolean => abs !== root && abs.startsWith(`${root}${sep}`);
+    const removePath = async (abs: string): Promise<void> => {
+      // recursive: a path that was a file when the snapshot was taken may be a directory now.
+      await rm(abs, { recursive: true, force: true }).catch(() => {});
+    };
+
+    // Remove paths added after the snapshot first. When a snapshot file became a directory, Git
+    // reports the file as D and its children as A; clearing the children (and the now-empty
+    // directory) before restoring the file avoids EISDIR and leaves no partial state behind.
+    for (const entry of entries) {
+      if (entry.status !== "A") continue;
       const abs = resolve(root, entry.path);
-      if (abs !== root && !abs.startsWith(`${root}${sep}`)) continue;
-      if (entry.status === "A") {
-        await rm(abs, { force: true }).catch(() => {});
-        await removeEmptyParents(dirname(abs), root);
-        deleted.push(entry.path);
-        continue;
-      }
+      if (!insideRoot(abs)) continue;
+      await removePath(abs);
+      await removeEmptyParents(dirname(abs), root);
+      deleted.push(entry.path);
+    }
+
+    for (const entry of entries) {
+      if (entry.status === "A") continue;
+      const abs = resolve(root, entry.path);
+      if (!insideRoot(abs)) continue;
       const modeRes = await runGit(["ls-tree", "-z", snapshot.tree, "--", entry.path], { cwd: root });
       const line = modeRes.stdout.toString("utf8").split("\0")[0] ?? "";
       const mode = line.split(" ")[0] ?? "100644";
       const blob = await runGit(["cat-file", "blob", `${snapshot.tree}:${entry.path}`], { cwd: root });
       if (blob.code !== 0) continue;
-      await mkdir(dirname(abs), { recursive: true });
-      await rm(abs, { force: true }).catch(() => {});
+      // Rebuild parent directories; a parent path may currently be a file (a snapshot directory
+      // replaced by a file), so clear non-directory ancestors before mkdir.
+      await ensureParentDirs(abs, root);
+      await removePath(abs);
       if (mode === "120000") {
         await symlink(blob.stdout.toString("utf8"), abs);
       } else {
@@ -192,6 +208,25 @@ async function removeEmptyParents(dir: string, stopAt: string): Promise<void> {
     }
     current = dirname(current);
   }
+}
+
+/** Creates the parent chain of `file`, replacing any non-directory ancestor inside `stopAt`. */
+async function ensureParentDirs(file: string, stopAt: string): Promise<void> {
+  const chain: string[] = [];
+  let current = dirname(file);
+  while (current.startsWith(`${stopAt}${sep}`) && current !== stopAt) {
+    chain.push(current);
+    current = dirname(current);
+  }
+  for (const ancestor of chain.reverse()) {
+    try {
+      const info = await lstat(ancestor);
+      if (!info.isDirectory()) await rm(ancestor, { recursive: true, force: true });
+    } catch {
+      /* missing: mkdir creates it below */
+    }
+  }
+  await mkdir(dirname(file), { recursive: true });
 }
 
 /** Reads a snapshot blob as text (for tests and artifacts that show the captured content). */

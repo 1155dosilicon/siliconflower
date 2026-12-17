@@ -116,6 +116,9 @@ export function buildAnthropicRequest(req: ProviderStepRequest, state: RetryStat
 }
 
 function stopReasonToFinish(reason: string | null | undefined, hasTools: boolean): string | null {
+  // Truncated output can cut a tool_use JSON in half: the step hit the output limit, not a
+  // completed tool call.
+  if (reason === "max_tokens") return "length";
   if (hasTools) return "tool_calls";
   switch (reason) {
     case "end_turn":
@@ -124,8 +127,6 @@ function stopReasonToFinish(reason: string | null | undefined, hasTools: boolean
       return "stop";
     case "tool_use":
       return "tool_calls";
-    case "max_tokens":
-      return "length";
     default:
       return reason ?? null;
   }

@@ -31,6 +31,21 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Fase 10 (B11) — arquivos temporários únicos**: config, conversas e `.mcp.json` usam sufixo aleatório por escrita, evitando colisão entre instâncias (`src/config.ts`, `src/services/conversations.ts`, `src/mcp-project.ts`, `tests/fase-10-dados.test.ts`).
 - **Fase 10 (B12) — `/proc` bloqueado nas ferramentas de arquivo**: leituras de ambiente e memória de processos (`/proc/*/environ`, `/proc/*/mem`, `/proc/*/cmdline`) são barradas por `isPathBlocked` (`src/fs-util.ts`, `tests/fase-10-dados.test.ts`).
 - **Fase 10 (B13) — diagnósticos isolados por sessão**: o conjunto de diagnósticos já vistos deixa de ser global e passa a viver no contexto da sessão, com poda, evitando vazamento entre sessões/workspaces (`src/services/diagnostics.ts`, `src/session.ts`, `src/session-context.ts`, `src/tools.ts`, `tests/fase-10-web-cli.test.ts`).
+- **Fase 11 (M09) — retry não descarta mídia antes de ajustar limite de saída**: `isOutputLimitRejection` é checado antes do branch de payload com mídia, mantendo anexos em um 400 de `max_tokens` grande (`src/providers/retry.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (M10) — estouro de contexto do Gemini**: `isContextOverflow` reconhece o texto de `input token count ... exceeds the maximum number of tokens allowed` e dispara compactação/retry (`src/providers/errors.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (M11) — preço correto por prefixo do modelo**: `resolveModelPrice` prioriza o prefixo do nome do modelo sobre `specId` genérico do catálogo, evitando `claude-sonnet-4`/`gpt-4o-mini` casarem com preços de outro modelo (`src/cost.ts`, `src/providers/catalog.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (M12/B15) — LSP sem cliente duplicado e close seguro**: `LspManager.getClient` registra a promise antes de `await` (deduplicando spawns concorrentes) e `LspClient.close` considera `signalCode` (`src/services/lsp.ts`, `tests/fase-11-ferramentas.test.ts`).
+- **Fase 11 (M14) — `provider-check` nos provedores nativos**: o teste de conexão usa o provider resolvido (`anthropic-messages`, `google-gemini`, `openai-responses`) em vez de sempre `/chat/completions` + Bearer (`src/provider-check.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (M19) — `restore` de snapshot com mudança de tipo**: o restore trata arquivo que virou diretório (removendo recursivamente) sem abortar com `EISDIR` (`src/services/snapshot.ts`, `tests/fase-11-ferramentas.test.ts`).
+- **Fase 11 (M20) — `move_path` entre filesystems**: em `EXDEV`, copia recursivamente e remove a origem em vez de falhar (`src/tools.ts`, `tests/fase-11-ferramentas.test.ts`).
+- **Fase 11 (B01) — `readSSE` cancela o reader ao sair cedo**: o `finally` não deixa a conexão aberta quando o stream termina antes (`src/providers/http.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (B02) — Anthropic `max_tokens` com tool_use truncada**: `stop_reason=max_tokens` não é mais mapeado para `tool_calls` (`src/providers/anthropic.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (B03) — `content_filter` no OpenAI Responses**: `content_filter` deixa de ser mapeado como `length` (`src/providers/openai-responses.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (B04) — ciclo de import dos adapters**: a resolução dos adapters foi desacoplada para importar diretamente um adapter não lançar `ReferenceError` (`src/providers/index.ts` e adapters, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (B05) — tokens de raciocínio do Gemini**: `completionTokens` inclui `thoughtsTokenCount` (`src/providers/gemini.ts`, `tests/fase-11-provedores.test.ts`).
+- **Fase 11 (B07) — `reconnect` concorrente do MCP**: reconexões simultâneas do mesmo servidor compartilham a mesma tentativa e não vazam clientes/processos (`src/mcp.ts`, `tests/fase-11-mcp-diag.test.ts`).
+- **Fase 11 (B14) — abort do `rg` registrado cedo**: o listener de abort do `grep_content` é instalado antes da checagem para abort no intervalo interromper o processo (`src/grep.ts`, `tests/fase-11-ferramentas.test.ts`).
+- **Fase 11 (B16) — diagnósticos MCP em extensões sem idioma**: extensões sem entrada em `languageForFile` também consultam `lsp_diagnostics` de um MCP conectado (`src/services/diagnostics.ts`, `tests/fase-11-mcp-diag.test.ts`).
 
 ## [0.21.0] - 2026-12-16
 
