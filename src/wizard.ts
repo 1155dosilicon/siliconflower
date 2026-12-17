@@ -112,7 +112,10 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
 
   const finalKey = (apiKey || (existing?.apiKey ?? "")).trim();
 
+  // Start from the stored file so fields the wizard does not edit (provider, modelProfiles,
+  // permissions, bypassPermissions, askAfter*, tokenWeights, prices...) are preserved.
   const config: AppConfig = {
+    ...(existing ?? {}),
     baseURL: baseURL.trim(),
     apiKey: finalKey.trim(),
     model: model.trim(),

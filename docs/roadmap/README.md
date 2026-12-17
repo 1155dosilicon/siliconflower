@@ -20,6 +20,7 @@
 | 6 | ✅ mergeada na `main` | `feat/cli-fase-6` (apagada) | #8 |
 | 7 | ✅ mergeada na `main` | `feat/fase-7-*` (apagadas) | #12, #13, #14, #15 |
 | 8 | ✅ mergeada na `main` | `feat/fase-8` (apagada) | #39 |
+| 9 | 🔶 implementada na branch `fix/fase-9-auditoria` (PR aberto) | `fix/fase-9-auditoria` | #41 |
 
 Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fase-0-*.md`, `fase-1-*.md` e `diagnostico-v0.18.1.md` são históricos (descrevem o código da época, com desktop e Windows).
 
@@ -36,6 +37,7 @@ Atualize esta tabela no mesmo PR que muda o estado de uma fase. Os arquivos `fas
 | **Fase 6** | **Acabamento CLI nível OpenCode / Claude Code** | Autocomplete `@arquivo` e `/comandos`, diff colorido side/unified, streaming de `execute_command` e `notifications/progress`, troca de modelo/MCP em runtime, agentes customizáveis (`~/.siliconflower/agents/*.md`) | — |
 | **Fase 7** | **Distribuição, Confiança e Controle do Usuário** | `siliconflower upgrade` com checksum, aviso de nova versão, testes e2e da CLI em PTY com provedor falso, `/permissions`/`/hooks` e `/tasks` na CLI | [fase-7-distribuicao-controle.md](./fase-7-distribuicao-controle.md) |
 | **Fase 8** | **Paridade MCP, Mídia Nativa e Extensibilidade** | Cliente MCP completo (`elicitation`, `sampling`, `completion`, `logging`), PDF e áudio/vídeo nos adaptadores nativos, agentes customizados como subagentes, comandos `/` customizados, hooks de ciclo de vida e `/cost` em dinheiro | [fase-8-paridade-extensibilidade.md](./fase-8-paridade-extensibilidade.md) |
+| **Fase 9** | **Núcleo, turno, custo e integridade de dados (auditoria 0.21.0)** | Corrige 12 achados da auditoria: config preservado, abort/timeout nos adapters, `cachedTokens`/usage estimado/custo da compactação, fila de perguntas, `tool_result` por id, `mcpServers` malformado, `TurnBudget.extend`, `compressHistory` e steering | [auditoria-bugs-0.21.0.md](./auditoria-bugs-0.21.0.md) |
 
 ---
 

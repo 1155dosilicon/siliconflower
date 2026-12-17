@@ -470,14 +470,20 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // Discarding costs a few tokens for the note that says so: count it from the first drop,
   // but never drop anything to make room for a note that would not exist otherwise.
   const noteSize = estimateMessagesTokens([compactionNote(messages.length, opts.plan)]);
+  let noted = false;
   while (total > maxTokens && result.length > 1) {
-    total -= estimateMessagesTokens([result.shift()!]);
+    const first = result.shift()!;
+    total -= estimateMessagesTokens([first]);
     dropped++;
-    while (result.length > 1 && result[0]!.role === "tool") {
+    // The tool results of the dropped assistant (or any leading orphan result) go with it.
+    while (result.length && result[0]!.role === "tool") {
       total -= estimateMessagesTokens([result.shift()!]);
       dropped++;
     }
-    total += dropped === 1 ? noteSize : 0;
+    if (!noted) {
+      total += noteSize;
+      noted = true;
+    }
   }
 
   // Discarding is not silent: the model has to know what it lost to go and look again.
@@ -488,8 +494,13 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
     const last = result[result.length - 1]!;
     last.reasoning = undefined;
     last.toolCalls = undefined;
-    const charBudget = Math.max(0, Math.floor(maxTokens * CHARS_PER_TOKEN));
+    let charBudget = Math.max(0, Math.floor(maxTokens * CHARS_PER_TOKEN));
     last.content = last.content.slice(0, charBudget);
+    // Accented text costs more per character: shrink until the estimate itself fits.
+    while (charBudget > 0 && estimateTokens(last.content) > maxTokens) {
+      charBudget = Math.floor(charBudget * 0.8);
+      last.content = last.content.slice(0, charBudget);
+    }
   }
 
   return result;

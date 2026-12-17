@@ -52,9 +52,12 @@ export function adapterForConfig(config: Pick<AppConfig, "baseURL" | "model" | "
 export async function completeViaAdapter(adapter: ProviderAdapter, req: Omit<ProviderStepRequest, "tools">): Promise<string | undefined> {
   let text = "";
   try {
-    const gen = adapter.streamStep({ ...req, tools: [] });
+    // Do not forward onUsage to the adapter: the usage events are counted here, once.
+    const { onUsage, ...adapterReq } = req;
+    const gen = adapter.streamStep({ ...adapterReq, tools: [] });
     for await (const ev of gen) {
       if (ev.type === "text") text += ev.text;
+      else if (ev.type === "usage") onUsage?.(ev.promptTokens ?? 0, ev.completionTokens ?? 0, ev.cachedTokens ?? 0);
       else if (ev.type === "error") return undefined;
     }
     return text.trim() || undefined;

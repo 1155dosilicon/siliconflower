@@ -129,10 +129,16 @@ const SECRET_ENV_NAME = /key|token|secret|pass|auth|cookie|credential/i;
 export function configSecrets(config: AppConfig): string[] {
   const out = [config.apiKey];
   for (const server of Object.values(config.mcpServers ?? {})) {
-    for (const [name, value] of Object.entries(server.env ?? {})) if (SECRET_ENV_NAME.test(name)) out.push(value);
-    for (const value of Object.values(server.headers ?? {})) out.push(value);
-    if (server.oauth?.accessToken) out.push(server.oauth.accessToken);
-    if (server.oauth?.clientSecret) out.push(server.oauth.clientSecret);
+    if (!server || typeof server !== "object" || Array.isArray(server)) continue;
+    const env = server.env && typeof server.env === "object" && !Array.isArray(server.env) ? server.env : {};
+    for (const [name, value] of Object.entries(env)) {
+      if (SECRET_ENV_NAME.test(name) && typeof value === "string") out.push(value);
+    }
+    const headers = server.headers && typeof server.headers === "object" && !Array.isArray(server.headers) ? server.headers : {};
+    for (const value of Object.values(headers)) if (typeof value === "string") out.push(value);
+    const oauth = server.oauth && typeof server.oauth === "object" ? server.oauth : undefined;
+    if (oauth && typeof oauth.accessToken === "string") out.push(oauth.accessToken);
+    if (oauth && typeof oauth.clientSecret === "string") out.push(oauth.clientSecret);
   }
   return out;
 }
@@ -302,6 +308,15 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
     }
   }
 
+  // Drop malformed MCP entries (null, arrays, scalars) so a bad config.json never breaks a turn.
+  const rawMcp = data.mcpServers && typeof data.mcpServers === "object" && !Array.isArray(data.mcpServers)
+    ? (data.mcpServers as Record<string, unknown>)
+    : {};
+  const mcpServers: Record<string, McpServerConfig> = {};
+  for (const [name, server] of Object.entries(rawMcp)) {
+    if (server && typeof server === "object" && !Array.isArray(server)) mcpServers[name] = server as McpServerConfig;
+  }
+
   // A legacy "provider" key may still sit in config.json; it is dropped on the next save.
   return {
     baseURL,
@@ -327,9 +342,7 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
       ? { askAfterMinutes: askAfterMinutes(data.askAfterMinutes) }
       : {}),
     ...(data.tokenWeights !== undefined ? { tokenWeights: tokenWeights(data.tokenWeights) } : {}),
-    mcpServers: (data.mcpServers && typeof data.mcpServers === "object" && !Array.isArray(data.mcpServers)
-      ? data.mcpServers
-      : {}) as Record<string, McpServerConfig>,
+    mcpServers,
     hooks: stringValues(data.hooks),
     ...(prices ? { prices } : {}),
   };
