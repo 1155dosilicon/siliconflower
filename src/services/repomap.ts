@@ -1,5 +1,5 @@
-import { readdir, readFile } from "fs/promises";
-import { join, relative, extname, resolve, isAbsolute } from "path";
+import { readdir, readFile, realpath } from "fs/promises";
+import { join, relative, extname, resolve, isAbsolute, sep } from "path";
 import { IGNORED_SOURCE_DIRS, isPathBlocked } from "../fs-util.js";
 
 export interface SymbolInfo {
@@ -217,7 +217,9 @@ async function scanDirectoryFiles(dir: string, fileList: string[] = [], signal?:
         if (!isPathBlocked(fullPath)) await scanDirectoryFiles(fullPath, fileList, signal);
       } else if (entry.isFile()) {
         const ext = extname(entry.name).toLowerCase();
-        if (SUPPORTED_EXTS.has(ext)) {
+        // Also check blocked files: a symlinked focusPath makes readdir list the real target's
+        // entries under the link path, where the lexical check in the caller would miss them.
+        if (SUPPORTED_EXTS.has(ext) && !isPathBlocked(fullPath)) {
           fileList.push(fullPath);
         }
       }
@@ -228,6 +230,21 @@ async function scanDirectoryFiles(dir: string, fileList: string[] = [], signal?:
   return fileList;
 }
 
+/** True when `target` is `root` itself or a descendant of it (both already resolved). */
+function isWithinRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** Resolves links; returns undefined if the path does not exist or cannot be resolved. */
+async function realPathOrUndefined(p: string): Promise<string | undefined> {
+  try {
+    return await realpath(p);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Generates a RepoMap summary of the project structure and key symbols.
  */
@@ -235,13 +252,22 @@ export async function generateRepoMap(
   rootDir: string = process.cwd(),
   options: { maxFiles?: number; focusPath?: string; signal?: AbortSignal } = {}
 ): Promise<{ mapText: string; fileCount: number; symbolCount: number }> {
+  const forbidden = { mapText: "Caminho de foco fora do repositório não é permitido.", fileCount: 0, symbolCount: 0 };
   const maxFilesRaw = Number(options.maxFiles);
   const maxFiles = Number.isFinite(maxFilesRaw) ? Math.min(500, Math.max(1, Math.floor(maxFilesRaw))) : 50;
   const resolvedRoot = resolve(rootDir);
+  const realRoot = (await realPathOrUndefined(resolvedRoot)) ?? resolvedRoot;
   const targetDir = options.focusPath ? resolve(resolvedRoot, options.focusPath) : resolvedRoot;
   const focusRelative = relative(resolvedRoot, targetDir);
-  if (focusRelative.startsWith("..") || isAbsolute(focusRelative)) {
-    return { mapText: "Caminho de foco fora do repositório não é permitido.", fileCount: 0, symbolCount: 0 };
+  if (focusRelative === ".." || focusRelative.startsWith(`..${sep}`) || isAbsolute(focusRelative)) {
+    return forbidden;
+  }
+  // Lexical checks above miss a symlink inside the repository pointing outside it: resolve the
+  // focus path (and the workspace root, in case it is itself reached through a link) and demand
+  // that the real target stays under the real root.
+  const realTarget = await realPathOrUndefined(targetDir);
+  if (realTarget && !isWithinRoot(realRoot, realTarget)) {
+    return forbidden;
   }
 
   const files = await scanDirectoryFiles(targetDir, [], options.signal);
@@ -253,7 +279,12 @@ export async function generateRepoMap(
   for (const filePath of files) {
     if (resultMap.length >= maxFiles || options.signal?.aborted) break;
     try {
-      const content = await readFile(filePath, "utf8");
+      // Check every file reached, not only directories: with a symlinked focusPath the walk
+      // lists real files of the target, so lexical checks alone would read outside the root.
+      if (isPathBlocked(filePath)) continue;
+      const realFile = await realPathOrUndefined(filePath);
+      if (!realFile || !isWithinRoot(realRoot, realFile) || isPathBlocked(realFile)) continue;
+      const content = await readFile(realFile, "utf8");
       const ext = extname(filePath).toLowerCase();
       const symbols = extractSymbols(content, ext);
       const relPath = relative(resolvedRoot, filePath).replace(/\\/g, "/");

@@ -31,6 +31,56 @@ function closingBrace(pattern: string, open: number): number {
   return -1;
 }
 
+const CLASS_ESCAPE = new Set(["\\", "]", "^", "[", "-"]);
+
+/** Escapes a character that was written literally inside a glob class (`[a\]]`). */
+function escapeClassLiteral(ch: string): string {
+  return CLASS_ESCAPE.has(ch) ? `\\${ch}` : ch;
+}
+
+/**
+ * Translates a glob character class starting at `open`:
+ * `[abc]` stays `[abc]`, `[!abc]` (and `[^abc]`) becomes `[^abc]`, and a leading `]`
+ * is a literal member (`[]a]`). Returns undefined when the class is not closed.
+ */
+function globClassToRegex(pattern: string, open: number): { source: string; next: number } | undefined {
+  let j = open + 1;
+  let negated = false;
+  if (pattern[j] === "!" || pattern[j] === "^") {
+    negated = true;
+    j++;
+  }
+  if (pattern[j] === "]") j++; // A leading "]" is a literal member, not the end.
+  let close = -1;
+  for (; j < pattern.length; j++) {
+    if (pattern[j] === "\\" && j + 1 < pattern.length) {
+      j++;
+      continue;
+    }
+    if (pattern[j] === "]") {
+      close = j;
+      break;
+    }
+  }
+  if (close === -1) return undefined;
+
+  let body = pattern.slice(open + 1, close);
+  if (negated) body = body.slice(1);
+  let classSource = "";
+  for (let k = 0; k < body.length; k++) {
+    const ch = body[k]!;
+    if (ch === "\\" && k + 1 < body.length) {
+      k++;
+      classSource += escapeClassLiteral(body[k]!);
+    } else if (ch === "\\" || ch === "]") {
+      classSource += `\\${ch}`;
+    } else {
+      classSource += ch;
+    }
+  }
+  return { source: `[${negated ? "^" : ""}${classSource}]`, next: close + 1 };
+}
+
 /** Regex source for a glob, without anchors. Each alternative inside braces is a glob too. */
 function globSource(pattern: string): string {
   let re = "";
@@ -61,15 +111,15 @@ function globSource(pattern: string): string {
         i++;
       }
     } else if (ch === "[") {
-      const end = pattern.indexOf("]", i + 1);
-      if (end !== -1) {
-        re += pattern.slice(i, end + 1);
-        i = end + 1;
+      const klass = globClassToRegex(pattern, i);
+      if (klass) {
+        re += klass.source;
+        i = klass.next;
       } else {
         re += "\\[";
         i++;
       }
-    } else if (".+()^$|\\{}".includes(ch)) {
+    } else if (".+()^$|\\{}]".includes(ch)) {
       re += "\\" + ch;
       i++;
     } else {

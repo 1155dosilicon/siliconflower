@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
-import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens } from "./config.js";
+import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow } from "./config.js";
 import { ensureConfig, runSetup } from "./wizard.js";
 import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
 import { REASONING_LEVELS } from "./types.js";
@@ -256,7 +256,7 @@ program
       (name) => process.env[name]?.trim()
     );
     if (envOverrides.length) console.log("Environment overrides active (not saved):", envOverrides.join(", "));
-    const masked = { ...cfg, apiKey: cfg.apiKey ? "***" + cfg.apiKey.slice(-4) : "" };
+    const masked = maskConfigForShow(cfg);
     console.log(JSON.stringify(masked, null, 2));
   });
 

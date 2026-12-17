@@ -1,10 +1,10 @@
 import { join } from "node:path";
 import { chmod, readFile, realpath, rename, rm, stat, writeFile, access } from "node:fs/promises";
-import { ensureDir, getGlobalDataDir } from "./fs-util.js";
+import { ensureDir, getGlobalDataDir, tempSiblingPath } from "./fs-util.js";
 import { contextBudget } from "./context.js";
 import { parsePrices } from "./cost.js";
 import { DEFAULT_WEIGHTS, type TokenWeights } from "./turn-limits.js";
-import type { AppConfig, McpServerConfig, Mode, ModelProfiles, PermissionRules, ProviderId } from "./types.js";
+import type { AppConfig, McpOAuthConfig, McpServerConfig, Mode, ModelProfiles, PermissionRules, ProviderId } from "./types.js";
 import { PROVIDER_IDS, REASONING_LEVELS } from "./types.js";
 
 const CONFIG_DIR = getGlobalDataDir();
@@ -143,6 +143,53 @@ export function configSecrets(config: AppConfig): string[] {
   return out;
 }
 
+/** Masks a secret for display: `***` plus the last four characters, or just `***` when very short. */
+function maskSecretValue(value: string): string {
+  return value.length > 4 ? `***${value.slice(-4)}` : "***";
+}
+
+/** OAuth fields that hold credentials; `tokenUrl` is an endpoint, not a secret. */
+function isSecretOAuthField(key: string): boolean {
+  return key !== "tokenUrl" && SECRET_ENV_NAME.test(key);
+}
+
+function maskRecord(value: unknown, maskKey: (key: string) => boolean): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+      key,
+      maskKey(key) && typeof item === "string" && item ? maskSecretValue(item) : item,
+    ])
+  );
+}
+
+/**
+ * The config as `siliconflower show` prints it: the API key and the MCP secrets (`env` values
+ * with secret-looking names, every header, OAuth credentials) masked, everything else as stored.
+ * Keys and types are kept, so the output still shows the config's shape without the secrets.
+ */
+export function maskConfigForShow(config: AppConfig): AppConfig {
+  const masked: AppConfig = { ...config, apiKey: config.apiKey ? `***${config.apiKey.slice(-4)}` : "" };
+  const servers = config.mcpServers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) return masked;
+  const maskedServers: Record<string, McpServerConfig> = {};
+  for (const [name, server] of Object.entries(servers)) {
+    if (!server || typeof server !== "object" || Array.isArray(server)) {
+      maskedServers[name] = server;
+      continue;
+    }
+    maskedServers[name] = {
+      ...server,
+      ...(server.env !== undefined
+        ? { env: maskRecord(server.env, (key) => SECRET_ENV_NAME.test(key)) as Record<string, string> | undefined }
+        : {}),
+      ...(server.headers !== undefined ? { headers: maskRecord(server.headers, () => true) as Record<string, string> | undefined } : {}),
+      ...(server.oauth !== undefined ? { oauth: maskRecord(server.oauth, isSecretOAuthField) as McpOAuthConfig | undefined } : {}),
+    };
+  }
+  return { ...masked, mcpServers: maskedServers };
+}
+
 /**
  * Every secret siliconflower knows: those of the running config, SILICONFLOWER_API_KEY and those
  * stored in config.json (they differ when the environment overrides the file). Tool results pass
@@ -174,7 +221,7 @@ export async function saveConfig(config: AppConfig): Promise<void> {
   // Atomic: a crash in the middle of a save must not cost the user the API key.
   // rename() replaces the path itself, so resolve links (dotfile managers, Nix/Home Manager).
   const target = await realpath(CONFIG_FILE).catch(() => CONFIG_FILE);
-  const temp = `${target}.${process.pid}.tmp`;
+  const temp = tempSiblingPath(target);
   try {
     await writeFile(temp, JSON.stringify(config, null, 2), { encoding: "utf8", mode: CONFIG_MODE });
     await rename(temp, target);

@@ -1782,6 +1782,7 @@ export class AgentSession {
         backgroundTasks: this.context.backgroundTasks,
         subagents: this.context.subagents,
         fileStates: this.context.fileStates,
+        diagnostics: this.context.diagnostics,
         lsp: this.runtime.lsp,
         ...(this.interactive ? { askUser: (q: string, options: string[] | undefined, signal?: AbortSignal) => this.askUser(q, options, signal) } : {}),
       });

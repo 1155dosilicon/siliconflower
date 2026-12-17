@@ -137,7 +137,14 @@ function pathCandidates(value: string, cwd: string): { abs: string; rel: string 
 function matchesPath(pattern: string, value: string, cwd: string): boolean {
   const { abs, rel } = pathCandidates(value, cwd);
   if (pattern.startsWith("=")) return pattern.slice(1) === abs || pattern.slice(1) === rel;
-  const re = globToRegex(pattern.replace(/\\/g, "/"));
+  let re: RegExp;
+  try {
+    re = globToRegex(pattern.replace(/\\/g, "/"));
+  } catch {
+    // A hand-edited or old config may hold an invalid glob (e.g. `path:[z-a]`): an unusable
+    // rule must never throw and break every tool call that carries a path.
+    return false;
+  }
   return re.test(pattern.startsWith("/") ? abs : rel);
 }
 
@@ -150,13 +157,28 @@ function pathArguments(args: Record<string, unknown>): string[] {
   return out;
 }
 
+const RULE_PREFIXES = ["tool:", "mcp:", "command:", "shell:", "path:"] as const;
+
+/**
+ * Splits a recognised rule prefix, normalised to lowercase so `TOOL:`/`COMMAND:`/`SHELL:`/
+ * `PATH:`/`MCP:` behave like their lowercase forms (validation already accepts any case).
+ */
+function splitRulePrefix(rule: string): { prefix: string; rest: string } | undefined {
+  const colon = rule.indexOf(":");
+  if (colon === -1) return undefined;
+  const prefix = rule.slice(0, colon + 1).toLowerCase();
+  if (!(RULE_PREFIXES as readonly string[]).includes(prefix)) return undefined;
+  return { prefix, rest: rule.slice(colon + 1) };
+}
+
 /** Whether `rule` applies to the request, by tool, MCP server/tool, command or path. */
 function ruleMatches(rule: string, req: PermissionRequest): boolean {
   const cwd = req.cwd ?? process.cwd();
   if (rule === "*" || rule === "all") return true;
-  if (rule.startsWith("mcp:")) {
+  const prefixed = splitRulePrefix(rule);
+  if (prefixed?.prefix === "mcp:") {
     if (!req.mcpTool) return false;
-    const rest = rule.slice(4);
+    const rest = prefixed.rest;
     const slash = rest.indexOf("/");
     const serverPattern = slash === -1 ? rest : rest.slice(0, slash);
     const toolPattern = slash === -1 ? "*" : rest.slice(slash + 1);
@@ -164,17 +186,17 @@ function ruleMatches(rule: string, req: PermissionRequest): boolean {
     const names = [req.toolName, req.mcpTool.name, req.mcpTool.originalName].filter((n): n is string => Boolean(n));
     return names.some((name) => matchesWildcard(toolPattern || "*", name));
   }
-  if (rule.startsWith("command:") || rule.startsWith("shell:")) {
+  if (prefixed?.prefix === "command:" || prefixed?.prefix === "shell:") {
     if (req.toolName !== "execute_command") return false;
-    const pattern = rule.replace(/^(command|shell):/, "");
+    const pattern = prefixed.rest;
     const command = typeof req.args.command === "string" ? req.args.command.trim() : "";
     return matchesWildcard(pattern, command);
   }
-  if (rule.startsWith("path:")) {
-    const pattern = rule.slice(5);
+  if (prefixed?.prefix === "path:") {
+    const pattern = prefixed.rest;
     return pathArguments(req.args).some((value) => matchesPath(pattern, value, cwd));
   }
-  const toolPattern = rule.startsWith("tool:") ? rule.slice(5) : rule;
+  const toolPattern = prefixed?.prefix === "tool:" ? prefixed.rest : rule;
   const names = [req.toolName, req.mcpTool?.originalName, req.mcpTool?.name].filter((n): n is string => Boolean(n));
   return names.some((name) => matchesWildcard(toolPattern, name));
 }
@@ -208,7 +230,14 @@ export function evaluateToolPermission(rules: PermissionRules | undefined, req: 
     ["ask", rules?.ask],
   ] as const) {
     for (const rule of list ?? []) {
-      if (ruleMatches(rule, req)) return { decision, rule, defaulted: false };
+      let matched = false;
+      try {
+        matched = ruleMatches(rule, req);
+      } catch {
+        // A broken rule (e.g. a hand-edited invalid glob) is inert instead of failing the tool.
+        matched = false;
+      }
+      if (matched) return { decision, rule, defaulted: false };
     }
   }
   return { decision: defaultPermission(req), defaulted: true };
@@ -239,7 +268,7 @@ export function validatePermissionRule(raw: string): string | undefined {
   if (colon !== -1) {
     const prefix = rule.slice(0, colon + 1).toLowerCase();
     const rest = rule.slice(colon + 1).trim();
-    if (!["tool:", "mcp:", "command:", "shell:", "path:"].includes(prefix)) {
+    if (!(RULE_PREFIXES as readonly string[]).includes(prefix)) {
       return `Prefixo desconhecido "${prefix}". Use tool:, mcp:, command: (ou shell:) ou path:.`;
     }
     if (!rest) return `Regra sem valor depois de "${prefix}".`;
@@ -255,6 +284,14 @@ export function validatePermissionRule(raw: string): string | undefined {
       return undefined;
     }
     if (prefix === "tool:" && /\s/.test(rest)) return "Regra de ferramenta não pode ter espaços: use tool:<glob>.";
+    if (prefix === "path:" && !rest.startsWith("=")) {
+      try {
+        globToRegex(rest.replace(/\\/g, "/"));
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return `Glob de caminho inválido: o glob não compila (${detail}).`;
+      }
+    }
     return undefined;
   }
   if (/\s/.test(rule)) return "Nome de ferramenta inválido: use tool:<glob> para padrões com outros caracteres.";
