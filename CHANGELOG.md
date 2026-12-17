@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-17
+
 ### Adicionado
 - **Áudio e vídeo no Qwen-Omni**: `mediaTransportFor`/`maxMediaBytesFor` reconhecem Qwen-Omni no Alibaba Model Studio (`input_audio` com `data:;base64,` e `format` obrigatório; `video_url` com `fps` na parte e sem `media_resolution`) e no SiliconFlow (`audio_url`; `video_url` com `fps` dentro do objeto), com limite de 7 MB por arquivo (Base64 de 10 MB); imagem continua igual em todos os provedores, PDF segue recusado, `samplingMessagesToChat` passa a anexar áudio quando o endpoint aceita e `read_media`/sessão usam o transporte e o limite (`src/services/media.ts`, `src/reasoning.ts`, `src/providers/openai-chat.ts`, `src/services/sampling.ts`, `src/tools.ts`, `src/session.ts`, `tests/provedores-chineses-midia.test.ts`).
 - **Vídeo em Qwen não-Omni e mídia do MiMo em gateway**: `mediaTransportFor` reconhece `qwen-video` (Qwen4/Qwen3.8/3.7/3.6/3.5 e Qwen3-VL no Alibaba Model Studio: `video_url` com `data:;base64,`, `fps` na parte e sem `media_resolution`) e `siliconflow-video` (Qwen3-VL no SiliconFlow: `video_url` com data URL/MIME e `fps` dentro); o Xiaomi MiMo hospedado no Alibaba usa o formato de mídia do gateway (`input_audio` com `format`; `video_url` sem `fps`/`media_resolution`, como na doc); `mediaKindsFor` separa `allowAudio`/`allowVideo` e `read_media`/sessão aceitam vídeo onde é suportado e recusam áudio com mensagem própria; limite de 7 MB nos caminhos multimídia de gateway (`src/services/media.ts`, `src/reasoning.ts`, `src/tools.ts`, `src/services/sampling.ts`, `src/session.ts`, `tests/provedores-chineses-midia.test.ts`, `tests/fase-8-midia.test.ts`).
