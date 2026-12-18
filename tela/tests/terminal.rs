@@ -11,25 +11,20 @@ struct Tmux(String);
 
 impl Tmux {
     fn novo() -> Option<Tmux> {
+        Self::com_path(None)
+    }
+    /// `pasta` entra na frente do PATH.
+    fn com_path(pasta: Option<&str>) -> Option<Tmux> {
         if Command::new("tmux").arg("-V").output().is_err() {
             eprintln!("sem tmux: teste pulado");
             return None;
         }
         let t = Tmux(format!("tela-teste-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let path = std::env::var("PATH").unwrap();
+        let path = pasta.map_or(path.clone(), |p| format!("{p}:{path}"));
         let o = Command::new("tmux")
-            .args([
-                "-L",
-                &t.0,
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "env PS1='PRONTO> ' bash --norc --noprofile",
-            ])
+            .args(["-L", &t.0, "-f", "/dev/null", "new-session", "-d", "-x", "80", "-y", "24"])
+            .arg(format!("env PS1='PRONTO> ' PATH='{path}' bash --norc --noprofile"))
             .env_remove("TMUX")
             .output()
             .unwrap();
@@ -258,4 +253,64 @@ fn redimensiona_c() {
 #[test]
 fn redimensiona_d() {
     redimensiona(0xD1CE);
+}
+
+/// Mouse, cópia, colagem e imagem de ponta a ponta, com um `xclip` de mentira que
+/// guarda tudo numa pasta: o teste não mexe na área de transferência de verdade.
+#[test]
+fn mouse_copia_e_cola() {
+    use std::os::unix::fs::PermissionsExt;
+    let pasta = std::env::temp_dir().join(format!("tela-xclip-{}", std::process::id()));
+    std::fs::create_dir_all(&pasta).unwrap();
+    let p = pasta.to_str().unwrap().to_string();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = -in ]; then cat > {p}/$3; exit; fi\ncase $5 in\n\
+TARGETS) [ -f {p}/imagem ] && echo image/png || echo UTF8_STRING;;\nimage/png) cat {p}/imagem;;\n*) cat {p}/$3;;\nesac\n"
+    );
+    std::fs::write(pasta.join("xclip"), script).unwrap();
+    std::fs::set_permissions(pasta.join("xclip"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let Some(t) = Tmux::com_path(Some(&p)) else { return };
+    // sem esta garantia o teste escreveria na área de transferência de quem o roda
+    t.texto("command -v xclip");
+    t.espera(|t| t.tela().contains(&format!("\n{p}/xclip")), "o xclip de mentira valer");
+    let pid = t.abre("'/exemplo 4'");
+    t.espera(|t| t.tela().contains("Os 12 testes") && !t.tela().contains("Respondendo"), "exemplo");
+
+    // arrasta sobre as linhas da tela que têm estes textos
+    let linha = |o: &str| t.diz(&["capture-pane", "-p"]).lines().position(|l| l.contains(o)).unwrap() + 1;
+    let evento = |b: u8, x: usize, y: usize, fim: char| t.cmd(&["send-keys", "-l", &format!("\x1b[<{b};{x};{y}{fim}")]);
+    let (a, b) = (linha("nunca passa da metade"), linha("return Math.min"));
+    evento(0, 1, a, 'M');
+    evento(32, 80, b, 'M');
+    evento(0, 80, b, 'm');
+    t.espera(|t| t.tela().contains("Copiado"), "aviso de cópia");
+    let esperado = "+  // nunca passa da metade do pedido\n+  return Math.min(valor, pedido.total * LIMITE);";
+    for area in ["clipboard", "primary"] {
+        t.espera(|_| std::fs::read_to_string(pasta.join(area)).is_ok_and(|s| s == esperado), area);
+    }
+
+    // botão direito cola na caixa, e o Ctrl+V também
+    evento(2, 10, 10, 'M');
+    evento(2, 10, 10, 'm');
+    t.espera(|t| t.diz(&["capture-pane", "-p"]).contains("│ +  return Math.min"), "colar");
+    t.tecla("C-c");
+    std::fs::write(pasta.join("clipboard"), "cola ação").unwrap();
+    t.tecla("C-v");
+    t.espera(|t| t.tela().contains("cola ação"), "Ctrl+V");
+
+    // imagem vira anexo, guardado só para o dono, e some ao sair
+    std::fs::write(pasta.join("imagem"), b"png de mentira").unwrap();
+    t.tecla("C-v");
+    t.espera(|t| t.tela().contains("[Imagem 1]"), "anexo");
+    let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into);
+    let anexos = base.join(format!("siliconflower-tela-{pid}"));
+    assert_eq!(std::fs::read(anexos.join("imagem-1.png")).unwrap(), b"png de mentira");
+    assert_eq!(std::fs::metadata(&anexos).unwrap().permissions().mode() & 0o777, 0o700);
+    t.tecla("C-c");
+    t.tecla("C-d");
+    t.espera(|t| t.modos() == "011", "sair");
+    assert!(!anexos.exists());
+    // o mouse voltou a ser do terminal
+    assert_eq!(t.diz(&["display-message", "-p", "#{mouse_any_flag}#{mouse_button_flag}"]).trim(), "00");
+    std::fs::remove_dir_all(&pasta).unwrap();
 }

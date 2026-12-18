@@ -1,8 +1,8 @@
 //! Diff com número de linha, fundo colorido e a parte que mudou em destaque.
-use crate::markdown::{Trecho, cortar, fatiar, largura_de};
+use crate::linha::{Linha, Trecho, cortar, fatiar};
 use crate::tema::*;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::Span;
 use std::ops::Range;
 
 enum Item<'a> {
@@ -123,7 +123,7 @@ fn mudou(a: &str, b: &str) -> (Range<usize>, Range<usize>) {
     if comum * 3 < a.trim().len().max(b.trim().len()) { (0..0, 0..0) } else { (ini..a.len() - fim, ini..b.len() - fim) }
 }
 
-pub fn desenhar(s: &str, largura: usize) -> Vec<Line<'static>> {
+pub fn desenhar(s: &str, largura: usize) -> Vec<Linha> {
     let mut itens = ler(s);
     comparar(&mut itens);
     let maior =
@@ -133,7 +133,8 @@ pub fn desenhar(s: &str, largura: usize) -> Vec<Line<'static>> {
     let col = if col + 10 > largura { 0 } else { col };
     let fraco = Style::new().fg(TEXTO_FRACO);
 
-    let mut out = Vec::new();
+    let mut out: Vec<Linha> = Vec::new();
+    let mut logica = 0;
     for item in &itens {
         let (n, sinal, t, base, forte, mudado) = match item {
             Item::Arquivo(nome, mais, menos) => {
@@ -143,11 +144,18 @@ pub fn desenhar(s: &str, largura: usize) -> Vec<Line<'static>> {
                     (format!(" -{menos}"), Style::new().fg(ERRO)),
                 ];
                 let tudo: String = t.iter().map(|t| t.0.as_str()).collect();
-                out.extend(fatiar(&t, &cortar(&tudo, largura)));
+                let mut linhas = fatiar(&t, &cortar(&tudo, largura), false);
+                // a contagem é nossa: a cópia leva só o nome do arquivo
+                let mut resta = nome.len();
+                for p in linhas.iter_mut().flat_map(|l| &mut l.pedacos) {
+                    p.texto.truncate(resta);
+                    resta -= p.texto.len();
+                }
+                juntar(&mut out, &mut logica, linhas);
                 continue;
             }
             Item::Nota(t) => {
-                out.extend(fatiar(&[(t.to_string(), fraco)], &cortar(t, largura)));
+                juntar(&mut out, &mut logica, fatiar(&[(t.to_string(), fraco)], &cortar(t, largura), false));
                 continue;
             }
             Item::Mais(n, t, r) => (n, "+", *t, Style::new().fg(BRANCO).bg(DIFF_MAIS), DIFF_MAIS_PALAVRA, r.clone()),
@@ -157,31 +165,35 @@ pub fn desenhar(s: &str, largura: usize) -> Vec<Line<'static>> {
         let trechos =
             [(t[..mudado.start].to_string(), base), (t[mudado.clone()].to_string(), base.bg(forte)), (t[mudado.end..].to_string(), base)];
         let util = largura.saturating_sub(col + 2).max(1);
-        for (i, mut l) in fatiar(&trechos, &cortar(t, util)).into_iter().enumerate() {
+        let mut linhas = fatiar(&trechos, &cortar(t, util), false);
+        for (i, l) in linhas.iter_mut().enumerate() {
             let num = n.filter(|_| i == 0).map_or(String::new(), |n| n.to_string());
-            let sobra = util.saturating_sub(largura_de(&l));
+            let sobra = util.saturating_sub(l.largura());
             let st_num = if base.bg.is_some() { base } else { fraco };
+            if i == 0 {
+                l.antes(format!("{sinal} "), base, Some(sinal));
+            } else {
+                l.antes("  ", base, None);
+            }
             if col > 0 {
-                l.spans.insert(0, (format!("{num:>w$} ", w = col - 1), st_num).into_span());
+                l.antes(format!("{num:>w$} ", w = col - 1), st_num, None);
             }
-            let sinal = if i == 0 { sinal } else { " " };
-            l.spans.insert(usize::from(col > 0), (format!("{sinal} "), base).into_span());
             if base.bg.is_some() {
-                l.spans.push((" ".repeat(sobra), base).into_span());
+                l.spans.push(Span::styled(" ".repeat(sobra), base));
             }
-            out.push(l);
         }
+        juntar(&mut out, &mut logica, linhas);
     }
     out
 }
 
-trait IntoSpan {
-    fn into_span(self) -> ratatui::text::Span<'static>;
-}
-impl IntoSpan for Trecho {
-    fn into_span(self) -> ratatui::text::Span<'static> {
-        ratatui::text::Span::styled(self.0, self.1)
+/// Acrescenta linhas, seguindo a numeração das que já estão lá.
+fn juntar(out: &mut Vec<Linha>, logica: &mut usize, linhas: Vec<Linha>) {
+    for mut l in linhas {
+        l.logica = *logica;
+        out.push(l);
     }
+    *logica += 1;
 }
 
 #[cfg(test)]
@@ -216,7 +228,7 @@ mod tests {
     #[test]
     fn linhas_longas_quebram_e_o_fundo_vai_ate_a_borda() {
         for l in desenhar("@@ -1 +1 @@\n-abcdefghijklmnopqrstuvwxyz\n+abc 🌸", 16).iter().skip(1) {
-            assert_eq!(largura_de(l), 16);
+            assert_eq!(l.largura(), 16);
         }
     }
 }

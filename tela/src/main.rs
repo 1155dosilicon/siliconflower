@@ -2,17 +2,23 @@
 mod app;
 mod codigo;
 mod diff;
+mod linha;
 mod logo;
 mod markdown;
+mod menu;
 mod pintor;
 mod tela;
 mod tema;
 mod terminal;
 mod texto;
+mod transferencia;
 
 use anyhow::Result;
+use app::Pedido;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -21,6 +27,10 @@ use std::time::{Duration, Instant};
 enum Aviso {
     Terminal(Event),
     Sinal(i32),
+    Colado(transferencia::Colado),
+    /// A cópia falhou.
+    NaoCopiou(String),
+    Arquivos(Vec<String>),
     /// O terminal foi fechado.
     Fim,
 }
@@ -29,9 +39,7 @@ const AJUDA: &str = "siliconflower-tela: tela nova do siliconflower, em teste (a
 
 Uso: siliconflower-tela [mensagem]
 
-Na tela: /exemplo lista os exemplos, /arquivo nome.md mostra um arquivo,
-/longa mostra uma resposta comprida, /sair encerra. PgUp e PgDn rolam.
-Esc ou Ctrl+C cancela a resposta, Ctrl+C duas vezes sai, Ctrl+L redesenha.";
+Na tela, /ajuda mostra as teclas e / abre a lista de comandos.";
 
 /// Tempo entre dois quadros: rajadas de eventos viram um quadro só.
 const QUADRO: Duration = Duration::from_millis(16);
@@ -74,16 +82,20 @@ fn rodar(primeira: String) -> Result<i32> {
     let (tx, rx) = channel();
     ouvir_sinais(tx.clone())?;
     terminal::iniciar()?;
-    ouvir_terminal(tx);
+    ouvir_terminal(tx.clone());
 
     let mut app = app::App::default();
     if !primeira.trim().is_empty() {
         app.mandar(texto::limpar(primeira.trim()), Instant::now());
     }
-    laco(&mut app, &rx)
+    let copiadora = Copiadora::nova(tx.clone());
+    let r = laco(&mut app, &rx, &tx, &copiadora);
+    copiadora.encerrar();
+    let _ = std::fs::remove_dir_all(pasta_de_anexos());
+    r
 }
 
-fn laco(app: &mut app::App, rx: &Receiver<Aviso>) -> Result<i32> {
+fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora: &Copiadora) -> Result<i32> {
     let no_tmux = ["TMUX", "STY"].iter().any(|v| std::env::var_os(v).is_some());
     let mut pintor = pintor::Pintor::default();
     pintor.emoji_simples = no_tmux;
@@ -145,14 +157,87 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>) -> Result<i32> {
                     }
                 }
                 Aviso::Terminal(Event::Paste(s)) => app.colar(&s),
+                Aviso::Terminal(Event::Mouse(m)) => {
+                    if !app.mouse(m, Instant::now()) {
+                        continue;
+                    }
+                }
+                Aviso::Colado(c) => app.colado(c, Instant::now(), guardar_anexo),
+                Aviso::NaoCopiou(e) => app.avisar(format!("Não consegui copiar: {e}"), Instant::now()),
+                Aviso::Arquivos(a) => app.arquivos(a),
                 Aviso::Terminal(_) => continue,
             }
             sujo = true;
+            for p in app.pedidos.drain(..) {
+                atender(p, tx.clone(), copiadora);
+            }
             if app.sair {
                 return Ok(0);
             }
         }
     }
+}
+
+/// Copia um texto por vez, na ordem: dois cliques e depois três copiam duas vezes
+/// em seguida, e a última é a que vale.
+struct Copiadora {
+    fila: Sender<String>,
+    linha: std::thread::JoinHandle<()>,
+}
+
+impl Copiadora {
+    fn nova(tx: Sender<Aviso>) -> Copiadora {
+        let (fila, rx) = channel::<String>();
+        let linha = std::thread::spawn(move || {
+            while let Ok(t) = rx.recv() {
+                let t = rx.try_iter().last().unwrap_or(t);
+                if let Err(e) = transferencia::copiar(&t) {
+                    let _ = tx.send(Aviso::NaoCopiou(e));
+                }
+            }
+        });
+        Copiadora { fila, linha }
+    }
+
+    /// Espera a última cópia terminar: copiar e sair em seguida não pode perder o texto.
+    fn encerrar(self) {
+        drop(self.fila);
+        let _ = self.linha.join();
+    }
+}
+
+/// Faz fora da linha principal o que pode demorar.
+fn atender(p: Pedido, tx: Sender<Aviso>, copiadora: &Copiadora) {
+    if let Pedido::Copiar(t) = p {
+        let _ = copiadora.fila.send(t);
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = match p {
+            Pedido::Copiar(_) => return,
+            Pedido::Colar(a) => tx.send(Aviso::Colado(transferencia::colar(a))),
+            Pedido::ListarArquivos => tx.send(Aviso::Arquivos(menu::listar(Path::new(".")))),
+        };
+    });
+}
+
+/// Fica na memória (`/run/user`), só o dono lê, e some quando a tela fecha.
+fn pasta_de_anexos() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    base.join(format!("siliconflower-tela-{}", std::process::id()))
+}
+
+fn guardar_anexo(b: &[u8], nome: &str) -> std::io::Result<PathBuf> {
+    let pasta = pasta_de_anexos();
+    match std::fs::DirBuilder::new().mode(0o700).create(&pasta) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    // `create_new`: nunca escreve por cima nem segue um atalho deixado ali
+    let caminho = pasta.join(nome);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&caminho)?;
+    std::io::Write::write_all(&mut f, b)?;
+    Ok(caminho)
 }
 
 fn ouvir_terminal(tx: Sender<Aviso>) {

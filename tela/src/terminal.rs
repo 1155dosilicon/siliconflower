@@ -16,8 +16,11 @@ pub const ARG_VIGIA: &str = "--vigia-do-terminal";
 
 // ?7l: sem quebra automática. Se a janela encolher no meio de um quadro, o que
 // passar da borda é cortado em vez de empurrar a tela.
-const ENTRAR: &str = "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[0m\x1b[2J\x1b[H";
-const SAIR: &str = "\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
+// ?1002h ?1006h: cliques, rodinha e arrastar. =1u: em terminal que conhece (kitty,
+// Alacritty), Shift+Enter chega diferente de Enter; a tela cheia tem o seu, que
+// some ao sair dela.
+const ENTRAR: &str = "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[=1u\x1b[0m\x1b[2J\x1b[H";
+const SAIR: &str = "\x1b[?2026l\x1b[0m\x1b[=0u\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
 
 const ATIVO: u8 = b'a';
 const SOLTO: u8 = b's';
@@ -67,7 +70,10 @@ pub fn iniciar() -> Result<()> {
         soltar();
         antigo(info);
     }));
-    entrar().context("não consegui escrever no terminal")
+    entrar().context("não consegui escrever no terminal")?;
+    // já está em modo cru; isto só conta ao crossterm, que sem saber leria Ctrl+J como Enter
+    let _ = crossterm::terminal::enable_raw_mode();
+    Ok(())
 }
 
 /// Entra (ou reentra, depois de uma pausa) na tela cheia.

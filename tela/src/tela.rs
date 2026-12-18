@@ -1,12 +1,14 @@
 //! Desenha o estado inteiro num quadro novo. Nunca olha o quadro anterior: o
 //! resultado depende só do estado e do tamanho.
-use crate::app::{App, Autor};
+use crate::app::{App, Autor, Onde};
+use crate::linha::recorte;
 use crate::logo::logo;
+use crate::menu::{A_VISTA, Menu};
 use crate::tema::*;
 use crate::texto::quebrar;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Widget};
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
@@ -16,6 +18,9 @@ const RECUO: u16 = 2;
 
 pub fn desenhar(app: &mut App, largura: u16, altura: u16, agora: Instant) -> Buffer {
     let mut b = Buffer::empty(Rect::new(0, 0, largura, altura));
+    if app.lugar.conversa.width != largura.saturating_sub(1) {
+        app.largura_mudou();
+    }
     let barra = u16::from(altura >= 4);
     let util = altura - barra;
 
@@ -39,12 +44,15 @@ pub fn desenhar(app: &mut App, largura: u16, altura: u16, agora: Instant) -> Buf
             x = por(&mut b, x, y_conversa, &format!("{}s · Esc cancela", t.as_secs()), fraco);
         }
         if let Some(topo) = app.topo {
-            let abaixo = app.medida.0.saturating_sub(topo + app.medida.1);
+            let abaixo = app.lugar.total.saturating_sub(topo + app.lugar.conversa.height as usize);
             let sep = if x > 0 { " · " } else { "" };
             por(&mut b, x, y_conversa, &format!("{sep}mais {abaixo} linhas abaixo (PgDn)"), fraco);
         }
     }
     entrada(&mut b, app, &linhas, Rect::new(0, y_caixa, largura, caixa));
+    if let Some(m) = &app.menu {
+        menu(&mut b, m, y_caixa);
+    }
     if barra == 1 {
         rodape(&mut b, app, altura - 1);
     }
@@ -68,13 +76,32 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     let saudacao = "Tela nova em teste: a conversa é de mentira. Escreva /exemplo para começar.";
     let saudacao: Vec<&str> = quebrar(saudacao, area.width).into_iter().map(|r| &saudacao[r]).collect();
 
+    // mudou a largura no meio da conversa: continua na mesma mensagem, e na mesma altura dela
+    let ancora = app.topo.filter(|_| app.lugar.conversa.width != area.width.saturating_sub(1)).and_then(|t| {
+        let i = app.lugar.inicios.partition_point(|i| *i <= t).checked_sub(1)?;
+        let fim = app.lugar.inicios.get(i + 1).copied().unwrap_or(app.lugar.total);
+        let ini = app.lugar.inicios[i];
+        Some((i, t - ini, (fim - ini).max(1)))
+    });
     let cabeca = arte.len() + 1 + saudacao.len();
-    let total = cabeca + app.conversa.iter_mut().map(|m| 1 + m.linhas(largura).len()).sum::<usize>();
-    // a conversa encosta embaixo: mostra as últimas linhas que cabem, ou onde o `PgUp` parou
+    let mut total = cabeca;
+    app.lugar.inicios.clear();
+    for m in &mut app.conversa {
+        total += 1; // linha em branco entre as mensagens
+        app.lugar.inicios.push(total);
+        total += m.linhas(largura).len();
+    }
+    if let Some((i, n, de)) = ancora {
+        let fim = app.lugar.inicios.get(i + 1).copied().unwrap_or(total);
+        app.topo = app.lugar.inicios.get(i).map(|ini| ini + n * (fim - ini) / de);
+    }
+    // a conversa encosta embaixo: mostra as últimas linhas que cabem, ou onde se parou de rolar
     let fim = total.saturating_sub(area.height as usize);
     app.topo = app.topo.filter(|t| *t < fim);
-    app.medida = (total, area.height as usize);
     let pular = app.topo.unwrap_or(fim);
+    app.lugar.conversa = Rect { width: area.width.saturating_sub(1), ..area };
+    (app.lugar.recuo, app.lugar.topo, app.lugar.total) = (RECUO, pular, total);
+    app.lugar.barra = barra_de_rolagem(b, area, pular, total);
     let linha_y = |n: usize| (n >= pular && n - pular < area.height as usize).then(|| (n - pular) as u16);
 
     for (i, l) in arte.iter().enumerate() {
@@ -87,28 +114,98 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
             por(b, 0, y, l, fraco);
         }
     }
-    let mut n = cabeca;
-    for m in &mut app.conversa {
-        n += 1; // linha em branco entre as mensagens
+    let selecao = app.selecao.filter(|s| s.onde == Onde::Conversa);
+    for (m, n) in app.conversa.iter_mut().zip(&app.lugar.inicios) {
         let (sinal, st) = match m.autor {
             Autor::Voce => ("›", fraco),
             Autor::Ia => ("●", Style::new().fg(MARCA)),
             Autor::Nota => ("·", fraco),
         };
-        let linhas = m.linhas(largura);
-        for (i, l) in linhas.iter().enumerate() {
-            if let Some(y) = linha_y(n + i) {
-                if i == 0 {
-                    por(b, 0, y, sinal, st);
+        for (i, l) in m.linhas(largura).iter().enumerate() {
+            let Some(y) = linha_y(n + i) else { continue };
+            if i == 0 {
+                por(b, 0, y, sinal, st);
+            }
+            let mut x = RECUO;
+            for s in &l.spans {
+                x = b.set_stringn(x, y, &s.content, (RECUO + largura).saturating_sub(x) as usize, s.style).0;
+            }
+            // só o que é texto fica marcado: o que se vê marcado é o que se copia
+            if let Some(cols) = selecao.and_then(|s| s.colunas(n + i)) {
+                for p in &l.pedacos {
+                    marcar(b, RECUO, y, &p.texto, p.col, &cols);
                 }
-                b.set_line(RECUO, y, l, largura);
             }
         }
-        n += linhas.len();
     }
 }
 
-fn entrada(b: &mut Buffer, app: &App, linhas: &[std::ops::Range<usize>], area: Rect) {
+/// Inverte as cores da parte selecionada de um texto já desenhado.
+fn marcar(b: &mut Buffer, x0: u16, y: u16, t: &str, col: usize, cols: &std::ops::Range<usize>) {
+    let r = recorte(t, col, cols);
+    let a = x0 as usize + col + t[..r.start].width();
+    for x in a..a + t[r].width() {
+        if let Some(c) = b.cell_mut((x.min(u16::MAX as usize) as u16, y)) {
+            // uma cor só: azul ou verde invertidos ficam difíceis de ler
+            (c.fg, c.bg) = (TEXTO, Color::Reset);
+            c.modifier.insert(Modifier::REVERSED);
+        }
+    }
+}
+
+/// Devolve coluna, altura e linha do puxador, se a conversa não cabe inteira.
+fn barra_de_rolagem(b: &mut Buffer, area: Rect, topo: usize, total: usize) -> Option<(u16, u16, u16)> {
+    let alto = area.height as usize;
+    if total <= alto || alto < 3 || area.width < 10 {
+        return None;
+    }
+    let puxador = (alto * alto / total).max(1);
+    let y = (topo * (alto - puxador) + (total - alto) / 2) / (total - alto);
+    let x = area.right() - 1;
+    for i in 0..alto {
+        let (s, c) = if (y..y + puxador).contains(&i) { ("█", TEXTO_FRACO) } else { ("│", BORDA) };
+        por(b, x, area.y + i as u16, s, Style::new().fg(c));
+    }
+    Some((x, puxador as u16, area.y + y as u16))
+}
+
+/// As sugestões, logo acima da caixa, por cima da conversa.
+fn menu(b: &mut Buffer, m: &Menu, y_caixa: u16) {
+    let cabem = (y_caixa as usize).min(A_VISTA + 2).saturating_sub(2).min(m.itens.len());
+    if cabem == 0 || b.area.width < 12 {
+        return;
+    }
+    let topo = (m.atual + 1).saturating_sub(cabem).max(m.topo().min(m.itens.len() - cabem));
+    let area = Rect::new(0, y_caixa - cabem as u16 - 2, b.area.width, cabem as u16 + 2);
+    ratatui::widgets::Clear.render(area, b);
+    let conta = format!(" {} de {} ", m.atual + 1, m.itens.len());
+    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDA)).title_bottom(conta).render(area, b);
+    let dentro = area.width as usize - 4;
+    let nomes = m.itens.iter().map(|i| i.rotulo.width()).max().unwrap_or(0).min(dentro);
+    for (i, item) in m.itens.iter().enumerate().skip(topo).take(cabem) {
+        let y = area.y + 1 + (i - topo) as u16;
+        let st = if i == m.atual { Style::new().fg(CODIGO).add_modifier(Modifier::BOLD) } else { Style::new().fg(TEXTO) };
+        por(b, 1, y, if i == m.atual { "›" } else { " " }, st);
+        // caminho que não cabe perde o começo: o nome do arquivo é o que importa
+        let mut ini = 0;
+        while item.rotulo[ini..].width() > dentro.saturating_sub(usize::from(ini > 0)) {
+            ini += item.rotulo[ini..].chars().next().map_or(1, char::len_utf8);
+        }
+        let mut x = if ini > 0 { por(b, 3, y, "…", st) } else { 3 };
+        let acha = item.acha.start.max(ini)..item.acha.end.max(ini);
+        let letras = st.fg(MARCA).add_modifier(Modifier::BOLD);
+        for (r, st) in [(ini..acha.start, st), (acha.clone(), letras), (acha.end..item.rotulo.len(), st)] {
+            x = por(b, x, y, &item.rotulo[r], st);
+        }
+        let x = 3 + nomes + 2;
+        if !item.dica.is_empty() && x + 8 < area.width as usize {
+            b.set_stringn(x as u16, y, item.dica, area.width as usize - x - 1, Style::new().fg(TEXTO_FRACO));
+        }
+    }
+}
+
+fn entrada(b: &mut Buffer, app: &mut App, linhas: &[std::ops::Range<usize>], area: Rect) {
+    app.lugar.caixa = Rect::default();
     if area.height < 3 || area.width < 5 {
         return;
     }
@@ -116,8 +213,15 @@ fn entrada(b: &mut Buffer, app: &App, linhas: &[std::ops::Range<usize>], area: R
     let (x0, y0, w, h) = (area.x + 2, area.y + 1, area.width - 4, (area.height - 2) as usize);
     let atual = linhas.iter().rposition(|r| r.start <= app.cursor).unwrap_or(0);
     let topo = (atual + 1).saturating_sub(h);
-    for (i, r) in linhas.iter().skip(topo).take(h).enumerate() {
-        b.set_stringn(x0, y0 + i as u16, &app.entrada[r.clone()], w as usize, Style::new().fg(TEXTO));
+    app.lugar.caixa = Rect::new(x0, y0, w, h as u16);
+    app.lugar.caixa_topo = topo;
+    let selecao = app.selecao.filter(|s| s.onde == Onde::Caixa);
+    for (i, r) in linhas.iter().enumerate().skip(topo).take(h) {
+        let (t, y) = (&app.entrada[r.clone()], y0 + (i - topo) as u16);
+        b.set_stringn(x0, y, t, w as usize, Style::new().fg(TEXTO));
+        if let Some(cols) = selecao.and_then(|s| s.colunas(i)) {
+            marcar(b, x0, y, t, 0, &cols);
+        }
     }
     // cursor desenhado na tela: o do terminal pisca a cada quadro
     let col = app.entrada[linhas[atual].start..app.cursor].width() as u16;
@@ -246,5 +350,188 @@ mod tests {
             assert!(!s.contains("\x1b[2J") && !s.contains("\x1b[J") && !s.contains("\x1b[K"));
             assert_eq!(pintor.quadro(desenhar(&mut app, 80, 24, agora)), "");
         }
+    }
+
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    fn mouse(a: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+        a.mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }, Instant::now());
+    }
+    const DESCE: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+    const ARRASTA: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+    const SOLTA: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+    /// Só a resposta, já inteira, numa tela em que ela cabe.
+    fn com_resposta(md: &str, w: u16) -> App {
+        let mut a = App::default();
+        a.conversa.push(crate::app::Mensagem::nova(Autor::Ia, md));
+        let mut h = 60;
+        loop {
+            desenhar(&mut a, w, h, Instant::now());
+            if a.lugar.total <= a.lugar.conversa.height as usize || h > 60_000 {
+                return a;
+            }
+            h = h.saturating_mul(4);
+        }
+    }
+
+    /// Arrasta do primeiro ao último canto da resposta.
+    fn copiar_tudo(a: &mut App) -> String {
+        let (c, ini) = (a.lugar.conversa, a.lugar.inicios[0]);
+        mouse(a, DESCE, 0, (ini - a.lugar.topo) as u16);
+        mouse(a, ARRASTA, c.right(), c.bottom() - 1);
+        a.texto_selecionado()
+    }
+
+    #[test]
+    fn a_copia_sai_sem_borda_nem_quebra() {
+        let codigo = "fn a() {\n    let comprida = \"uma linha que não cabe\";\n\n\tb();\n}";
+        let md = format!(
+            "Um **texto** comprido o bastante para quebrar.\n\n```rust\n{codigo}\n```\n\n- item um\n  - de dentro\n\n> cita\n\n| a | b |\n|---|--:|\n| um dois três | 2 |"
+        );
+        let esperado =
+            format!("Um texto comprido o bastante para quebrar.\n\n{codigo}\n\n- item um\n  - de dentro\n\ncita\n\na\tb\num dois três\t2");
+        for w in [30, 44, 200] {
+            assert_eq!(copiar_tudo(&mut com_resposta(&md, w)), esperado, "largura {w}");
+        }
+    }
+
+    #[test]
+    fn o_diff_copiado_tem_o_sinal_e_nao_tem_o_numero() {
+        let d = "@@ -9,2 +9,2 @@\n a\n-velho\n+novo";
+        assert_eq!(copiar_tudo(&mut com_resposta(&format!("```diff\n--- a/x.ts\n+++ b/x.ts\n{d}\n```"), 40)), format!("x.ts\n{d}"));
+    }
+
+    #[test]
+    fn o_marcado_na_tela_e_o_que_se_copia() {
+        let mut a = com_resposta("uma frase com ação 🌸 aqui\n\n```\n  recuo\n```", 60);
+        let y = (a.lugar.inicios[0] - a.lugar.topo) as u16;
+        mouse(&mut a, DESCE, 2 + 4, y);
+        mouse(&mut a, ARRASTA, 2 + 20, y); // a segunda coluna do emoji
+        mouse(&mut a, SOLTA, 2 + 20, y);
+        assert_eq!(a.texto_selecionado(), "frase com ação 🌸");
+        assert_eq!(a.pedidos, [crate::app::Pedido::Copiar("frase com ação 🌸".into())]);
+        let b = desenhar(&mut a, 60, 60, Instant::now());
+        let marcado: String = (0..60).filter(|x| b[(*x, y)].modifier.contains(Modifier::REVERSED)).map(|x| b[(x, y)].symbol()).collect();
+        assert_eq!(marcado.trim_end(), "frase com ação 🌸");
+        // dois cliques: a palavra; três: a linha
+        for (n, t) in [(1, ""), (2, "ação"), (3, "uma frase com ação 🌸 aqui")] {
+            mouse(&mut a, DESCE, 2 + 15, y);
+            assert_eq!(a.texto_selecionado(), t, "{n} cliques");
+            mouse(&mut a, SOLTA, 2 + 15, y);
+        }
+        // de baixo para cima, começando na borda do código
+        mouse(&mut a, DESCE, 59, y + 2);
+        mouse(&mut a, ARRASTA, 2 + 22, y);
+        assert_eq!(a.texto_selecionado(), "aqui\n\n  recuo");
+        // mudar a largura desfaz
+        desenhar(&mut a, 50, 60, Instant::now());
+        assert!(a.selecao.is_none());
+    }
+
+    #[test]
+    fn seleciona_dentro_da_caixa() {
+        let mut a = App::default();
+        a.colar("um texto que quebra em duas\ne outra");
+        desenhar(&mut a, 24, 30, Instant::now());
+        let c = a.lugar.caixa;
+        mouse(&mut a, DESCE, c.x + 3, c.y);
+        mouse(&mut a, ARRASTA, c.x, c.y + 2);
+        assert_eq!(a.texto_selecionado(), "texto que quebra em duas\ne");
+    }
+
+    #[test]
+    fn rodinha_barrinha_e_puxada() {
+        let mut a = App::default();
+        a.mandar("/longa".into(), Instant::now());
+        while let Some(t) = a.proximo() {
+            a.passo(t);
+        }
+        desenhar(&mut a, 80, 24, Instant::now());
+        let fim = a.lugar.topo;
+        mouse(&mut a, MouseEventKind::ScrollUp, 5, 5);
+        desenhar(&mut a, 80, 24, Instant::now());
+        assert_eq!(a.lugar.topo, fim - 3);
+        // pega o puxador, leva ao começo e depois além do fim
+        let (x, _, y) = a.lugar.barra.unwrap();
+        mouse(&mut a, DESCE, x, y);
+        mouse(&mut a, ARRASTA, x, 0);
+        desenhar(&mut a, 80, 24, Instant::now());
+        assert_eq!((a.lugar.topo, a.lugar.barra.unwrap().2), (0, 0));
+        mouse(&mut a, ARRASTA, x, 23);
+        assert_eq!(a.topo, None);
+        mouse(&mut a, SOLTA, x, 23);
+        // arrastar para cima da borda faz a conversa andar
+        desenhar(&mut a, 80, 24, Instant::now());
+        mouse(&mut a, DESCE, 10, 10);
+        mouse(&mut a, ARRASTA, 10, 0);
+        for _ in 0..30 {
+            let t = a.proximo().unwrap();
+            a.passo(t);
+            desenhar(&mut a, 80, 24, Instant::now());
+        }
+        assert_eq!(a.lugar.topo, fim - 30);
+        assert!(a.texto_selecionado().lines().count() > 10);
+        mouse(&mut a, SOLTA, 10, 0);
+        assert!(a.proximo().is_some_and(|t| t > Instant::now())); // só o aviso
+    }
+
+    #[test]
+    fn mudar_a_largura_fica_na_mesma_parte_da_conversa() {
+        let mut a = App::default();
+        a.mandar("/longa".into(), Instant::now());
+        while let Some(t) = a.proximo() {
+            a.passo(t);
+        }
+        desenhar(&mut a, 120, 30, Instant::now());
+        a.topo = Some(a.lugar.total / 2);
+        let parte = |a: &mut App, w| {
+            let b = desenhar(a, w, 30, Instant::now());
+            let t: String = b.content.iter().map(|c| c.symbol()).collect();
+            t.split("Parte ").nth(1).unwrap().split(' ').next().unwrap().parse::<i32>().unwrap()
+        };
+        let antes = parte(&mut a, 120);
+        for w in [50, 200, 33, 120] {
+            assert!((parte(&mut a, w) - antes).abs() <= 2, "largura {w}");
+        }
+    }
+
+    #[test]
+    fn o_menu_aparece_em_qualquer_tamanho() {
+        let mut a = App::default();
+        a.colar("/");
+        for w in 1..90 {
+            for h in 1..40 {
+                desenhar(&mut a, w, h, Instant::now());
+            }
+        }
+        let b = desenhar(&mut a, 80, 24, Instant::now());
+        let t: String = b.content.iter().map(|c| c.symbol()).collect();
+        assert!(t.contains("› /ajuda") && t.contains(" 1 de 6 "));
+    }
+
+    /// `TELA_REAIS=pasta cargo test`: todo código das respostas reais tem de sair
+    /// idêntico da cópia, em janela estreita e larga.
+    #[test]
+    fn copia_das_respostas_reais() {
+        let Ok(pasta) = std::env::var("TELA_REAIS") else { return };
+        let (mut codigos, mut textos) = (0, 0);
+        for f in std::fs::read_dir(pasta).unwrap() {
+            let md = crate::texto::limpar(&std::fs::read_to_string(f.unwrap().path()).unwrap());
+            let tabela = md.lines().any(|l| l.trim_start().starts_with('|'));
+            let larga = copiar_tudo(&mut com_resposta(&md, 2000));
+            for w in [34, 80] {
+                let copia = copiar_tudo(&mut com_resposta(&md, w));
+                if !tabela {
+                    assert!(copia == larga, "quebra de linha vazou para a cópia");
+                    textos += 1;
+                }
+                if let Some(c) = crate::markdown::ultimo_codigo(&md) {
+                    assert!(copia.contains(c.trim_matches('\n')), "código diferente");
+                    codigos += 1;
+                }
+            }
+        }
+        println!("{codigos} códigos e {textos} textos copiados iguais");
     }
 }

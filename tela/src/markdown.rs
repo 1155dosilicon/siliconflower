@@ -1,63 +1,14 @@
 //! Markdown vira linhas prontas para a tela, já na largura certa.
 use crate::codigo::colorir;
 use crate::diff;
+use crate::linha::{Linha, Pedaco, Trecho, cortar, dobrar, fatiar};
 use crate::tema::*;
-use crate::texto::quebrar;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 use std::borrow::Cow;
-use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-pub type Trecho = (String, Style);
-
-pub fn largura_de(l: &Line) -> usize {
-    l.spans.iter().map(|s| s.content.width()).sum()
-}
-
-/// Corta em qualquer letra, sem procurar espaço: em código o recuo e as colunas importam.
-pub fn cortar(s: &str, largura: usize) -> Vec<Range<usize>> {
-    let (mut ini, mut larg) = (0, 0);
-    let mut out = Vec::new();
-    for (i, g) in s.grapheme_indices(true) {
-        let w = g.width();
-        if larg + w > largura && i > ini {
-            out.push(ini..i);
-            (ini, larg) = (i, 0);
-        }
-        larg += w;
-    }
-    out.push(ini..s.len());
-    out
-}
-
-/// Recorta os trechos pelas faixas do texto todo, mantendo o estilo de cada um.
-pub fn fatiar(trechos: &[Trecho], faixas: &[Range<usize>]) -> Vec<Line<'static>> {
-    let uma = |f: &Range<usize>| {
-        let mut base = 0;
-        let mut spans = Vec::new();
-        for (t, st) in trechos {
-            let (a, b) = (f.start.max(base), f.end.min(base + t.len()));
-            if a < b {
-                spans.push(Span::styled(t[a - base..b - base].to_string(), *st));
-            }
-            base += t.len();
-        }
-        Line::from(spans)
-    };
-    faixas.iter().map(uma).collect()
-}
-
-fn dobrar(trechos: &[Trecho], largura: usize) -> Vec<Line<'static>> {
-    let tudo: String = trechos.iter().map(|t| t.0.as_str()).collect();
-    let mut faixas = quebrar(&tudo, largura.min(u16::MAX as usize) as u16);
-    for f in &mut faixas {
-        f.end = f.start + tudo[f.clone()].trim_end().len();
-    }
-    fatiar(trechos, &faixas)
-}
 
 /// Enquanto a resposta chega, o fim do texto está pela metade: `**neg` viraria
 /// asteriscos na tela e um instante depois negrito. Aqui o fim é completado, ou
@@ -116,7 +67,7 @@ fn completar(s: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{base}{fecha}"))
 }
 
-pub fn montar(texto: &str, largura: u16, chegando: bool) -> Vec<Line<'static>> {
+pub fn montar(texto: &str, largura: u16, chegando: bool) -> Vec<Linha> {
     let texto = if chegando { completar(texto) } else { Cow::Borrowed(texto) };
     let mut m = Montador { largura: largura.max(1) as usize, inicio: true, ..Default::default() };
     for e in Parser::new_ext(&texto, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS) {
@@ -124,9 +75,27 @@ pub fn montar(texto: &str, largura: u16, chegando: bool) -> Vec<Line<'static>> {
     }
     m.soltar();
     if m.out.is_empty() {
-        m.out.push(Line::default());
+        m.out.push(Linha::em_branco());
     }
     m.out
+}
+
+/// Conteúdo do último bloco de código.
+pub fn ultimo_codigo(texto: &str) -> Option<String> {
+    let (mut ultimo, mut atual) = (None, None::<String>);
+    for e in Parser::new(texto) {
+        match e {
+            Event::Start(Tag::CodeBlock(_)) => atual = Some(String::new()),
+            Event::Text(t) => {
+                if let Some(a) = &mut atual {
+                    a.push_str(&t);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => ultimo = atual.take().map(|c| c.trim_end_matches('\n').to_string()),
+            _ => {}
+        }
+    }
+    ultimo
 }
 
 /// O que vai à esquerda do texto: a marca da lista só na primeira linha, a da citação em todas.
@@ -151,7 +120,9 @@ struct Tabela {
 #[derive(Default)]
 struct Montador {
     largura: usize,
-    out: Vec<Line<'static>>,
+    out: Vec<Linha>,
+    /// Próximo número de linha do texto.
+    logica: usize,
     margens: Vec<Margem>,
     /// Nada foi escrito ainda no bloco de fora: não precisa de linha em branco.
     inicio: bool,
@@ -196,7 +167,7 @@ impl Montador {
             Event::Rule => {
                 self.espaco();
                 let w = self.util();
-                self.por(vec![Line::styled("─".repeat(w), Style::new().fg(BORDA))]);
+                self.por(vec![Linha::enfeite("─".repeat(w), Style::new().fg(BORDA))]);
             }
             Event::TaskListMarker(feito) => {
                 let (t, c) = if feito { ("[x] ", SUCESSO) } else { ("[ ] ", TEXTO_FRACO) };
@@ -310,7 +281,7 @@ impl Montador {
                 self.soltar();
                 // item vazio: a marca ainda não foi escrita
                 if self.margens.last().is_some_and(|m| m.primeira.is_some()) {
-                    self.por(vec![Line::default()]);
+                    self.por(vec![Linha::em_branco()]);
                 }
                 self.margens.pop();
                 self.inicio = false;
@@ -346,7 +317,7 @@ impl Montador {
     fn espaco(&mut self) {
         self.soltar();
         if !std::mem::take(&mut self.inicio) {
-            self.por(vec![Line::default()]);
+            self.por(vec![Linha::em_branco()]);
         }
     }
 
@@ -365,21 +336,30 @@ impl Montador {
         self.margens.len() - n.count()
     }
 
-    fn por(&mut self, linhas: Vec<Line<'static>>) {
+    fn por(&mut self, linhas: Vec<Linha>) {
         let de = self.cabem();
+        let base = self.logica;
         for mut l in linhas {
-            let mut spans = Vec::new();
-            for (i, m) in self.margens.iter_mut().enumerate() {
-                let t = m.primeira.take().unwrap_or_else(|| m.resto.clone());
-                if i >= de {
-                    spans.push(Span::styled(t.0, t.1));
+            l.logica += base;
+            self.logica = l.logica + 1;
+            // da direita para a esquerda: o recuo só é texto quando vem antes da marca de um item
+            let mut tem_marca = false;
+            for (i, m) in self.margens.iter_mut().enumerate().rev() {
+                let primeira = m.primeira.take();
+                if i < de {
+                    continue;
+                }
+                if let Some((t, st)) = primeira {
+                    tem_marca = true;
+                    let copia = t.replace('•', "-");
+                    l.antes(t, st, Some(&copia));
+                } else {
+                    let (t, st) = m.resto.clone();
+                    let recuo = tem_marca && t.trim().is_empty();
+                    l.antes(t.clone(), st, recuo.then_some(&t));
                 }
             }
-            spans.append(&mut l.spans);
-            for s in &mut spans {
-                s.style = l.style.patch(s.style);
-            }
-            self.out.push(Line::from(spans));
+            self.out.push(l);
         }
     }
 
@@ -397,7 +377,6 @@ impl Montador {
     }
 
     fn bloco_de_codigo(&mut self, nome: &str, c: &str) {
-        let barra = || Span::styled("│ ", Style::new().fg(BORDA));
         let util = self.util().saturating_sub(2).max(1);
         let mut out = Vec::new();
         let e_diff = nome == "diff" || nome == "patch";
@@ -419,15 +398,15 @@ impl Montador {
                 faixas.extend(cortar(l, util).into_iter().map(|r| base + r.start..base + r.end));
                 base += l.len() + 1;
             }
-            out.extend(fatiar(&trechos, &faixas));
-        }
-        for l in &mut out {
-            l.spans.insert(0, barra());
+            out.extend(fatiar(&trechos, &faixas, false));
         }
         // o diff já se apresenta sozinho
         if !nome.is_empty() && !e_diff {
             let rotulo = nome.graphemes(true).take(util).collect::<String>();
-            out.insert(0, Line::from(vec![barra(), Span::styled(rotulo, Style::new().fg(TEXTO_FRACO))]));
+            out.insert(0, Linha::enfeite(rotulo, Style::new().fg(TEXTO_FRACO)));
+        }
+        for l in &mut out {
+            l.antes("│ ", Style::new().fg(BORDA), None);
         }
         self.inicio = false;
         self.por(out);
@@ -443,7 +422,7 @@ impl Montador {
             c.1 = c.1.add_modifier(Modifier::BOLD);
         }
         let natural = |i: usize| {
-            let celula = |l: &Vec<Vec<Trecho>>| l.get(i).map_or(0, |c| dobrar(c, 10_000).iter().map(largura_de).max().unwrap_or(0));
+            let celula = |l: &Vec<Vec<Trecho>>| l.get(i).map_or(0, |c| dobrar(c, 10_000).iter().map(Linha::largura).max().unwrap_or(0));
             t.linhas.iter().map(celula).max().unwrap_or(0).max(1)
         };
         let mut col: Vec<usize> = (0..n).map(natural).collect();
@@ -458,33 +437,40 @@ impl Montador {
         let borda = Style::new().fg(BORDA);
         let regua = |a: &str, m: &str, f: &str| {
             let meio: Vec<String> = col.iter().map(|w| "─".repeat(w + 2)).collect();
-            Line::from(Span::styled(format!("{a}{}{f}", meio.join(m)), borda))
+            Linha::enfeite(format!("{a}{}{f}", meio.join(m)), borda)
         };
-        let linhas: Vec<Vec<Vec<Line>>> =
+        let linhas: Vec<Vec<Vec<Linha>>> =
             t.linhas.iter().map(|l| (0..n).map(|i| l.get(i).map_or(Vec::new(), |c| dobrar(c, col[i]))).collect()).collect();
-        let altas = linhas.iter().skip(1).any(|l: &Vec<Vec<Line>>| l.iter().any(|c| c.len() > 1));
+        let altas = linhas.iter().skip(1).any(|l: &Vec<Vec<Linha>>| l.iter().any(|c| c.len() > 1));
         let mut out = vec![regua("┌", "┬", "┐")];
         for (j, l) in linhas.iter().enumerate() {
             if j == 1 || (j > 1 && altas) {
                 out.push(regua("├", "┼", "┤"));
             }
             for y in 0..l.iter().map(Vec::len).max().unwrap_or(1).max(1) {
-                let mut spans = vec![Span::styled("│", borda)];
+                let mut linha = Linha { logica: j, ..Linha::enfeite("│", borda) };
                 for (i, c) in l.iter().enumerate() {
-                    let vazia = Line::default();
-                    let c = c.get(y).unwrap_or(&vazia);
-                    let sobra = col[i].saturating_sub(largura_de(c));
+                    let c = c.get(y).cloned().unwrap_or_default();
+                    let sobra = col[i].saturating_sub(c.largura());
                     let esq = match t.lados[i] {
                         Alignment::Right => sobra,
                         Alignment::Center => sobra / 2,
                         _ => 0,
                     };
-                    spans.push(Span::raw(" ".repeat(esq + 1)));
-                    spans.extend(c.spans.iter().cloned());
-                    spans.push(Span::raw(" ".repeat(sobra - esq + 1)));
-                    spans.push(Span::styled("│", borda));
+                    linha.spans.push(Span::raw(" ".repeat(esq + 1)));
+                    let col = linha.largura();
+                    linha.pedacos.extend(c.pedacos.into_iter().map(|mut p| {
+                        // `<br>` dentro da célula
+                        if y > 0 && p.cola.is_empty() && c.logica > 0 {
+                            p.cola = " ".into();
+                        }
+                        Pedaco { col: col + p.col, celula: i, ..p }
+                    }));
+                    linha.spans.extend(c.spans);
+                    linha.spans.push(Span::raw(" ".repeat(sobra - esq + 1)));
+                    linha.spans.push(Span::styled("│", borda));
                 }
-                out.push(Line::from(spans));
+                out.push(linha);
             }
         }
         out.push(regua("└", "┴", "┘"));
@@ -495,13 +481,14 @@ impl Montador {
     fn tabela_em_fichas(&mut self, t: Tabela) {
         let (cabeca, corpo) = t.linhas.split_first().expect("a tabela tem cabeçalho");
         let w = self.util();
-        let mut out = Vec::new();
         if corpo.is_empty() {
-            out.extend(cabeca.iter().flat_map(|c| dobrar(c, w)));
+            for c in cabeca {
+                self.por(dobrar(c, w));
+            }
         }
         for (j, l) in corpo.iter().enumerate() {
             if j > 0 {
-                out.push(Line::styled("─".repeat(w.min(12)), Style::new().fg(BORDA)));
+                self.por(vec![Linha::enfeite("─".repeat(w.min(12)), Style::new().fg(BORDA))]);
             }
             for (i, c) in l.iter().enumerate() {
                 let mut ficha = cabeca.get(i).cloned().unwrap_or_default();
@@ -509,10 +496,9 @@ impl Montador {
                     ficha.push((": ".into(), Style::new()));
                 }
                 ficha.extend(c.iter().cloned());
-                out.extend(dobrar(&ficha, w));
+                self.por(dobrar(&ficha, w));
             }
         }
-        self.por(out);
     }
 }
 
@@ -583,7 +569,7 @@ mod tests {
             let s = crate::texto::limpar(&std::fs::read_to_string(&a).unwrap());
             for w in [8, 18, 40, 78, 140] {
                 let l = montar(&s, w, false);
-                assert!(l.iter().all(|l| largura_de(l) <= w as usize), "{a:?} passa de {w}");
+                assert!(l.iter().all(|l| l.largura() <= w as usize), "{a:?} passa de {w}");
             }
             let junto: String = linhas(&s, 5000).concat();
             let letras = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
