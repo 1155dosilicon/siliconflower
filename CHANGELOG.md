@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-18
+
 ### Alterado
 - **Administrador só por `pkexec`**: `sudo`, `su` e `doas` são recusados com a orientação de usar `pkexec`, que pede a senha em uma janela; uma regra `allow` que cite `sudo` libera de novo (`src/command-risk.ts`).
 - **Modelo barrado não se libera sozinho**: comando que mexe no `config.json` do siliconflower ou usa `--bypass-permissions` pergunta antes, a recusa manda parar e avisar o usuário, e o `config.json` padrão fica bloqueado mesmo com `SILICONFLOWER_DATA_DIR` (`src/command-risk.ts`, `src/fs-util.ts`).
