@@ -1,4 +1,4 @@
-import { createStyler, type Styler } from "./ansi.js";
+import { createStyler, stripControls, type Styler } from "./ansi.js";
 
 /**
  * Renders inline Markdown spans (`code`, **bold**, *italic*, ~~strike~~, [label](url)) to ANSI.
@@ -13,10 +13,12 @@ export function renderInlineMarkdown(text: string, s: Styler): string {
       }
       return seg
         .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, url: string) => `${s.cyan(label)} ${s.gray(`(${url})`)}`)
-        .replace(/\*\*([^*\n]+)\*\*/g, (_, inner: string) => s.bold(inner))
-        .replace(/__([^_\n]+)__/g, (_, inner: string) => s.bold(inner))
-        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, (_, pre: string, inner: string) => `${pre}${s.italic(inner)}`)
-        .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, (_, pre: string, inner: string) => `${pre}${s.italic(inner)}`);
+        .replace(/\*\*(?!\s)([^*\n]*[^*\s])\*\*/g, (_, inner: string) => s.bold(inner))
+        .replace(/(?<!\w)__(?!\s)([^_\n]*[^_\s])__(?!\w)/g, (_, inner: string) => s.bold(inner))
+        // Without colors there is no strikethrough: keep the markers so the meaning survives.
+        .replace(/~~(?![\s~])([^~\n]*[^~\s])~~/g, (raw: string, inner: string) => (s.enabled ? s.strike(inner) : raw))
+        .replace(/(^|[\s(])\*(?!\s)([^*\n]*[^*\s])\*(?=[\s).,!?:;]|$)/g, (_, pre: string, inner: string) => `${pre}${s.italic(inner)}`)
+        .replace(/(^|[\s(])_(?!\s)([^_\n]*[^_\s])_(?=[\s).,!?:;]|$)/g, (_, pre: string, inner: string) => `${pre}${s.italic(inner)}`);
     })
     .join("");
 }
@@ -27,7 +29,8 @@ export function renderInlineMarkdown(text: string, s: Styler): string {
  */
 export class StreamingMarkdownRenderer {
   private buffer = "";
-  private inFence = false;
+  /** Marker that opened the current code block (``` or ~~~); empty outside a block. */
+  private fence = "";
   private fenceLang = "";
   private readonly s: Styler;
 
@@ -57,22 +60,35 @@ export class StreamingMarkdownRenderer {
     return `${this.renderLine(line)}\n`;
   }
 
-  private renderLine(line: string): string {
+  /** Renders the incomplete last line without consuming it (live preview while streaming). */
+  preview(): string {
+    if (!this.buffer) return "";
+    const { fence, fenceLang } = this;
+    const rendered = this.renderLine(this.buffer);
+    this.fence = fence;
+    this.fenceLang = fenceLang;
+    return rendered;
+  }
+
+  private renderLine(raw: string): string {
     const s = this.s;
-    const fence = /^(\s*)```(.*)$/.exec(line);
-    if (fence) {
-      if (!this.inFence) {
-        this.inFence = true;
+    const line = stripControls(raw);
+    const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    const closes = fence && this.fence && fence[1]!.startsWith(this.fence) && !fence[2]!.trim();
+    const opens = fence && !this.fence && !(fence[1]![0] === "`" && fence[2]!.includes("`"));
+    if (closes || opens) {
+      if (opens) {
+        this.fence = fence[1]!;
         this.fenceLang = fence[2]!.trim().toLowerCase();
         const label = this.fenceLang ? ` ${this.fenceLang} ` : "";
         return s.gray(`┌──${label}────────────────────────`);
       }
-      this.inFence = false;
+      this.fence = "";
       this.fenceLang = "";
       return s.gray("└──────────────────────────────");
     }
 
-    if (this.inFence) {
+    if (this.fence) {
       if (this.fenceLang === "diff") {
         if (line.startsWith("+") && !line.startsWith("+++")) return `${s.gray("│ ")}${s.green(line)}`;
         if (line.startsWith("-") && !line.startsWith("---")) return `${s.gray("│ ")}${s.red(line)}`;

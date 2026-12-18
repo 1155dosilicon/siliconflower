@@ -6,6 +6,16 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **Rascunho perdido no prompt**: o texto digitado e não enviado sobrevive ao fim de uma tarefa em background, ao Ctrl+L e ao fim do turno (`src/cli/prompt.ts`, `src/cli/index.ts`).
+- **Digitação misturada com a resposta**: durante o turno, o ajuste digitado fica em uma linha própria no rodapé, redesenhada abaixo da saída (`LiveRegion` em `src/cli/index.ts`).
+- **Comando podia apagar a tela**: sequências de controle do terminal são removidas da saída ao vivo, do texto do modelo, dos diffs, dos erros e das perguntas (`stripControls` em `src/cli/ansi.ts`).
+- **Resposta parcial invisível**: o parágrafo em andamento aparece enquanto chega, e cancelar o turno mantém na tela o que já foi recebido.
+- **Emoji e CJK no prompt**: a largura é contada em células do terminal (cursor no lugar certo, sem separadores órfãos), e setas, Backspace e Delete andam por caractere inteiro.
+- **Markdown**: `2 * 3 * 4` mantém os asteriscos, `~~riscado~~` sai riscado e blocos `~~~` são reconhecidos (`src/cli/markdown.ts`).
+- **`thinking:` fora de ordem**: aparece antes da resposta, não depois.
+- **`/help` e barra de status**: descrições alinhadas e quebra de linha só entre palavras ou itens.
+
 ## [0.22.0] - 2026-12-17
 
 ### Adicionado

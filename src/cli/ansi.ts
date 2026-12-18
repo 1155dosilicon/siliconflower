@@ -17,6 +17,7 @@ export interface Styler {
   bold: (s: string) => string;
   dim: (s: string) => string;
   italic: (s: string) => string;
+  strike: (s: string) => string;
   magenta: (s: string) => string;
   brightMagenta: (s: string) => string;
   cyan: (s: string) => string;
@@ -36,6 +37,7 @@ export function createStyler(enabled = colorsEnabled()): Styler {
     bold: wrap("\x1b[1m"),
     dim: wrap("\x1b[2m"),
     italic: wrap("\x1b[3m"),
+    strike: wrap("\x1b[9m"),
     magenta: wrap("\x1b[35m"),
     brightMagenta: wrap("\x1b[95m"),
     cyan: wrap("\x1b[36m"),
@@ -65,7 +67,7 @@ export function extractDiffFromToolResult(result: string): string | undefined {
 
 /** Colors a unified diff for the terminal: additions green, removals red, hunks cyan. */
 export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     ", maxLines = 240): string {
-  const lines = diff.split(/\r?\n/);
+  const lines = stripControls(diff).split("\n");
   const rendered: string[] = [];
   let oldNo = 0;
   let newNo = 0;
@@ -114,8 +116,91 @@ export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     "
   return rendered.join("\n");
 }
 
+/**
+ * Removes terminal control sequences (CSI, OSC, DCS...) and control characters from untrusted
+ * text (command output, model text, file contents), keeping only line breaks and tabs. Without
+ * this, a command that runs `clear` would erase the user's screen.
+ */
+export function stripControls(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\x1b[\]PX^_][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]?/g, "")
+    .replace(/\x1b[ -/]*[0-~]?/g, "")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+const SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+/** Latin text and box drawing: every UTF-16 unit is exactly one terminal cell. */
+const SINGLE_CELL_ONLY = /^[\u0000-\u02ff\u2500-\u257f]*$/;
+const ZERO_WIDTH = /^[\p{M}\u200b-\u200d\u2060\ufeff]+$/u;
+const EMOJI = /^\p{Emoji_Presentation}|\ufe0f/u;
+const EAST_ASIAN_WIDE =
+  /^[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]/u;
+
+/** User-perceived characters: an emoji with modifiers or a letter with accents is one item. */
+export function graphemes(text: string): string[] {
+  return Array.from(SEGMENTER.segment(text), (part) => part.segment);
+}
+
+/** Terminal cells taken by one grapheme (0, 1 or 2). */
+function graphemeWidth(grapheme: string): number {
+  if (ZERO_WIDTH.test(grapheme)) return 0;
+  return EMOJI.test(grapheme) || EAST_ASIAN_WIDE.test(grapheme) ? 2 : 1;
+}
+
+/** Terminal cells taken by the text, ignoring ANSI styles (emoji and CJK take two). */
 export function visibleLength(text: string): number {
-  return [...stripAnsi(text)].length;
+  const plain = stripAnsi(text);
+  if (SINGLE_CELL_ONLY.test(plain)) return plain.length;
+  return graphemes(plain).reduce((sum, grapheme) => sum + graphemeWidth(grapheme), 0);
+}
+
+/**
+ * Cell offset (`row * columns + col`) where the text ends in a terminal of that width. It
+ * includes the blank cell left when a wide character does not fit at the end of a row.
+ */
+export function wrappedLength(text: string, columns: number): number {
+  const width = Math.max(1, columns);
+  const plain = stripAnsi(text);
+  if (SINGLE_CELL_ONLY.test(plain)) return plain.length;
+  let offset = 0;
+  for (const grapheme of graphemes(plain)) {
+    const cells = Math.min(graphemeWidth(grapheme), width);
+    const col = offset % width;
+    if (cells === 2 && col === width - 1) offset++;
+    offset += cells;
+  }
+  return offset;
+}
+
+/** Cuts plain text to at most `cells` terminal cells, marking the cut with `…`. */
+export function clipCells(text: string, cells: number, keep: "start" | "end" = "start"): string {
+  if (visibleLength(text) <= cells) return text;
+  const parts = graphemes(text);
+  if (keep === "end") parts.reverse();
+  const kept: string[] = [];
+  let used = 1;
+  for (const part of parts) {
+    used += graphemeWidth(part);
+    if (used > cells) break;
+    kept.push(part);
+  }
+  return keep === "end" ? `…${kept.reverse().join("")}` : `${kept.join("")}…`;
+}
+
+/** Joins items into lines of at most `columns` cells, breaking only between items. */
+export function wrapItems(items: readonly string[], separator: string, columns: number): string[] {
+  const lines: string[] = [];
+  for (const item of items) {
+    const last = lines[lines.length - 1];
+    if (last !== undefined && visibleLength(last) + separator.length + visibleLength(item) <= columns) {
+      lines[lines.length - 1] = `${last}${separator}${item}`;
+    } else {
+      lines.push(item);
+    }
+  }
+  return lines;
 }
 
 export function divider(columns = process.stdout.columns ?? 80, styler = createStyler()): string {

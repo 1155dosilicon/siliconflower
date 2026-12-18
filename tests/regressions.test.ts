@@ -1,6 +1,6 @@
-import { describe, expect, test, afterAll } from "bun:test";
+import { describe, expect, test, afterAll, afterEach } from "bun:test";
 import { writeFile, readFile, rm, readdir, mkdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runShell, withoutSecrets } from "../src/shell.js";
@@ -21,8 +21,13 @@ import { getBackgroundTask, killAllBackgroundTasks, startBackgroundCommand } fro
 import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.js";
 import { EventEmitter } from "node:events";
 import { REPEAT_STOP_AT, TurnBudget } from "../src/turn-limits.js";
-import { computePromptLayout, readPrompt, visualRowCount } from "../src/cli/prompt.js";
-import { createStyler } from "../src/cli/ansi.js";
+import { computePromptLayout, readPrompt, visualRowCount, type PromptEvent, type PromptOptions } from "../src/cli/prompt.js";
+import { createStyler, clipCells, formatUnifiedDiff, stripAnsi, stripControls, visibleLength, wrapItems, wrappedLength } from "../src/cli/ansi.js";
+import { handleSlashCommand } from "../src/cli/commands.js";
+import { LiveRegion, tailLines } from "../src/cli/index.js";
+import { renderMarkdown, StreamingMarkdownRenderer } from "../src/cli/markdown.js";
+import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+import { PTY_AVAILABLE, ptyTestName, startPty, type PtyProcess } from "./helpers/pty.js";
 
 const tmp = join(tmpdir(), `sf_regressions_${Date.now()}`);
 
@@ -2905,4 +2910,222 @@ test("preserva", async () => {
       await session.close();
     }
   });
+});
+
+const plain = createStyler(false);
+
+function fakeTty(columns = 80, rows = 24) {
+  let written = "";
+  const output = Object.assign(new EventEmitter(), {
+    isTTY: true,
+    columns,
+    rows,
+    write: (text: string) => {
+      written += text;
+      return true;
+    },
+  }) as unknown as NodeJS.WriteStream;
+  return { output, take: () => { const text = written; written = ""; return text; } };
+}
+
+function openPrompt(extra: Partial<PromptOptions> = {}) {
+  const input = Object.assign(new EventEmitter(), { isTTY: true, setRawMode: () => {}, resume: () => {}, pause: () => {} }) as unknown as NodeJS.ReadStream;
+  const tty = fakeTty();
+  const result: Promise<PromptEvent> = readPrompt({
+    input,
+    output: tty.output,
+    styler: plain,
+    history: [],
+    getStatusBar: () => "status",
+    onCycleMode: () => {},
+    onCycleReasoning: () => {},
+    ...extra,
+  });
+  return { result, ...tty, key: (data: string) => void input.emit("data", Buffer.from(data)) };
+}
+
+describe("CLI: largura e controle de terminal", () => {
+  test("emoji e CJK ocupam duas células", () => {
+    expect(visibleLength("ação")).toBe(4);
+    expect(visibleLength("日本語")).toBe(6);
+    expect(visibleLength("🎉 ok")).toBe(5);
+    expect(visibleLength("👩‍💻")).toBe(2);
+    expect(visibleLength("e\u0301")).toBe(1);
+    // A wide character that does not fit leaves a blank cell and goes to the next row.
+    expect(wrappedLength("abc日", 4)).toBe(6);
+    expect(visualRowCount("日日日", 5)).toBe(2);
+    expect(visualRowCount("日日日", 3)).toBe(3);
+    expect(clipCells("日本語", 5)).toBe("日本…");
+    expect(clipCells("abcdef", 4, "end")).toBe("…def");
+  });
+
+  test("sequências de controle não passam para a tela", () => {
+    expect(stripControls("a\x1b[2J\x1b[Hb\x1b]52;c;eA==\x07c\x1b[31md\x1b[0m\x9b")).toBe("abcd");
+    expect(tailLines("antes\n\x1b[2J\x1b[Htela\n", 3, 80)).toEqual(["antes", "tela"]);
+    expect(tailLines("10%\r50%\r100%\r\nfim", 3, 80)).toEqual(["100%", "fim"]);
+    expect(formatUnifiedDiff("@@ -1 +1 @@\n+x\x1b[2J", plain)).not.toContain("\x1b");
+    expect(renderMarkdown("oi\x1b[2J\n", plain)).toBe("oi\n");
+  });
+
+  test("barra de status quebra só entre itens", () => {
+    expect(wrapItems(["Model: x", "Tools: 3", "Tokens: 20"], "  ", 20)).toEqual(["Model: x  Tools: 3", "Tokens: 20"]);
+  });
+});
+
+describe("CLI: markdown", () => {
+  test("asteriscos de conta ficam no texto", () => {
+    expect(renderMarkdown("2 * 3 * 4 e 2 ** 3 ** 4", plain)).toBe("2 * 3 * 4 e 2 ** 3 ** 4\n");
+    expect(renderMarkdown("*a* **b** foo__bar__baz", plain)).toBe("a b foo__bar__baz\n");
+  });
+
+  test("riscado e bloco com til", () => {
+    expect(renderMarkdown("~~velho~~", createStyler(true))).toContain("\x1b[9mvelho\x1b[0m");
+    expect(renderMarkdown("~~velho~~", plain)).toBe("~~velho~~\n");
+    const block = renderMarkdown("~~~py\n```\n**x**\n~~~\n**y**", plain).split("\n");
+    expect(block[0]).toContain("┌── py ");
+    expect(block.slice(1, 3)).toEqual(["│ ```", "│ **x**"]);
+    expect(block[3]).toContain("└──");
+    expect(block[4]).toBe("y");
+  });
+
+  test("prévia da linha incompleta não altera o estado", () => {
+    const md = new StreamingMarkdownRenderer(plain);
+    md.push("```ts");
+    expect(md.preview()).toContain("┌── ts");
+    expect(md.push("\nconst a = 1;\n")).toContain("│ const a = 1;");
+  });
+});
+
+describe("CLI: prompt", () => {
+  test("setas, Backspace e Delete não partem emoji", async () => {
+    const p = openPrompt();
+    p.key("a🎉b");
+    p.key("\x1b[D");
+    p.key("\x1b[D");
+    p.key("X");
+    p.key("\x1b[3~");
+    p.key("👩‍💻");
+    p.key("\x7f");
+    p.key("\r");
+    expect(await p.result).toEqual({ type: "submit", text: "aXb" });
+  });
+
+  test("cursor depois de texto largo fica na célula certa", async () => {
+    const p = openPrompt();
+    p.take();
+    p.key("日本🎉");
+    expect(p.take().endsWith("\r\x1b[8C")).toBe(true);
+    p.key("\r");
+    await p.result;
+  });
+
+  test("wakeup e Ctrl+L devolvem o rascunho, e o prompt seguinte começa com ele", async () => {
+    let emit = (_text: string) => {};
+    const p = openPrompt({ subscribeWakeup: (fn) => { emit = fn; return () => {}; } });
+    p.key("meu rascunho");
+    emit("tarefa pronta");
+    expect(await p.result).toEqual({ type: "wakeup", text: "tarefa pronta", draft: "meu rascunho" });
+
+    const next = openPrompt({ initialText: "meu rascunho" });
+    next.key("!");
+    next.key("\x0c");
+    expect(await next.result).toEqual({ type: "clear", draft: "meu rascunho!" });
+  });
+});
+
+describe("CLI: rodapé do turno", () => {
+  test("a saída entra acima do texto digitado", () => {
+    const { output, take } = fakeTty();
+    const live = new LiveRegion(output, plain);
+    live.typed = "rascunho";
+    live.update();
+    expect(take()).toBe("> rascunho");
+    live.print("linha 1\n");
+    expect(take()).toBe("\r\x1b[Jlinha 1\n> rascunho");
+    live.suspend();
+    expect(take()).toBe("\r\x1b[J");
+    live.resume();
+    expect(take()).toBe("> rascunho");
+  });
+
+  test("parágrafo maior que a tela mostra só o fim", () => {
+    const { output, take } = fakeTty(20, 12);
+    const live = new LiveRegion(output, plain);
+    live.partial = `${"x".repeat(400)}FIM`;
+    live.update();
+    const drawn = take();
+    expect(drawn.endsWith("FIM")).toBe(true);
+    expect(visualRowCount(drawn, 20)).toBeLessThanOrEqual(4);
+  });
+});
+
+test("/help alinha as descrições e cabe na largura do terminal", async () => {
+  for (const columns of [50, 82, 120]) {
+    let text = "";
+    const session = { cwd: tempDir() } as unknown as AgentSession;
+    await handleSlashCommand("/help", { session, write: (t) => void (text += t), clearScreen: () => {}, styler: plain, columns });
+    const lines = text.split("\n");
+    const at = (label: string) => lines.find((line) => line.includes(label))!.indexOf(label);
+    if (columns >= 82) {
+      expect(at("mostra ou troca")).toBe(at("alterna o modo"));
+      expect(at("ativa um agente")).toBe(at("alterna o modo"));
+    }
+    for (const line of lines.filter((l) => l.startsWith("  "))) expect(visibleLength(line)).toBeLessThanOrEqual(columns);
+  }
+});
+
+const dirs: string[] = [];
+const providers: FakeProvider[] = [];
+const ptys: PtyProcess[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "sf-interface-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  for (const pty of ptys.splice(0)) await pty.close();
+  for (const provider of providers.splice(0)) await provider.close();
+});
+
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+async function openCli(scripts: FakeScript[]): Promise<PtyProcess> {
+  const provider = await startFakeProvider(scripts);
+  providers.push(provider);
+  const dataDir = tempDir();
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: provider.baseURL, apiKey: "k", model: "fake", reasoning: "high", mcpServers: {} }));
+  const pty = startPty({
+    command: [process.execPath, join(import.meta.dir, "..", "src", "index.tsx")],
+    cwd: tempDir(),
+    env: { SILICONFLOWER_DATA_DIR: dataDir, SILICONFLOWER_NO_UPDATE_CHECK: "1" },
+  });
+  ptys.push(pty);
+  await pty.waitFor(/Model:/, 20_000);
+  return pty;
+}
+
+describe("CLI real em PTY: rascunho e cancelamento", () => {
+  const ptyTest = test.skipIf(!PTY_AVAILABLE);
+
+  ptyTest(ptyTestName("texto digitado durante a resposta volta no prompt seguinte"), async () => {
+    const pty = await openCli([{ kind: "text", text: "", pieces: ["um\n", "dois\n", "tres\n"], chunkDelayMs: 700 }]);
+    pty.send("oi\r");
+    await pty.waitFor(/um\n/);
+    pty.send("rascunho");
+    await pty.waitFor(/tres[\s\S]*> rascunho\n[─]+\nModel:/);
+  }, 45_000);
+
+  ptyTest(ptyTestName("Esc mantém na tela o parágrafo parcial"), async () => {
+    const pty = await openCli([{ kind: "text", text: "", pieces: ["texto sem quebra ", "nunca chega"], chunkDelayMs: 8000 }]);
+    pty.send("oi\r");
+    await pty.waitFor(/texto sem quebra/);
+    pty.send("\x1b");
+    const text = stripAnsi(await pty.waitFor(/\[cancelando\.\.\.\]/));
+    expect(text).toMatch(/texto sem quebra \n\n\[cancelando/);
+  }, 45_000);
 });

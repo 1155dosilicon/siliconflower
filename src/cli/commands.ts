@@ -10,13 +10,15 @@ import { catalogSummary } from "../providers/catalog.js";
 import type { AgentSession } from "../session.js";
 import { loadSkills } from "../skills.js";
 import { REASONING_LEVELS, type ReasoningLevel } from "../types.js";
-import { createStyler, formatUnifiedDiff, type Styler } from "./ansi.js";
+import { createStyler, formatUnifiedDiff, visibleLength, wrapItems, type Styler } from "./ansi.js";
 
 export interface SlashCommandContext {
   session: AgentSession;
   write: (text: string) => void;
   clearScreen: () => void;
   styler?: Styler;
+  /** Terminal width used to wrap `/help`; without it, lines are not wrapped. */
+  columns?: number;
   doctor?: typeof runDoctor;
 }
 
@@ -182,6 +184,21 @@ function oneLine(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
+const HELP_COLUMN = 30;
+
+/** One `/help` entry: command, then the description aligned in a column and wrapped between words. */
+function helpRow(command: string, description: string, columns = Infinity): string[] {
+  // Too narrow for two columns: the description goes below, with a small indent.
+  const column = columns >= HELP_COLUMN + 30 ? HELP_COLUMN : 6;
+  const indent = " ".repeat(column);
+  const lines = wrapItems(description.split(" "), " ", Math.max(10, columns - column)).map((line) => `${indent}${line}`);
+  const head = `  ${command}`;
+  const width = visibleLength(head);
+  if (!command) return lines;
+  if (width + 1 > column) return [head, ...lines];
+  return [`${head}${" ".repeat(column - width)}${lines[0]!.slice(column)}`, ...lines.slice(1)];
+}
+
 export async function handleSlashCommand(raw: string, ctx: SlashCommandContext): Promise<SlashResult> {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("/")) return "not_command";
@@ -234,29 +251,29 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       const customCommands = await loadCommands(session.cwd, { reserved: SLASH_COMMANDS.map((c) => c.name) });
       const lines = [
         s.bold(s.blue("Comandos disponíveis:")),
-        `  ${s.cyan("/mode")} [prog|sistema|plano]   alterna o modo (atalho: ${s.yellow("Shift+Tab")})`,
-        `  ${s.cyan("/model")} [id]                 mostra ou troca o modelo em tempo real`,
-        `  ${s.cyan("/reasoning")} [nível]            alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`,
-        `  ${s.cyan("/agent")} [nome|off]           ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`,
-        `  ${s.cyan("/commands")}                     lista comandos / customizados (~/.siliconflower/commands e .siliconflower/commands)`,
-        `  ${s.cyan("/cost")}                         tokens e custo em dinheiro do turno e da sessão (preços no config.json)`,
-        `  ${s.cyan("/permissions")} [allow|ask|deny|remove <regra> | reset | bypass [on|off|save]]  regras de permissão e bypass`,
-        `  ${s.cyan("/hooks")}                        hooks efetivos por evento e origem`,
-        `  ${s.cyan("/tasks")} [id | stop <id|all>]   tarefas em background e subagentes da sessão`,
-        `  ${s.cyan("/new")}                          inicia uma nova conversa`,
-        `  ${s.cyan("/compact")}                      resume o histórico antigo por LLM (ou compactação determinística)`,
-        `  ${s.cyan("/undo")}                         desfaz os arquivos e o histórico do último turno`,
-        `  ${s.cyan("/diff")}                         mostra o diff acumulado desta sessão`,
-        `  ${s.cyan("/conversations")}                lista conversas salvas do projeto`,
-        `  ${s.cyan("/resume")} <n|id>                reabre uma conversa salva`,
-        `  ${s.cyan("/mcp")}                          status dos servidores MCP e ferramentas`,
-        `  ${s.cyan("/skills")}                       lista skills carregadas`,
-        `  ${s.cyan("/doctor")} [--fix]               roda o diagnóstico do ambiente`,
-        `  ${s.cyan("/logs")} [linhas]                mostra últimas linhas do log`,
-        `  ${s.cyan("/mcp:<servidor>:<prompt>")} [args] executa um prompt MCP (arg=valor)`,
-        `  ${s.gray("/mcp <servidor> | /mcp reconnect|on|off <servidor> | resources|prompts [servidor]")}`,
-        `  ${s.cyan("/clear")}                        limpa a tela (${s.yellow("Ctrl+L")})`,
-        `  ${s.cyan("/exit")}                         encerra o siliconflower (${s.yellow("Ctrl+D")})`,
+        ...helpRow(`${s.cyan("/mode")} [prog|sistema|plano]`, `alterna o modo (atalho: ${s.yellow("Shift+Tab")})`, ctx.columns),
+        ...helpRow(`${s.cyan("/model")} [id]`, `mostra ou troca o modelo em tempo real`, ctx.columns),
+        ...helpRow(`${s.cyan("/reasoning")} [nível]`, `alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`, ctx.columns),
+        ...helpRow(`${s.cyan("/agent")} [nome|off]`, `ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`, ctx.columns),
+        ...helpRow(`${s.cyan("/commands")}`, `lista comandos / customizados (~/.siliconflower/commands e .siliconflower/commands)`, ctx.columns),
+        ...helpRow(`${s.cyan("/cost")}`, `tokens e custo em dinheiro do turno e da sessão (preços no config.json)`, ctx.columns),
+        ...helpRow(`${s.cyan("/permissions")} [allow|ask|deny|remove <regra>]`, `regras de permissão (também: reset, bypass [on|off|save])`, ctx.columns),
+        ...helpRow(`${s.cyan("/hooks")}`, `hooks efetivos por evento e origem`, ctx.columns),
+        ...helpRow(`${s.cyan("/tasks")} [id | stop <id|all>]`, `tarefas em background e subagentes da sessão`, ctx.columns),
+        ...helpRow(`${s.cyan("/new")}`, `inicia uma nova conversa`, ctx.columns),
+        ...helpRow(`${s.cyan("/compact")}`, `resume o histórico antigo por LLM (ou compactação determinística)`, ctx.columns),
+        ...helpRow(`${s.cyan("/undo")}`, `desfaz os arquivos e o histórico do último turno`, ctx.columns),
+        ...helpRow(`${s.cyan("/diff")}`, `mostra o diff acumulado desta sessão`, ctx.columns),
+        ...helpRow(`${s.cyan("/conversations")}`, `lista conversas salvas do projeto`, ctx.columns),
+        ...helpRow(`${s.cyan("/resume")} <n|id>`, `reabre uma conversa salva`, ctx.columns),
+        ...helpRow(`${s.cyan("/mcp")}`, `status dos servidores MCP e ferramentas`, ctx.columns),
+        ...helpRow("", s.gray("também: /mcp <servidor>, /mcp reconnect|on|off <servidor>, /mcp resources|prompts [servidor]"), ctx.columns),
+        ...helpRow(`${s.cyan("/skills")}`, `lista skills carregadas`, ctx.columns),
+        ...helpRow(`${s.cyan("/doctor")} [--fix]`, `roda o diagnóstico do ambiente`, ctx.columns),
+        ...helpRow(`${s.cyan("/logs")} [linhas]`, `mostra últimas linhas do log`, ctx.columns),
+        ...helpRow(`${s.cyan("/mcp:<servidor>:<prompt>")} [args]`, `executa um prompt MCP (arg=valor)`, ctx.columns),
+        ...helpRow(`${s.cyan("/clear")}`, `limpa a tela (${s.yellow("Ctrl+L")})`, ctx.columns),
+        ...helpRow(`${s.cyan("/exit")}`, `encerra o siliconflower (${s.yellow("Ctrl+D")})`, ctx.columns),
       ];
       if (customCommands.length) {
         lines.push("", s.bold(s.blue("Comandos do usuário:")));

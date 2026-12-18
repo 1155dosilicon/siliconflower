@@ -1,13 +1,14 @@
 import { createInterface } from "node:readline/promises";
 import type { CompletionResult } from "../services/completion.js";
-import { createStyler, divider, visibleLength, type Styler } from "./ansi.js";
+import { createStyler, divider, graphemes, wrapItems, wrappedLength, type Styler } from "./ansi.js";
 
 export type PromptEvent =
   | { type: "submit"; text: string }
   | { type: "eof" }
-  | { type: "clear" }
+  /** `draft` is the text typed and not submitted yet; give it back through `initialText`. */
+  | { type: "clear"; draft?: string }
   /** A background task finished while waiting for input: the text starts a new turn. */
-  | { type: "wakeup"; text: string };
+  | { type: "wakeup"; text: string; draft?: string };
 
 export interface PromptOptions {
   input?: NodeJS.ReadStream;
@@ -15,6 +16,8 @@ export interface PromptOptions {
   styler?: Styler;
   placeholder?: string;
   history: string[];
+  /** Unsent text that the prompt starts with. */
+  initialText?: string;
   getStatusBar: () => string;
   onCycleMode: () => void;
   onCycleReasoning: () => void;
@@ -44,8 +47,7 @@ export function sanitizePastedText(raw: string): string {
 /** Number of physical terminal rows a single logical line occupies at `columns` width. */
 export function visualRowCount(line: string, columns: number): number {
   const width = Math.max(1, columns);
-  const len = visibleLength(line);
-  return Math.max(1, Math.ceil(len / width));
+  return Math.max(1, Math.ceil(wrappedLength(line, width) / width));
 }
 
 export interface PromptCursorLayout {
@@ -108,8 +110,8 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
   }
 
   return new Promise<PromptEvent>((resolve) => {
-    let text = "";
-    let cursor = 0;
+    let text = opts.initialText ?? "";
+    let cursor = text.length;
     let historyIndex = opts.history.length;
     let draft = "";
     let pasting = false;
@@ -117,7 +119,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     let renderedLines = 0;
     /** Box lines and cursor position of the last draw, to recompute row offsets after a resize. */
     let drawnLines: string[] = [];
-    let drawnCursorCharPos = 0;
+    let drawnBeforeCursor = "";
     let unsubscribeWakeup: (() => void) | undefined;
     let finished = false;
     let suggestions: CompletionResult | undefined;
@@ -160,7 +162,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       // Rows from the top of the box to the cursor, recomputed at the current width: after a
       // resize the terminal reflowed the drawn lines, so any offset saved at the old width is
       // stale and would leave orphan divider lines above the redrawn box.
-      const { cursorRowOffset } = computePromptLayout(drawnLines, 1, drawnCursorCharPos, cols());
+      const { cursorRowOffset } = computePromptLayout(drawnLines, 1, wrappedLength(drawnBeforeCursor, cols()), cols());
       if (cursorRowOffset > 0) output.write(`\x1b[${cursorRowOffset}A`);
       output.write("\r\x1b[J");
       renderedLines = 0;
@@ -172,7 +174,8 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       const lineDiv = divider(width, s);
       const display = text.length > 0 ? text.replace(/\n/g, " ↵ ") : s.gray(placeholder);
       const promptLine = `${s.bold(s.magenta(">"))} ${display}`;
-      const status = opts.getStatusBar();
+      // Breaks between items, never in the middle of a word.
+      const status = wrapItems(opts.getStatusBar().split("  "), "  ", width);
 
       computeSuggestions();
       const suggestionLines: string[] = [];
@@ -189,16 +192,15 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       }
 
       // Top divider, prompt, suggestions (optional), bottom divider, status bar.
-      const lines = [lineDiv, promptLine, ...suggestionLines, lineDiv, status];
+      const lines = [lineDiv, promptLine, ...suggestionLines, lineDiv, ...status];
       output.write(lines.join("\n"));
 
       // Position cursor on the active character inside the (possibly wrapped) prompt line.
-      const beforeCursor = text.slice(0, cursor).replace(/\n/g, " ↵ ");
-      const cursorCharPos = 2 + [...beforeCursor].length;
-      const layout = computePromptLayout(lines, 1, cursorCharPos, width);
+      const beforeCursor = `> ${text.slice(0, cursor).replace(/\n/g, " ↵ ")}`;
+      const layout = computePromptLayout(lines, 1, wrappedLength(beforeCursor, width), width);
       renderedLines = layout.totalRows;
       drawnLines = lines;
-      drawnCursorCharPos = cursorCharPos;
+      drawnBeforeCursor = beforeCursor;
 
       if (layout.upFromBottom > 0) output.write(`\x1b[${layout.upFromBottom}A`);
       output.write("\r");
@@ -232,6 +234,11 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
       opts.redrawHeader?.(cols());
       draw();
     };
+
+    /** Whole characters next to the cursor, so emoji are never split in half. */
+    const charBefore = () => graphemes(text.slice(0, cursor)).pop() ?? "";
+    const charAfter = () => graphemes(text.slice(cursor))[0] ?? "";
+    const withDraft = () => (text ? { draft: text } : {});
 
     const insert = (str: string) => {
       text = text.slice(0, cursor) + str + text.slice(cursor);
@@ -314,12 +321,12 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
             continue;
           }
           if (data.startsWith("\x1b[C")) {
-            if (cursor < text.length) cursor++;
+            cursor += charAfter().length;
             data = data.slice(3);
             continue;
           }
           if (data.startsWith("\x1b[D")) {
-            if (cursor > 0) cursor--;
+            cursor -= charBefore().length;
             data = data.slice(3);
             continue;
           }
@@ -334,7 +341,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
             continue;
           }
           if (data.startsWith("\x1b[3~")) {
-            if (cursor < text.length) text = text.slice(0, cursor) + text.slice(cursor + 1);
+            text = text.slice(0, cursor) + text.slice(cursor + charAfter().length);
             data = data.slice(4);
             continue;
           }
@@ -392,7 +399,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
         }
         if (ch === "\x0c") {
           // Ctrl+L -> clear screen
-          finish({ type: "clear" });
+          finish({ type: "clear", ...withDraft() });
           return;
         }
         if (ch === "\x01") {
@@ -421,13 +428,9 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
         }
         if (ch === "\x7f" || ch === "\x08") {
           // Backspace
-          if (cursor > 0) {
-            const chars = [...text.slice(0, cursor)];
-            chars.pop();
-            const prefix = chars.join("");
-            text = prefix + text.slice(cursor);
-            cursor = prefix.length;
-          }
+          const prefix = text.slice(0, cursor - charBefore().length);
+          text = prefix + text.slice(cursor);
+          cursor = prefix.length;
           continue;
         }
         if (ch === "\t") {
@@ -452,7 +455,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     output.on("resize", onResize);
     draw();
     if (opts.subscribeWakeup) {
-      unsubscribeWakeup = opts.subscribeWakeup((text) => finish({ type: "wakeup", text }));
+      unsubscribeWakeup = opts.subscribeWakeup((wakeup) => finish({ type: "wakeup", text: wakeup, ...withDraft() }));
     }
   });
 }

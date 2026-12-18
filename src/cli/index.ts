@@ -6,7 +6,17 @@ import { log } from "../logger.js";
 import { ConversationStore } from "../services/conversations.js";
 import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
 import type { AppConfig } from "../types.js";
-import { createStyler, divider, extractDiffFromToolResult, formatStatusBar, formatUnifiedDiff, type Styler } from "./ansi.js";
+import {
+  clipCells,
+  createStyler,
+  divider,
+  extractDiffFromToolResult,
+  formatStatusBar,
+  formatUnifiedDiff,
+  graphemes,
+  stripControls,
+  type Styler,
+} from "./ansi.js";
 import { handleSlashCommand, SLASH_COMMANDS } from "./commands.js";
 import { loadCommands } from "../commands.js";
 import { StreamingMarkdownRenderer } from "./markdown.js";
@@ -42,8 +52,7 @@ export function renderBannerLines(columns: number | undefined, styler: Styler): 
 }
 
 function oneLine(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  return clipCells(stripControls(text.replace(/\r/g, "\n")).replace(/\s+/g, " ").trim(), max);
 }
 
 async function confirmProjectMcp(proposal: ProjectMcpProposal, styler = createStyler()): Promise<boolean> {
@@ -71,11 +80,11 @@ async function askInlineQuestion(question: SessionQuestion, styler = createStyle
   const abort = new AbortController();
   rl.on("SIGINT", () => abort.abort());
   try {
-    process.stdout.write(`\n${styler.bold(styler.yellow("?"))} ${question.question}\n`);
+    process.stdout.write(`\n${styler.bold(styler.yellow("?"))} ${stripControls(question.question)}\n`);
     question.options?.forEach((option, i) => {
       const shortcut = question.shortcuts?.find((s) => s.value === option);
       const label = shortcut ? `[${shortcut.key}]${option.slice(1)}` : `${i + 1}. ${option}`;
-      process.stdout.write(`  ${styler.cyan(label)}\n`);
+      process.stdout.write(`  ${styler.cyan(stripControls(label))}\n`);
     });
     for (;;) {
       const raw = (await rl.question(`${styler.magenta(">")} `, { signal: abort.signal })).trim();
@@ -205,6 +214,8 @@ export async function startCli(
   const notice = await promiseWithin(pendingNotice, 250);
   if (notice) writeHeaderLine(s.yellow(notice));
 
+  // Text typed and not submitted: survives wakeups, Ctrl+L and the end of a turn.
+  let draft = "";
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
@@ -227,6 +238,7 @@ export async function startCli(
     for (;;) {
       const ev = await readPrompt({
         history,
+        initialText: draft,
         styler: s,
         getStatusBar: () => formatStatusBar(session.getState(), session.config.baseURL, s),
         redrawHeader: redrawHeaderOnResize,
@@ -240,6 +252,7 @@ export async function startCli(
         },
       });
 
+      draft = ev.type === "clear" || ev.type === "wakeup" ? (ev.draft ?? "") : "";
       if (ev.type === "eof") break;
       if (ev.type === "clear") {
         clearScreen();
@@ -248,7 +261,7 @@ export async function startCli(
       if (ev.type === "wakeup") {
         headerActive = false;
         out.write(`${s.bold(s.magenta("🔔"))} ${s.gray(oneLine(ev.text, 240))}\n`);
-        await runInteractiveTurn(session, ev.text, s);
+        draft = await runInteractiveTurn(session, ev.text, s, draft);
         out.write("\n");
         refreshFiles();
         refreshCommands();
@@ -264,6 +277,7 @@ export async function startCli(
         session,
         write: (t) => void out.write(t),
         clearScreen,
+        columns: out.columns,
         styler: s,
       });
       if (slash === "exit") break;
@@ -271,7 +285,7 @@ export async function startCli(
       if (typeof slash === "object" && slash.type === "send") {
         const preview = oneLine(slash.text, 400);
         out.write(`${s.bold(s.cyan("voce>"))} ${s.gray(`[${slash.label}]`)} ${s.gray(preview)}\n\n`);
-        await runInteractiveTurn(session, slash.text, s);
+        draft = await runInteractiveTurn(session, slash.text, s);
         out.write("\n");
         refreshFiles();
         refreshCommands();
@@ -279,7 +293,7 @@ export async function startCli(
       }
 
       out.write(`${s.bold(s.cyan("voce>"))}\n${raw}\n\n`);
-      await runInteractiveTurn(session, raw, s);
+      draft = await runInteractiveTurn(session, raw, s);
       out.write("\n");
       refreshFiles();
       refreshCommands();
@@ -307,51 +321,104 @@ function promiseWithin<T>(promise: Promise<T | undefined>, ms: number): Promise<
   });
 }
 
-/** Rewritable block of a few lines drawn under the tool card (live command tail/progress). */
-class LiveRegion {
+/**
+ * Rewritable area at the bottom of a running turn: the paragraph still being streamed, the live
+ * command tail/progress and the text the user is typing. Everything else goes through `print`,
+ * which erases the area, writes above it and draws it again, so nothing gets mixed up.
+ */
+export class LiveRegion {
+  /** Styled text of the line that is still being streamed. */
+  partial = "";
+  /** Live command tail or tool progress. */
+  tail: string[] = [];
+  /** Text typed by the user and not submitted yet. */
+  typed = "";
   private drawn: string[] = [];
+  private suspended = false;
   private readonly enabled: boolean;
 
-  constructor(private readonly out: NodeJS.WriteStream) {
+  constructor(
+    private readonly out: NodeJS.WriteStream,
+    private readonly styler: Styler
+  ) {
     this.enabled = Boolean(out.isTTY);
   }
 
-  render(lines: string[]): void {
-    if (!this.enabled) return;
-    this.clear();
-    if (!lines.length) return;
-    this.out.write(lines.join("\n"));
-    this.drawn = lines;
+  /** Writes permanent output (complete lines) above the area. */
+  print(text: string): void {
+    this.out.write(this.erase() + text + this.draw());
   }
 
-  clear(): void {
-    if (!this.enabled || !this.drawn.length) return;
+  /** Redraws the area after its contents change. */
+  update(): void {
+    const sequence = this.erase() + this.draw();
+    if (sequence) this.out.write(sequence);
+  }
+
+  /** Hides the area while something else (an inline question) owns the terminal. */
+  suspend(): void {
+    this.suspended = true;
+    this.update();
+  }
+
+  resume(): void {
+    this.suspended = false;
+    this.update();
+  }
+
+  private columns(): number {
+    return Math.max(1, this.out.columns || 80);
+  }
+
+  private erase(): string {
+    if (!this.drawn.length) return "";
     // Count the physical rows at the current width: the terminal reflowed the drawn lines if
     // the window was resized since the last render.
-    const width = Math.max(1, this.out.columns ?? 80);
+    const width = this.columns();
     const rows = this.drawn.reduce((sum, line) => sum + visualRowCount(line, width), 0);
-    this.out.write("\r");
-    if (rows > 1) this.out.write(`\x1b[${rows - 1}A`);
-    this.out.write("\r\x1b[J");
     this.drawn = [];
+    return `\r${rows > 1 ? `\x1b[${rows - 1}A` : ""}\x1b[J`;
+  }
+
+  private draw(): string {
+    if (!this.enabled || this.suspended) return "";
+    const width = this.columns();
+    const lines: string[] = [];
+    if (this.partial) {
+      // What scrolls off the screen cannot be erased: a huge paragraph shows only its end.
+      const maxRows = Math.max(2, (this.out.rows || 24) - 8);
+      const partial = this.partial.replace(/\t/g, "    ");
+      lines.push(visualRowCount(partial, width) <= maxRows ? partial : clipCells(stripControls(partial), (maxRows - 1) * width, "end"));
+    }
+    lines.push(...this.tail);
+    if (this.typed) {
+      const typed = clipCells(this.typed.replace(/\n/g, " ↵ "), Math.max(1, width - 3), "end");
+      lines.push(`${this.styler.bold(this.styler.magenta(">"))} ${typed}`);
+    }
+    this.drawn = lines;
+    return lines.join("\n");
   }
 }
 
 const LIVE_TAIL_LINES = 3;
 
-/** Last few non-empty lines of a command's live output, clipped to the terminal width. */
+/** Last few non-empty lines of a command's live output, without control sequences and clipped to the terminal width. */
 export function tailLines(text: string, maxLines: number, maxWidth: number): string[] {
-  const lines = text.split(/\r?\n/).map((line) => line.replace(/\r/g, ""));
-  const trimmed = lines.map((line) => (line.length > maxWidth ? `${line.slice(0, maxWidth - 1)}…` : line));
-  while (trimmed.length && trimmed[trimmed.length - 1]!.trim() === "") trimmed.pop();
-  return trimmed.slice(-maxLines);
+  const lines = text.split(/\r*\n/).map((line) => {
+    // A lone CR rewrites the line (progress bars): only the last version counts.
+    const current = line.replace(/\r+$/, "").split("\r").pop()!;
+    return clipCells(stripControls(current).replace(/\t/g, "  "), maxWidth);
+  });
+  while (lines.length && lines[lines.length - 1]!.trim() === "") lines.pop();
+  return lines.slice(-maxLines);
 }
 
-async function runInteractiveTurn(session: AgentSession, prompt: string, s = createStyler()): Promise<void> {
+/** Runs one turn and returns what the user typed during it without submitting. */
+async function runInteractiveTurn(session: AgentSession, prompt: string, s = createStyler(), draft = ""): Promise<string> {
   const out = process.stdout;
   const input = process.stdin;
   const md = new StreamingMarkdownRenderer(s);
-  const live = new LiveRegion(out);
+  const live = new LiveRegion(out, s);
   let outputTail = "";
   let printedHeader = false;
   let thinkingBuf = "";
@@ -361,50 +428,73 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
   const ensureHeader = () => {
     if (!printedHeader) {
       printedHeader = true;
-      out.write(`${s.bold(s.green("ia>"))}\n`);
+      live.print(`${s.bold(s.green("ia>"))}\n`);
     }
   };
 
+  /** Shows the reasoning preview once, before the answer or tool call it led to. */
   const flushThinking = () => {
     if (!thinkingBuf.trim() || thinkingShown) return;
     thinkingShown = true;
-    out.write(`${s.italic(s.gray(`  thinking: ${oneLine(thinkingBuf, THINKING_PREVIEW_CHARS)}`))}\n`);
+    live.print(`${s.italic(s.gray(`  thinking: ${oneLine(thinkingBuf, THINKING_PREVIEW_CHARS)}`))}\n`);
+  };
+
+  /** Makes the streamed text permanent and drops the live command output. */
+  const settle = () => {
+    live.partial = "";
+    live.tail = [];
+    outputTail = "";
+    live.print(md.flush());
   };
 
   // Allow Esc or Ctrl+C to cancel the running turn cleanly without killing the process.
   // Typing while the turn runs queues a steering message for the next step.
-  const detachCancelKey = attachCancelListener(input, () => answeringQuestion, () => {
-    if (session.cancel()) {
-      out.write(`\n${s.yellow("[cancelando...]")}\n`);
-    }
-  }, (text) => {
-    if (!session.steer(text)) return;
-    out.write(`${s.bold(s.cyan("voce>"))} ${s.gray("[ajuste]")} ${text}\n`);
+  const cancelKey = attachCancelListener(input, {
+    draft,
+    isPaused: () => answeringQuestion,
+    onCancel: () => {
+      if (!session.cancel()) return;
+      settle();
+      live.print(`\n${s.yellow("[cancelando...]")}\n`);
+    },
+    onChange: (text) => {
+      live.typed = text;
+      live.update();
+    },
+    onSubmit: (text) => {
+      if (!session.steer(text)) return false;
+      live.typed = "";
+      live.print(`${s.bold(s.cyan("voce>"))} ${s.gray("[ajuste]")} ${text}\n`);
+      return true;
+    },
   });
+  live.typed = draft;
+  live.update();
 
   const stopStream = session.onStreamEvent((ev) => {
     switch (ev.type) {
       case "thinking":
         thinkingBuf += ev.text;
         break;
-      case "text":
+      case "text": {
         ensureHeader();
-        out.write(md.push(ev.text));
-        break;
-      case "tool_call": {
-        const flushed = md.flush();
-        if (flushed) out.write(flushed);
-        live.clear();
-        outputTail = "";
-        out.write(`${s.gray(`  🔨 ${ev.name} ${oneLine(ev.args, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
+        flushThinking();
+        const complete = md.push(ev.text);
+        live.partial = md.preview();
+        live.print(complete);
         break;
       }
+      case "tool_call":
+        settle();
+        flushThinking();
+        live.print(`${s.gray(`  🔨 ${stripControls(ev.name)} ${oneLine(ev.args, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
+        break;
       case "tool_output": {
         if (!out.isTTY) break;
         outputTail = (outputTail + ev.text).slice(-4000);
-        const width = Math.max(24, (out.columns ?? 80) - 12);
-        const lines = tailLines(outputTail, LIVE_TAIL_LINES, width).map((line) => s.gray(`     │ ${line}`));
-        live.render(lines);
+        const width = Math.max(24, (out.columns || 80) - 12);
+        live.tail = tailLines(outputTail, LIVE_TAIL_LINES, width).map((line) => s.gray(`     │ ${line}`));
+        live.update();
         break;
       }
       case "tool_progress": {
@@ -414,35 +504,32 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
           : ev.total !== undefined
             ? `${ev.progress}/${ev.total}`
             : `${ev.progress}`;
-        live.render([s.gray(`     ⋯ ${ev.name}: ${oneLine(detail, 100)}`)]);
+        live.tail = [s.gray(`     ⋯ ${stripControls(ev.name)}: ${oneLine(detail, 100)}`)];
+        live.update();
         break;
       }
       case "tool_result": {
-        live.clear();
-        outputTail = "";
+        settle();
         if (ev.isError) {
-          out.write(`${s.red(`     ✗ ${oneLine(ev.result, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
+          live.print(`${s.red(`     ✗ ${oneLine(ev.result, TOOL_ARGS_PREVIEW_CHARS)}`)}\n`);
         } else if (ev.name === "edit_file" || ev.name === "apply_patch" || ev.name === "write_file") {
           const diff = extractDiffFromToolResult(ev.result);
-          if (diff) out.write(`${formatUnifiedDiff(diff, s)}\n`);
+          if (diff) live.print(`${formatUnifiedDiff(diff, s)}\n`);
         }
         break;
       }
       case "retry":
-        live.clear();
-        out.write(`${s.yellow(`  [${ev.message}]`)}\n`);
+        settle();
+        live.print(`${s.yellow(`  [${stripControls(ev.message)}]`)}\n`);
         break;
       case "error":
-        live.clear();
-        out.write(`${s.red(`\n[Erro: ${ev.message}]`)}\n`);
+        settle();
+        live.print(`${s.red(`\n[Erro: ${stripControls(ev.message)}]`)}\n`);
         break;
-      case "done": {
-        live.clear();
-        const flushed = md.flush();
-        if (flushed) out.write(flushed);
+      case "done":
+        settle();
         flushThinking();
         break;
-      }
     }
   });
 
@@ -452,7 +539,8 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
     asked = state.question;
     const question = state.question;
     answeringQuestion = true;
-    detachCancelKey.pause();
+    cancelKey.pause();
+    live.suspend();
     void askInlineQuestion(question, s)
       .then(
         (answer) => {
@@ -462,64 +550,74 @@ async function runInteractiveTurn(session: AgentSession, prompt: string, s = cre
       )
       .finally(() => {
         answeringQuestion = false;
-        detachCancelKey.resume();
+        cancelKey.resume();
+        live.resume();
       });
   });
 
+  let unsent = "";
   try {
     await session.send(prompt);
   } finally {
     stopStream();
     stopState();
-    detachCancelKey.stop();
+    unsent = cancelKey.stop();
+    live.typed = "";
+    settle();
   }
+  return unsent;
+}
+
+interface CancelListenerOptions {
+  /** Text already typed when the turn starts. */
+  draft: string;
+  isPaused: () => boolean;
+  onCancel: () => void;
+  onChange: (text: string) => void;
+  /** Returns false when the text was not accepted (it stays as a draft). */
+  onSubmit: (text: string) => boolean;
 }
 
 function attachCancelListener(
   input: NodeJS.ReadStream,
-  isPaused: () => boolean,
-  onCancel: () => void,
-  onSubmit?: (text: string) => void
-): { pause: () => void; resume: () => void; stop: () => void } {
+  opts: CancelListenerOptions
+): { pause: () => void; resume: () => void; stop: () => string } {
   if (!input.isTTY || typeof input.setRawMode !== "function") {
-    const onSigint = () => onCancel();
+    const onSigint = () => opts.onCancel();
     process.on("SIGINT", onSigint);
     return {
       pause: () => {},
       resume: () => {},
-      stop: () => process.off("SIGINT", onSigint),
+      stop: () => {
+        process.off("SIGINT", onSigint);
+        return opts.draft;
+      },
     };
   }
 
   let active = true;
-  let buffer = "";
+  let buffer = opts.draft;
   const onData = (buf: Buffer) => {
-    if (!active || isPaused()) return;
+    if (!active || opts.isPaused()) return;
     const str = buf.toString("utf8");
     if (str === "\x03" || str === "\x1b") {
-      onCancel();
+      opts.onCancel();
       return;
     }
-    if (!onSubmit) return;
-    // Ignore arrow keys and other CSI sequences while capturing the steering text.
-    const data = str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+    // Ignore arrow keys and other escape sequences while capturing the steering text.
+    const data = str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO./g, "");
+    const before = buffer;
     for (const ch of data) {
       if (ch === "\r" || ch === "\n") {
         const text = buffer.trim();
-        buffer = "";
-        if (!text) continue;
-        process.stdout.write("\n");
-        onSubmit(text);
+        if (!text || opts.onSubmit(text)) buffer = "";
       } else if (ch === "\x7f" || ch === "\x08") {
-        if (buffer.length) {
-          buffer = [...buffer].slice(0, -1).join("");
-          process.stdout.write("\b \b");
-        }
-      } else if (ch >= " ") {
+        buffer = graphemes(buffer).slice(0, -1).join("");
+      } else if (ch >= " " && !(ch >= "\u007f" && ch <= "\u009f")) {
         buffer += ch;
-        process.stdout.write(ch);
       }
     }
+    if (buffer !== before) opts.onChange(buffer);
   };
 
   const enable = () => {
@@ -556,6 +654,7 @@ function attachCancelListener(
       active = false;
       input.off("data", onData);
       disable();
+      return buffer;
     },
   };
 }
