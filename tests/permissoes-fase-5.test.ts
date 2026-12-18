@@ -174,7 +174,7 @@ describe("permissões na sessão", () => {
     expect(state.last?.result).toContain("numero");
   });
 
-  test("ask sem terminal interativo vira recusa com instrução para o config", async () => {
+  test("ask sem terminal interativo vira recusa com instrução de como liberar", async () => {
     const dir = tempDir();
     const state: { last?: ToolResult } = {};
     const session = new AgentSession(
@@ -189,7 +189,7 @@ describe("permissões na sessão", () => {
     await session.send("rode");
     expect(state.last?.isError).toBe(true);
     expect(state.last?.result).toContain("PERMISSÃO NECESSÁRIA");
-    expect(state.last?.result).toContain("permissions.allow");
+    expect(state.last?.result).toContain("/permissions allow");
   });
 
   test("'Projeto' (P) salva a regra no config.json e libera a ferramenta", async () => {

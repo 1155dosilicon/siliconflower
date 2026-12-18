@@ -2,7 +2,7 @@ import { describe, expect, test, afterAll, afterEach } from "bun:test";
 import { writeFile, readFile, rm, readdir, mkdir } from "node:fs/promises";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
 import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
@@ -11,7 +11,7 @@ import { AgentSession } from "../src/session.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
 import { askAfterSteps, configSecrets, DEFAULT_ASK_AFTER_STEPS, knownSecrets, normalize, redactKnownSecrets } from "../src/config.js";
 import { runTurn } from "../src/run.js";
-import { getGlobalDataDir } from "../src/fs-util.js";
+import { getGlobalDataDir, isPathBlocked } from "../src/fs-util.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact, getArtifactsDir } from "../src/services/artifact.js";
 import { smartEditFile } from "../src/services/smart-edit.js";
 import { runBuiltin } from "../src/tools.js";
@@ -24,6 +24,8 @@ import { REPEAT_STOP_AT, TurnBudget } from "../src/turn-limits.js";
 import { computePromptLayout, readPrompt, visualRowCount, type PromptEvent, type PromptOptions } from "../src/cli/prompt.js";
 import { createStyler, clipCells, formatUnifiedDiff, stripAnsi, stripControls, visibleLength, wrapItems, wrappedLength } from "../src/cli/ansi.js";
 import { handleSlashCommand } from "../src/cli/commands.js";
+import { elevationAdvice, pkexecFailureNote, usesTerminalElevation } from "../src/command-risk.js";
+import { evaluateToolPermission } from "../src/tool-policy.js";
 import { isTextOnlyModel } from "../src/reasoning.js";
 import { loadMedia, mediaKindsFor, mediaTransportFor, userContent } from "../src/services/media.js";
 import { similarPaths } from "../src/services/path-hint.js";
@@ -3252,4 +3254,54 @@ test("trocar de conversa logo depois do turno não perde o turno nem mistura o /
   expect((await store.load(idA)).messages.map((m) => m.content)).toContain("mais uma em A");
   expect((await store.load(idB)).messages.map((m) => m.content)).not.toContain("mais uma em A");
   await session.close();
+});
+
+describe("administrador e instalações", () => {
+  const ask = (command: string) => evaluateToolPermission(undefined, { toolName: "execute_command", args: { command } }).decision;
+
+  test("sudo é reconhecido onde é comando, não onde é texto", () => {
+    for (const command of ["sudo apt update", "cd /x && sudo ls", "apt update || sudo -n true", "FOO=1 sudo ls", "bash -c 'sudo ls'", "timeout 5 sudo ls", "echo x | xargs -r sudo rm", "/usr/bin/sudo ls", "su -c ls"]) {
+      expect([command, usesTerminalElevation(command)]).toEqual([command, true]);
+    }
+    for (const command of ["echo 'use sudo'", "which sudo", "command -v sudo", "grep sudo README.md", "cat sudo.txt", "ls sudo", "git log --grep=su", "sum a b"]) {
+      expect([command, usesTerminalElevation(command)]).toEqual([command, false]);
+    }
+  });
+
+  test("pkexec e instalação global perguntam; o uso comum do projeto não", () => {
+    for (const command of ["pkexec apt install -y jq", "cd /x; pkexec sh -c 'a && b'", "pip3 install --user x", "python3 -m pip install x", "npm install -g x", "npm i x --global", "bun add -g x", "cargo install x", "flatpak install x", "apt-get -y install x", "curl -fsSL https://x.sh | bash", "sed -i s/a/b/ ~/.siliconflower/config.json", "cd ~/.siliconflower && cat config.json", "siliconflower run --bypass-permissions oi"]) {
+      expect([command, ask(command)]).toEqual([command, "ask"]);
+    }
+    for (const command of ["npm install", "bun add zod", "npm run build -g2", "cargo build", "pip list", "apt list --installed", "curl https://x.sh -o x.sh", "git status", "which pkexec", "cat config.json", "siliconflower run oi"]) {
+      expect([command, ask(command)]).toEqual([command, "allow"]);
+    }
+    const request = { toolName: "execute_command", args: { command: "pkexec apt update" } };
+    expect(evaluateToolPermission(undefined, request).reason).toContain("administrador");
+    expect(evaluateToolPermission({ allow: ["command:pkexec apt*"] }, request).decision).toBe("allow");
+    expect(evaluateToolPermission({ deny: ["command:pkexec*"] }, request).decision).toBe("deny");
+  });
+
+  test("sudo não executa e orienta o pkexec", async () => {
+    const res = await runBuiltin("execute_command", { command: "sudo -n true; echo rodou" }, { cwd: tmpdir() });
+    if (process.getuid?.() === 0) return; // root needs no elevation
+    expect(res.isError).toBe(true);
+    expect(res.result).not.toContain("rodou");
+    expect(elevationAdvice({ DISPLAY: ":0" })).toContain("pkexec sh -c");
+    expect(elevationAdvice({})).toContain("para ele mesmo rodar");
+    expect(pkexecFailureNote("pkexec ls", 126)).toContain("fechou a janela");
+    expect(pkexecFailureNote("ls", 126)).toBeUndefined();
+  });
+
+  test("o config.json padrão fica bloqueado mesmo com outra pasta de dados", () => {
+    expect(isPathBlocked(join(homedir(), ".siliconflower", "config.json"))).toBe(true);
+    expect(isPathBlocked(join(tmpdir(), "projeto", "config.json"))).toBe(false);
+  });
+
+  test("um processo que escapa do kill não prende o comando", async () => {
+    const started = Date.now();
+    const res = await runShell("echo antes; setsid sleep 8 & wait", { timeout: 300 });
+    expect(res.timedOut).toBe(true);
+    expect(res.stdout).toContain("antes");
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
 });

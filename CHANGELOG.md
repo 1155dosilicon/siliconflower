@@ -6,6 +6,11 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **Administrador só por `pkexec`**: `sudo`, `su` e `doas` são recusados com a orientação de usar `pkexec`, que pede a senha em uma janela; uma regra `allow` que cite `sudo` libera de novo (`src/command-risk.ts`).
+- **Modelo barrado não se libera sozinho**: comando que mexe no `config.json` do siliconflower ou usa `--bypass-permissions` pergunta antes, a recusa manda parar e avisar o usuário, e o `config.json` padrão fica bloqueado mesmo com `SILICONFLOWER_DATA_DIR` (`src/command-risk.ts`, `src/fs-util.ts`).
+- **`pkexec` e instalações globais perguntam antes**: `pip install`, `npm -g`, `cargo install`, `flatpak`, `curl | sh` e parecidos passam pelo prompt de permissão quando nenhuma regra decide; `pkexec` tem 2 min para a senha (`src/tool-policy.ts`, `src/tools.ts`).
+
 ### Corrigido
 - **Rascunho perdido no prompt**: o texto digitado e não enviado sobrevive ao fim de uma tarefa em background, ao Ctrl+L e ao fim do turno (`src/cli/prompt.ts`, `src/cli/index.ts`).
 - **Digitação misturada com a resposta**: durante o turno, o ajuste digitado fica em uma linha própria no rodapé, redesenhada abaixo da saída (`LiveRegion` em `src/cli/index.ts`).
@@ -19,6 +24,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Resposta vazia do provedor**: o passo é repetido até 2 vezes, sem `reasoning_effort`, antes de mostrar o aviso; com esse parâmetro, o `glm-5.2` às vezes escreve a resposta inteira como pensamento (`src/llm.ts`).
 - **Arquivo não encontrado**: o erro traz os caminhos parecidos do projeto, ou lembra de usar `search_files` (`src/services/path-hint.ts`).
 - **Último turno podia não ser salvo ao trocar de conversa**: o salvamento começa antes de o turno aparecer como terminado, sem esperar hooks e snapshot, e o ponto de `/undo` do turno não vai mais para a outra conversa (`src/session.ts`).
+- **Comando que não morre não prende mais o turno**: se um processo filho sobrevive ao cancelamento ou ao tempo limite (ex.: rodando como root), o comando retorna assim mesmo (`src/shell.ts`).
 - **Ferramenta inexistente**: a sugestão considera palavras em comum e nomes usuais de shell (`run_command` e `bash` → `execute_command`) (`src/mcp.ts`).
 
 ## [0.22.0] - 2026-12-17

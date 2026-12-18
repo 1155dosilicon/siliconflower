@@ -1,0 +1,61 @@
+/**
+ * Shell commands that need care before running: administrator access and global installs. It is
+ * a convenience for the default permission, not a sandbox (a script can hide anything).
+ */
+
+/** Where a command name may appear: start, after an operator, inside `sh -c "..."` or a wrapper. */
+const COMMAND_START =
+  "(?:^|[\\n;&|(`{!]|-l?c\\s*[\"']|\\b(?:then|do|else|if|while|time|exec|command(?!\\s+-[vV])|nohup|env|xargs|setsid|nice)\\s+(?:-\\S+\\s+)*)" +
+  "\\s*(?:[A-Za-z_]\\w*=\\S*\\s+)*(?:timeout\\s+\\S+\\s+)?(?:/usr/bin/|/bin/)?";
+
+const startsWith = (names: string): RegExp => new RegExp(`${COMMAND_START}(?:${names})(?=\\s|$)`);
+
+const TERMINAL_ELEVATION = startsWith("sudo|doas|su");
+const PKEXEC = startsWith("pkexec");
+const INSTALLS = [
+  startsWith("(?:pip3?|python3? -m pip|uv pip|pipx|uv tool|cargo|gem|go|flatpak|snap) install"),
+  startsWith("(?:apt|apt-get|dnf|zypper)(?: -\\S+)* install|pacman -S\\S*"),
+  startsWith("(?:npm|pnpm|bun)(?= [^\\n;&|]*(?:-g|--global)(?:\\s|$)) (?:[^\\n;&|]* )?(?:install|i|add)|yarn global add"),
+  /\b(?:curl|wget)\b[^\n;&]*\|\s*(?:\S*\/)?(?:ba|z|da)?sh\b/,
+];
+
+/** siliconflower's own config (keys and permission rules) or a run of it without permissions. */
+const OWN_SETTINGS = /\.siliconflower\b[^\n]*\bconfig\.json|\bsiliconflower\b[^\n;&|]*--bypass-permissions/;
+
+/** `sudo`, `doas` and `su` ask for the password in a terminal, which the model's commands do not have. */
+export function usesTerminalElevation(command: string): boolean {
+  return TERMINAL_ELEVATION.test(command);
+}
+
+/** `pkexec` asks for the password in a window of the desktop (polkit). */
+export function usesPkexec(command: string): boolean {
+  return PKEXEC.test(command);
+}
+
+/** Why the command asks before running when no permission rule matches; undefined when it runs. */
+export function commandRisk(command: string): string | undefined {
+  if (usesPkexec(command)) return "roda como administrador (a senha é pedida em uma janela)";
+  if (INSTALLS.some((pattern) => pattern.test(command))) return "instala programas fora do projeto";
+  if (OWN_SETTINGS.test(command)) return "mexe na configuração do próprio siliconflower (chaves e permissões)";
+  return undefined;
+}
+
+/** Ends a refusal for lack of approval: without it, models went looking for a way around the rule. */
+export const APPROVAL_ADVICE =
+  "Pare aqui e não tente contornar (outro comando equivalente, editar a configuração): diga ao usuário o que precisa ser aprovado. Ele pode repetir o pedido na CLI interativa ou liberar só esse comando com /permissions allow command:=<comando exato>.";
+
+/** Answer to a refused `sudo`, so the next call gets it right. */
+export function elevationAdvice(env: NodeJS.ProcessEnv = process.env): string {
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
+    return "sudo, su e doas não funcionam aqui: não há terminal para digitar a senha, e sem interface gráfica o pkexec também não tem onde pedi-la. Mostre o comando ao usuário para ele mesmo rodar.";
+  }
+  return "sudo, su e doas não funcionam aqui: não há terminal para digitar a senha. Se a tarefa precisa mesmo de administrador, use pkexec com o caminho absoluto dos arquivos (ele roda em /root e sem as variáveis do usuário) e junte tudo em uma chamada, para pedir a senha uma vez só: pkexec sh -c 'comando1 && comando2'.";
+}
+
+/** Meaning of pkexec's own exit codes, which look like ordinary command failures. */
+export function pkexecFailureNote(command: string, exitCode: number | null): string | undefined {
+  if (!usesPkexec(command)) return undefined;
+  if (exitCode === 126) return "O usuário fechou a janela da senha: não repita o comando sem falar com ele.";
+  if (exitCode === 127) return "O pkexec não obteve autorização (o usuário fechou a janela da senha, errou a senha ou não há agente gráfico) ou o comando não existe. Não repita o comando sem falar com ele.";
+  return undefined;
+}

@@ -1,3 +1,4 @@
+import { APPROVAL_ADVICE } from "../command-risk.js";
 import { streamChat } from "../llm.js";
 import { buildSubagentPrompt } from "../modes.js";
 import { builtinToolsAsMcp, runBuiltin, isBuiltin, BUILTIN_TOOLS } from "../tools.js";
@@ -513,7 +514,7 @@ async function runSubagentExecution(
                 result:
                   permission.decision === "deny"
                     ? `[PERMISSÃO NEGADA] ${name} bloqueada${permission.rule ? ` pela regra "${permission.rule}"` : ""}.`
-                    : `[PERMISSÃO NECESSÁRIA] ${name} precisa de aprovação; um subagente não tem terminal. Adicione uma regra de allow em permissions no config.json.`,
+                    : `[PERMISSÃO NECESSÁRIA] ${name} precisa de aprovação; um subagente não tem terminal. ${APPROVAL_ADVICE}`,
                 isError: true,
               };
             }
@@ -557,7 +558,7 @@ async function runSubagentExecution(
                 result:
                   mcpPermission.decision === "deny"
                     ? `[PERMISSÃO NEGADA] ${mcpTool.name} bloqueada${mcpPermission.rule ? ` pela regra "${mcpPermission.rule}"` : ""}.`
-                    : `[PERMISSÃO NECESSÁRIA] ${mcpTool.name} precisa de aprovação; um subagente não tem terminal. Adicione uma regra de allow em permissions no config.json.`,
+                    : `[PERMISSÃO NECESSÁRIA] ${mcpTool.name} precisa de aprovação; um subagente não tem terminal. ${APPROVAL_ADVICE}`,
                 isError: true,
               };
             }

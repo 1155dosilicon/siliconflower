@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { resolve, isAbsolute, dirname, basename, parse, relative } from "node:path";
 import { homedir } from "node:os";
 import { ensureDir, isPathBlocked } from "./fs-util.js";
+import { elevationAdvice, pkexecFailureNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
 import { runShell, describeFailure } from "./shell.js";
 import { search } from "./glob-util.js";
 import { GREP_MAX_MATCHES, searchContent } from "./grep.js";
@@ -41,6 +42,8 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
 // timeout), so a fixed tool timeout would kill any task longer than a minute. They are
 // still cancelled through the parent abort signal (the interface's cancel).
 
+/** The maximum of execute_command. */
+const PKEXEC_TIMEOUT_MS = 120_000;
 const MAX_HOOK_OUTPUT_CHARS = 8000;
 const LIST_RESULT_PREVIEW_CHARS = 300;
 // Tools whose "file not found" error gets the similar paths of the project.
@@ -1342,7 +1345,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "execute_command",
-    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos.`,
+    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos. sudo não funciona: para administrador, use pkexec, que pede a senha ao usuário em uma janela.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -1359,6 +1362,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const cmd = String(a.command ?? "").trim();
       if (!cmd) return { result: "Nenhum comando fornecido.", isError: true };
+      // An allow rule that names sudo is how a user with passwordless sudo opts back in.
+      const sudoAllowed = process.getuid?.() === 0 || ctx?.config?.permissions?.allow?.some((rule) => /\b(?:sudo|doas|su)\b/.test(rule));
+      if (usesTerminalElevation(cmd) && !sudoAllowed) return { result: elevationAdvice(), isError: true };
       const baseCwd = cwdOf(ctx);
       const workDir = a.cwd ? toAbs(String(a.cwd), baseCwd) : baseCwd;
       if (await isPathBlockedSafe(workDir)) return { result: `Acesso bloqueado: ${workDir}`, isError: true };
@@ -1404,6 +1410,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       let errMsg = `Erro ao executar comando (${failure})`;
       if (outStr) errMsg += `\n--- STDOUT ---\n${outStr}`;
       if (errStr) errMsg += `\n--- STDERR ---\n${errStr}`;
+      const note = pkexecFailureNote(cmd, res.exitCode);
+      if (note) errMsg += `\n${note}`;
+      else if (usesPkexec(cmd) && (res.timedOut || res.aborted)) {
+        errMsg += "\nO comando pode continuar rodando como administrador: só o root consegue encerrá-lo. Confira antes de repetir.";
+      }
       return { result: await processToolOutput(errMsg), isError: true };
     },
   },
@@ -1430,6 +1441,11 @@ export async function runBuiltin(
 ): Promise<ToolResult> {
   const tool = BUILTIN_TOOLS.find((t) => t.name === name);
   if (!tool) return { result: `ferramenta nativa desconhecida: ${name}`, isError: true };
+
+  // Typing the password takes longer than the default limit of a command.
+  if (name === "execute_command" && !args.runInBackground && usesPkexec(String(args.command ?? ""))) {
+    args = { ...args, timeout: PKEXEC_TIMEOUT_MS };
+  }
 
   const cwd = cwdOf(ctx);
   const filePath = typeof args.path === "string"

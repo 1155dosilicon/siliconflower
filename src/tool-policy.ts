@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import type { McpTool, Mode, PermissionRules } from "./types.js";
 import { globToRegex } from "./glob-util.js";
+import { commandRisk } from "./command-risk.js";
 
 const PLAN_READ_ONLY_TOOLS = new Set([
   "read_file",
@@ -107,6 +108,8 @@ export interface PermissionEvaluation {
   decision: PermissionDecision;
   /** Rule that decided; absent when the default decided. */
   rule?: string;
+  /** Why the default asks, shown to the user. */
+  reason?: string;
   /** True when no rule matched and the smart default decided. */
   defaulted: boolean;
 }
@@ -202,7 +205,7 @@ function ruleMatches(rule: string, req: PermissionRequest): boolean {
 }
 
 /**
- * Smart default when no rule matches: destructive tools (builtin `destructive` or MCP
+ * Smart default when no rule matches: `pkexec` and global installs ask (see command-risk.ts), and so do destructive tools (builtin `destructive` or MCP
  * `destructiveHint`) ask; read-only and ordinary tools run. MCP tools marked `readOnlyHint`
  * are always allowed by default; an unannotated MCP tool is not destructive by declaration.
  */
@@ -212,7 +215,11 @@ export function defaultPermission(req: PermissionRequest): PermissionDecision {
     if (annotations?.destructiveHint === true) return "ask";
     return "allow";
   }
-  return req.destructive ? "ask" : "allow";
+  return req.destructive || requestRisk(req) ? "ask" : "allow";
+}
+
+function requestRisk(req: PermissionRequest): string | undefined {
+  return req.toolName === "execute_command" ? commandRisk(String(req.args.command ?? "")) : undefined;
 }
 
 /**
@@ -240,7 +247,8 @@ export function evaluateToolPermission(rules: PermissionRules | undefined, req: 
       if (matched) return { decision, rule, defaulted: false };
     }
   }
-  return { decision: defaultPermission(req), defaulted: true };
+  const reason = requestRisk(req);
+  return { decision: defaultPermission(req), ...(reason ? { reason } : {}), defaulted: true };
 }
 
 /** Identity of one permission decision as the model asked it, for the session cache. */

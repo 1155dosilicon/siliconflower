@@ -3,6 +3,8 @@ import { getDefaultShell } from "./platform.js";
 
 const KILL_GRACE_MS = 2000;
 const KILL_POLL_MS = 50;
+/** After the kill, how long to wait for the output pipes to close by themselves. */
+const PIPE_GRACE_MS = 300;
 
 function processGroupAlive(pid: number): boolean {
   try {
@@ -112,11 +114,25 @@ export function startShell(
     let error: string | undefined;
     let settled = false;
 
+    // A descendant that could not be killed (running as root through pkexec, or in another
+    // process group) keeps the pipes open, and "close" would only come when it ends.
+    const kill = () => {
+      void killProcessTree(child).then(() => {
+        setTimeout(() => {
+          if (settled) return;
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref();
+          finish(child.exitCode);
+        }, PIPE_GRACE_MS);
+      });
+    };
+
     const collect = (bucket: Buffer[], stream: "stdout" | "stderr") => (chunk: Buffer) => {
       size += chunk.length;
       if (size > maxBuffer) {
         if (!error) error = `Saída excedeu o limite de ${maxBuffer} bytes`;
-        killProcessTree(child);
+        kill();
         return;
       }
       bucket.push(chunk);
@@ -132,9 +148,9 @@ export function startShell(
     child.stderr?.on("data", collect(err, "stderr"));
 
     const timer = opts.timeout && opts.timeout > 0
-      ? setTimeout(() => { timedOut = true; killProcessTree(child); }, opts.timeout)
+      ? setTimeout(() => { timedOut = true; kill(); }, opts.timeout)
       : undefined;
-    const onAbort = () => { aborted = true; killProcessTree(child); };
+    const onAbort = () => { aborted = true; kill(); };
     if (opts.signal?.aborted) onAbort();
     else opts.signal?.addEventListener("abort", onAbort, { once: true });
 

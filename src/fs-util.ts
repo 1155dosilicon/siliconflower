@@ -51,7 +51,8 @@ export function isPathBlocked(p: string): boolean {
  */
 function isGlobalConfigFile(p: string): boolean {
   const target = resolve(p);
-  for (const dir of globalDataDirForms()) {
+  // The default folder too: SILICONFLOWER_DATA_DIR must not expose the keys of the usual config.
+  for (const dir of [...globalDataDirForms(), join(homedir(), ".siliconflower")]) {
     const config = `${dir.replace(/\/$/, "")}/config.json`;
     if (target === config || target.startsWith(`${config}.`)) return true;
   }

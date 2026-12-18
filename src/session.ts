@@ -1,3 +1,4 @@
+import { APPROVAL_ADVICE } from "./command-risk.js";
 import { buildOpenAITools, streamChat, summarizeHistory } from "./llm.js";
 import {
   McpManager,
@@ -1886,7 +1887,7 @@ export class AgentSession {
     }
     if (!this.interactive) {
       return {
-        result: `[PERMISSÃO NECESSÁRIA] Execução de ${name} precisa de aprovação, mas não há terminal interativo. Adicione uma regra em permissions.allow no config.json.`,
+        result: `[PERMISSÃO NECESSÁRIA] Execução de ${name} precisa de aprovação, mas não há terminal interativo. ${APPROVAL_ADVICE}`,
         isError: true,
       };
     }
@@ -1916,6 +1917,7 @@ export class AgentSession {
       if (typeof target === "string") lines.push(`caminho: ${target}`);
     }
     if (request.mcpTool) lines.push(`MCP: ${request.mcpTool.server}/${request.mcpTool.originalName ?? request.mcpTool.name}`);
+    if (evaluation.reason) lines.push(`motivo: ${evaluation.reason}`);
     if (evaluation.rule) lines.push(`regra: ${evaluation.rule} (${evaluation.decision})`);
     const raw = await this.askUser(
       lines.join("\n"),
