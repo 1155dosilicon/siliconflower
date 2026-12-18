@@ -14,6 +14,7 @@ import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { APP_VERSION } from "./version.js";
 import type { SessionQuestion } from "./session.js";
+import type { BridgeRestore } from "./bridge.js";
 import type { ProjectMcpProposal } from "./mcp-project.js";
 
 const program = new Command();
@@ -252,13 +253,20 @@ program
 program
   .command("bridge", { hidden: true })
   .description("Serve one interactive session to the Rust interface (JSON lines on stdin/stdout)")
+  .option("--restore <json>", "what was chosen in the engine this one replaces")
   .action(async (_opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
     // stdin is the protocol: nobody could answer the setup wizard here.
     const resolved = await resolveRun(opts, { interactive: false });
     await log("info", "=== siliconflower iniciado pela tela ===");
     const { runBridge } = await import("./bridge.js");
-    await runBridge(resolved.config, resolved.overrides, { resumeId: opts.resume ? String(opts.resume) : undefined });
+    const restore = opts.restore ? (JSON.parse(String(opts.restore)) as BridgeRestore) : undefined;
+    if (typeof restore?.bypass === "boolean") resolved.overrides.bypassPermissions = restore.bypass;
+    await runBridge(resolved.config, resolved.overrides, {
+      restore,
+      continueLatest: Boolean(opts.continue) && !opts.resume,
+      resumeId: opts.resume ? String(opts.resume) : undefined,
+    });
     await log("info", "=== siliconflower encerrado pela tela ===");
     process.exit(0);
   });

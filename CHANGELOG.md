@@ -7,7 +7,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 ## [Unreleased]
 
 ### Adicionado
-- **`siliconflower bridge` (interno)**: serve uma sessão à tela nova em Rust, com uma mensagem JSON por linha; a tela ainda não é instalada (`src/bridge.ts`, `tela/`).
+- **`siliconflower bridge` (interno)**: serve uma sessão à tela nova em Rust, com uma mensagem JSON por linha; a tela ainda não é instalada. Roda os mesmos comandos `/` da CLI, os do usuário e os prompts MCP (`src/bridge.ts`, `tela/`).
 
 ## [0.23.0] - 2026-12-18
 

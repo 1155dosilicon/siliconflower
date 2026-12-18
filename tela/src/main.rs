@@ -1,4 +1,5 @@
 //! Tela nova do siliconflower. O motor é outro processo: veja `motor.rs`.
+mod ansi;
 mod app;
 mod codigo;
 mod diff;
@@ -8,6 +9,7 @@ mod logo;
 mod markdown;
 mod menu;
 mod motor;
+mod painel;
 mod pintor;
 mod tela;
 mod tema;
@@ -17,8 +19,8 @@ mod transferencia;
 
 use anyhow::Result;
 use app::Pedido;
-use motor::{DoMotor, Envia, Motor};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use motor::{DoMotor, Envia, Motor};
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -43,7 +45,15 @@ enum Aviso {
 
 const AJUDA: &str = "siliconflower-tela: tela nova do siliconflower, em teste
 
-Uso: siliconflower-tela [mensagem]
+Uso: siliconflower-tela [opções] [mensagem]
+
+  -c, --continue            continua a última conversa deste projeto
+  --resume <id>             continua a conversa com este número (/conversations mostra)
+  -m, --model <id>          troca o modelo
+  -r, --reasoning <nível>   troca o raciocínio
+  --mode <modo>             programação, sistema ou plano
+  --base-url <url>, --api-key <chave>
+  --bypass-permissions      não pergunta nada antes de rodar as ferramentas
 
 Na tela, /ajuda mostra as teclas e / abre a lista de comandos.";
 
@@ -66,13 +76,16 @@ fn main() -> ExitCode {
             println!("siliconflower-tela {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Some(a) if a.starts_with('-') => {
-            eprintln!("opção desconhecida: {a}\n\n{AJUDA}");
-            return ExitCode::from(2);
-        }
         _ => {}
     }
-    let res = rodar(args.join(" "));
+    let (opcoes, mensagem) = match separar(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}\n\n{AJUDA}");
+            return ExitCode::from(2);
+        }
+    };
+    let res = rodar(opcoes, mensagem);
     terminal::encerrar();
     match res {
         Ok(0) => ExitCode::SUCCESS,
@@ -84,15 +97,42 @@ fn main() -> ExitCode {
     }
 }
 
+/// As opções, que são do motor, e a mensagem.
+fn separar(args: Vec<String>) -> Result<(Vec<String>, String), String> {
+    let (mut opcoes, mut mensagem) = (Vec::new(), Vec::new());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let (nome, valor) = match a.split_once('=') {
+            Some((n, v)) if a.starts_with("--") => (n.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        match nome.as_str() {
+            "-c" | "--continue" if valor.is_none() => opcoes.push("--continue".into()),
+            "--bypass-permissions" if valor.is_none() => opcoes.push(nome),
+            "--resume" | "-m" | "--model" | "-r" | "--reasoning" | "--mode" | "--base-url" | "--api-key" => {
+                let valor = valor.or_else(|| it.next()).ok_or(format!("falta o valor de {nome}"))?;
+                opcoes.extend([nome, valor]);
+            }
+            "--" => mensagem.extend(it.by_ref()),
+            _ if a.starts_with('-') => return Err(format!("opção desconhecida: {a}")),
+            _ => mensagem.push(a),
+        }
+    }
+    if opcoes.iter().any(|o| o == "--continue") && opcoes.iter().any(|o| o == "--resume") {
+        return Err("use --continue ou --resume, não os dois".into());
+    }
+    Ok((opcoes, mensagem.join(" ")))
+}
+
 /// Roda até sair. Devolve o sinal que encerrou a tela, ou 0.
-fn rodar(primeira: String) -> Result<i32> {
+fn rodar(opcoes: Vec<String>, primeira: String) -> Result<i32> {
     let (tx, rx) = channel();
     ouvir_sinais(tx.clone())?;
     terminal::iniciar()?;
     ouvir_terminal(tx.clone());
 
     let mut app = app::App::default();
-    let mut maquina = Maquina { motor: None, n: 0, tx: tx.clone() };
+    let mut maquina = Maquina { motor: None, opcoes, n: 0, tx: tx.clone() };
     maquina.ligar(&mut app);
     if !primeira.trim().is_empty() {
         app.mandar(texto::limpar(primeira.trim()), Instant::now());
@@ -111,6 +151,7 @@ fn rodar(primeira: String) -> Result<i32> {
 /// O motor de agora, se está ligado.
 struct Maquina {
     motor: Option<Motor>,
+    opcoes: Vec<String>,
     n: u32,
     tx: Sender<Aviso>,
 }
@@ -122,7 +163,7 @@ impl Maquina {
         let avisar = move |a| {
             let _ = tx.send(Aviso::Motor(n, a));
         };
-        match Motor::ligar(app.conversa_aberta().as_deref(), avisar) {
+        match Motor::ligar(&motor::opcoes(&self.opcoes, app.motor.as_ref()), avisar) {
             Ok(m) => {
                 self.motor = Some(m);
                 app.ligou_motor();
@@ -133,7 +174,7 @@ impl Maquina {
 
     /// Com o motor parado, uma mensagem nova o liga de novo.
     fn enviar(&mut self, app: &mut app::App, e: Envia) {
-        if self.motor.is_none() && matches!(e, Envia::Send { .. } | Envia::Steer { .. }) {
+        if self.motor.is_none() && !matches!(e, Envia::Cancel | Envia::Answer { .. }) {
             self.ligar(app);
         }
         if let Some(m) = &self.motor {
@@ -201,9 +242,8 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
                     if k.code == KeyCode::Char('l') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         terminal::entrar()?;
                         pintor.repintar_tudo();
-                    } else {
-                        app.tecla(k, quando);
                     }
+                    app.tecla(k, quando);
                 }
                 Aviso::Terminal(Event::Paste(s), _) => app.colar(&s),
                 Aviso::Terminal(Event::Mouse(m), _) => {
@@ -327,4 +367,20 @@ fn ouvir_sinais(tx: Sender<Aviso>) -> Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opcoes_do_motor_e_mensagem() {
+        let s = |a: &[&str]| separar(a.iter().map(|a| a.to_string()).collect());
+        let (o, m) = s(&["-c", "faça", "--mode=plano", "-m", "x", "isso"]).unwrap();
+        assert_eq!((o.join(" ").as_str(), m.as_str()), ("--continue --mode plano -m x", "faça isso"));
+        assert_eq!(s(&["--", "-c"]).unwrap().1, "-c");
+        for ruim in [&["--nada"][..], &["-m"], &["-c", "--resume", "x"], &["--continue=1"]] {
+            assert!(s(ruim).is_err(), "{ruim:?}");
+        }
+    }
 }

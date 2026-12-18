@@ -1,9 +1,12 @@
 //! Estado da tela, teclas e o que chega do motor.
+use crate::ansi;
+use crate::diff;
 use crate::ferramenta::Ferramenta;
 use crate::linha::{Linha, copiar, dobrar, recorte};
 use crate::markdown;
-use crate::menu::{self, Menu};
-use crate::motor::{Atalho, Envia, Estado, Recebe};
+use crate::menu::{self, Menu, Tipo};
+use crate::motor::{Atalho, Comando, Envia, Estado, Item, Recebe};
+use crate::painel::Painel;
 use crate::tema::{ERRO, MARCA, PERGUNTA, TEXTO, TEXTO_FRACO};
 use crate::texto::{largura, limpar, limpar_com_tab, quebrar, revelar};
 use crate::transferencia::{Area, Colado};
@@ -28,15 +31,19 @@ const PULSO: Duration = Duration::from_millis(500);
 /// nenhuma tecla: o que já vinha sendo digitado não pode responder por acidente.
 const ESPERA: Duration = Duration::from_millis(500);
 
-pub const COMANDOS: [(&str, &str); 7] = [
+/// Um comando rápido não chega a aparecer na linha de andamento.
+const DEMORA: Duration = Duration::from_millis(300);
+
+/// Os comandos da própria tela; os outros são do motor, que diz quais tem.
+const DA_TELA: [(&str, &str); 5] = [
     ("/ajuda", "teclas e mouse"),
-    ("/arquivo", "mostra um arquivo como se fosse uma resposta"),
     ("/copiar", "copia a última resposta; /copiar codigo, só o último código"),
     ("/detalhes", "mostra ou esconde tudo o que as ferramentas fizeram"),
-    ("/exemplo", "exemplos da conversa"),
-    ("/longa", "uma resposta comprida"),
+    ("/painel", "plano, tarefas, o que está ligado e os comandos, numa janelinha"),
     ("/sair", "encerra"),
 ];
+/// Só para testar a tela: funcionam, mas não aparecem no menu.
+const DE_TESTE: [&str; 3] = ["/exemplo", "/longa", "/arquivo"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Autor {
@@ -48,6 +55,8 @@ pub enum Autor {
     Pensamento,
     Ferramenta,
     Pergunta,
+    /// O que um `/comando` do motor respondeu.
+    Saida,
 }
 
 pub struct Mensagem {
@@ -56,12 +65,24 @@ pub struct Mensagem {
     chegando: bool,
     detalhes: bool,
     ferramenta: Option<Box<Ferramenta>>,
+    /// O comando do motor que foi pedido aqui.
+    comando: Option<u64>,
+    diff: Option<String>,
     prontas: Option<(u16, Vec<Linha>)>,
 }
 
 impl Mensagem {
     pub fn nova(autor: Autor, texto: impl Into<String>) -> Self {
-        Mensagem { autor, texto: texto.into(), chegando: false, detalhes: false, ferramenta: None, prontas: None }
+        Mensagem {
+            autor,
+            texto: texto.into(),
+            chegando: false,
+            detalhes: false,
+            ferramenta: None,
+            comando: None,
+            diff: None,
+            prontas: None,
+        }
     }
 
     /// O símbolo à esquerda da primeira linha.
@@ -73,6 +94,7 @@ impl Mensagem {
             Autor::Nota | Autor::Pensamento => ("·", fraco),
             Autor::Erro => ("✗", Style::new().fg(ERRO)),
             Autor::Ferramenta => ("▸", Style::new().fg(self.ferramenta.as_ref().map_or(TEXTO_FRACO, |f| f.cor()))),
+            Autor::Saida => ("", fraco),
             Autor::Pergunta => ("?", Style::new().fg(PERGUNTA).add_modifier(Modifier::BOLD)),
         }
     }
@@ -89,6 +111,14 @@ impl Mensagem {
                 Autor::Pensamento if !self.detalhes => Vec::new(),
                 Autor::Pensamento => simples(Style::new().fg(TEXTO_FRACO).add_modifier(Modifier::ITALIC)),
                 Autor::Ferramenta => self.ferramenta.as_ref().map_or(Vec::new(), |f| f.linhas(largura as usize, self.detalhes)),
+                Autor::Saida => {
+                    let mut l = if self.texto.is_empty() { Vec::new() } else { dobrar(&ansi::trechos(&self.texto), largura as usize) };
+                    let logica = l.last().map_or(0, |l| l.logica + 1);
+                    if let Some(d) = &self.diff {
+                        l.extend(diff::desenhar(d, largura as usize).into_iter().map(|l| Linha { logica: l.logica + logica, ..l }));
+                    }
+                    l
+                }
                 Autor::Pergunta => {
                     let i = self.texto.find('\n').unwrap_or(self.texto.len());
                     let st = Style::new().fg(PERGUNTA).add_modifier(Modifier::BOLD);
@@ -104,7 +134,6 @@ impl Mensagem {
 /// A resposta do motor que está em andamento.
 struct Turno {
     inicio: Instant,
-    pulso: Instant,
     cancelando: bool,
     fazendo: String,
 }
@@ -213,6 +242,11 @@ pub struct App {
     pub cursor: usize,
     resposta: Option<Resposta>,
     turno: Option<Turno>,
+    /// Comandos pedidos ao motor que ainda não acabaram: número, nome e hora.
+    rodando: Vec<(u64, String, Instant)>,
+    n_comandos: u64,
+    /// Próxima troca de cor da bolinha.
+    pulso: Option<Instant>,
     /// Mensagem em que o texto do motor está entrando, e se a próxima parte já é outra.
     atual: Option<usize>,
     atual_fechada: bool,
@@ -220,6 +254,13 @@ pub struct App {
     /// O que o motor diz de si; sem valor até ele falar.
     pub motor: Option<Estado>,
     motor_ligado: bool,
+    /// O motor de agora tomou o lugar de outro: a conversa já está na tela.
+    religado: bool,
+    /// Os que o motor tem, sem os da tela.
+    pub comandos: Vec<Comando>,
+    pub painel: Painel,
+    /// Primeira linha à mostra do `/painel`, quando está aberto.
+    pub painel_aberto: Option<usize>,
     detalhes: bool,
     aviso: Option<(String, Instant)>,
     pub sair: bool,
@@ -256,6 +297,16 @@ impl App {
         Some((agora.saturating_duration_since(inicio), fazendo))
     }
 
+    /// O `/comando` que está demorando.
+    pub fn comando_rodando(&self, agora: Instant) -> Option<(Duration, &str)> {
+        let (_, nome, inicio) = self.rodando.first()?;
+        Some((agora.saturating_duration_since(*inicio), nome.as_str())).filter(|(t, _)| *t >= DEMORA)
+    }
+
+    fn ocupado(&self) -> bool {
+        self.turno.is_some() || !self.rodando.is_empty()
+    }
+
     /// O motor ainda não está pronto para trabalhar.
     pub fn ligando(&self) -> Option<&'static str> {
         match &self.motor {
@@ -268,7 +319,7 @@ impl App {
 
     /// Quando a tela precisa acordar sozinha. Parada, ela não acorda nunca.
     pub fn proximo(&self) -> Option<Instant> {
-        let pulso = self.turno.as_ref().map(|t| t.pulso);
+        let pulso = self.pulso.filter(|_| self.ocupado());
         let armar = self.pergunta.as_ref().filter(|p| p.armada.is_none()).and_then(|p| p.quieta).map(|q| q + ESPERA);
         let t = [self.resposta.as_ref().map(|r| r.proximo), self.aviso.as_ref().map(|a| a.1), self.puxar, pulso, armar];
         t.into_iter().flatten().min()
@@ -286,8 +337,8 @@ impl App {
             self.puxar_selecao(agora);
             mudou = true;
         }
-        if let Some(t) = self.turno.as_mut().filter(|t| agora >= t.pulso) {
-            t.pulso = agora + PULSO;
+        if self.ocupado() && self.pulso.is_some_and(|t| agora >= t) {
+            self.pulso = Some(agora + PULSO);
             mudou = true;
         }
         mudou |= self.armar(agora);
@@ -364,7 +415,7 @@ impl App {
         if !fechado {
             self.menu_fechado = None;
         }
-        self.menu = if fechado { None } else { menu::abrir(&self.entrada, self.cursor, &COMANDOS, &self.arquivos) };
+        self.menu = if fechado { None } else { menu::abrir(&self.entrada, self.cursor, &self.todos_os_comandos(), &self.arquivos) };
         // a lista de arquivos é pedida quando se escreve `@`, e de novo se já tem um tempo
         let palavra = self.entrada[..self.cursor].rsplit([' ', '\n']).next().unwrap_or("");
         if palavra.starts_with('@') && self.arquivos_em.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
@@ -373,20 +424,26 @@ impl App {
         }
     }
 
+    pub fn todos_os_comandos(&self) -> Vec<Comando> {
+        let da_tela = DA_TELA.iter().map(|(n, d)| Comando { name: n.to_string(), hint: d.to_string(), ..Default::default() });
+        self.comandos.iter().cloned().chain(da_tela).collect()
+    }
+
     fn fechar_menu(&mut self) {
         self.menu = None;
         self.menu_fechado = Some((self.entrada.clone(), self.cursor));
     }
 
     /// Troca o que foi digitado pela sugestão. Devolve se mudou algo além do espaço do fim.
+    /// Depois de `nome=` não vai espaço: falta o valor.
     fn aceitar(&mut self) -> bool {
         let Some(m) = self.menu.take() else { return false };
         let i = &m.itens[m.atual];
-        let novo = if m.comando { i.rotulo.clone() } else { format!("@{}", i.rotulo) };
+        let novo = if m.tipo == Tipo::Arquivo { format!("@{}", i.rotulo) } else { i.rotulo.clone() };
         let mudou = self.entrada[m.troca.clone()] != novo;
         self.entrada.replace_range(m.troca.clone(), &novo);
         self.cursor = m.troca.start + novo.len();
-        if !self.entrada[self.cursor..].starts_with(' ') {
+        if m.tipo != Tipo::Argumento && !self.entrada[self.cursor..].starts_with(' ') {
             self.inserir(" ");
         }
         self.editou();
@@ -519,7 +576,13 @@ impl App {
             KeyCode::Tab => {
                 self.aceitar();
             }
+            KeyCode::BackTab => self.alternar("mode", agora),
+            KeyCode::Char('t') if ctrl => self.alternar("reasoning", agora),
+            KeyCode::Char('l') if ctrl => {
+                self.limpar_conversa();
+            }
             KeyCode::Esc if self.menu.is_some() => self.fechar_menu(),
+            KeyCode::Esc if self.painel_aberto.is_some() => self.painel_aberto = None,
             KeyCode::Esc => {
                 self.cancelar();
                 self.pedir_cancelamento(); // insistir também vale
@@ -546,9 +609,12 @@ impl App {
             return self.inserir("\n");
         }
         if let Some(m) = &self.menu {
-            let comando = m.comando;
-            // arquivo: o Enter escolhe, e a mensagem continua; se já estava escrito, envia
-            if self.aceitar() && !comando {
+            let nome = &m.itens[m.atual].rotulo;
+            let envia = m.tipo == Tipo::Comando && !self.comandos.iter().any(|c| c.name == *nome && c.precisa);
+            // arquivo, ou comando que pede mais alguma coisa: o Enter só escolhe; se já
+            // estava escrito, envia
+            let escolhe = m.tipo != Tipo::Argumento || !m.troca.is_empty() || m.atual > 0;
+            if escolhe && self.aceitar() && !envia {
                 return;
             }
         }
@@ -560,6 +626,10 @@ impl App {
     }
 
     fn rolar(&mut self, passo: usize, desce: bool) {
+        if let Some(t) = &mut self.painel_aberto {
+            *t = if desce { *t + passo } else { t.saturating_sub(passo) }; // o desenho acerta o fim
+            return;
+        }
         let fim = self.lugar.fim();
         let agora = self.topo.unwrap_or(fim);
         self.ir_para(if desce { agora + passo } else { agora.saturating_sub(passo) });
@@ -611,6 +681,9 @@ impl App {
     fn desceu(&mut self, p: Position, agora: Instant) {
         self.selecao = None;
         self.arrasto = None;
+        if self.painel_aberto.is_some() && !self.lugar.caixa.contains(p) {
+            return; // a conversa está embaixo dele
+        }
         if let Some((x, alto, y)) = self.lugar.barra
             && p.x >= x
             && self.lugar.conversa.top() <= p.y
@@ -820,7 +893,8 @@ impl App {
             return;
         }
         if self.turno.is_some() {
-            let falsa = ["/exemplo", "/longa", "/arquivo"].iter().any(|c| self.entrada.trim_start().starts_with(c));
+            let comando = self.entrada.split_whitespace().next().unwrap_or("");
+            let falsa = DE_TESTE.contains(&comando) && !self.tem(comando);
             if falsa || self.anexos.iter().any(|a| self.entrada.contains(&a.nome)) {
                 let o_que = if falsa { "Este comando" } else { "Imagem" };
                 return self.avisar(format!("{o_que} tem de esperar a resposta acabar"), agora);
@@ -838,15 +912,28 @@ impl App {
 
     pub fn mandar(&mut self, texto: String, agora: Instant) {
         self.topo = None;
-        let (comando, resto) = texto.split_once(' ').unwrap_or((&texto, ""));
-        let (falta, ritmo) = match (comando, resto.trim()) {
-            ("/sair" | "/exit", _) => {
+        let (comando, resto) = texto.split_once(char::is_whitespace).unwrap_or((&texto, ""));
+        let minusculo = comando.to_lowercase();
+        let do_motor = self.tem(&minusculo);
+        let (falta, ritmo) = match (minusculo.as_str(), resto.trim()) {
+            ("/sair" | "/exit" | "/quit" | "/q", _) => {
                 self.sair = true;
                 return;
             }
             ("/ajuda", _) => return self.nota(AJUDA.into()),
             ("/copiar", o) => return self.comando_copiar(o, agora),
             ("/detalhes", _) => return self.trocar_detalhes(agora),
+            ("/painel", _) => {
+                self.painel_aberto = if self.painel_aberto.is_some() { None } else { Some(0) };
+                return;
+            }
+            ("/clear", _) => {
+                if !self.limpar_conversa() {
+                    self.avisar("Espere a resposta acabar para limpar a tela", agora);
+                }
+                return;
+            }
+            _ if do_motor || minusculo.starts_with("/mcp:") => return self.ao_comando(texto, agora),
             ("/longa", _) => (resposta_longa(), 12),
             ("/exemplo", n) => match n.parse::<usize>().ok().and_then(|n| EXEMPLOS.get(n.wrapping_sub(1))) {
                 Some((_, t)) => (t.to_string(), 24),
@@ -861,14 +948,39 @@ impl App {
                 Err(e) => return self.nota(format!("Não consegui abrir \"{c}\": {e}")),
             },
             // um caminho também começa com barra
-            (c, _) if c.starts_with('/') && !c[1..].contains('/') && !std::path::Path::new(c).exists() => {
-                return self.nota(format!("{c}: ainda não existe nesta tela (os comandos chegam na etapa 5). Escreva / para ver os que há."));
+            _ if comando.starts_with('/') && !comando[1..].contains('/') && !std::path::Path::new(comando).exists() => {
+                return self.ao_comando(texto, agora);
             }
             _ => return self.ao_motor(texto, agora),
         };
         self.por(Mensagem::nova(Autor::Voce, texto));
         self.por(Mensagem { chegando: true, ..Mensagem::nova(Autor::Ia, "") });
         self.resposta = Some(Resposta { falta, ritmo, inicio: agora, proximo: agora });
+    }
+
+    /// O motor tem este comando.
+    fn tem(&self, nome: &str) -> bool {
+        self.comandos.iter().any(|c| c.name.to_lowercase() == nome)
+    }
+
+    /// Tira a conversa da tela; ela continua salva, e o modelo continua sabendo dela.
+    /// No meio de uma resposta não dá.
+    fn limpar_conversa(&mut self) -> bool {
+        let pode = self.turno.is_none() && self.resposta.is_none() && self.pergunta.is_none();
+        if pode {
+            self.assentar();
+            self.conversa.clear();
+            (self.topo, self.selecao, self.painel_aberto) = (None, None, None);
+        }
+        pode
+    }
+
+    fn alternar(&mut self, what: &'static str, agora: Instant) {
+        if self.turno.is_some() {
+            let o_que = if what == "mode" { "o modo" } else { "o raciocínio" };
+            return self.avisar(format!("Espere a resposta acabar para trocar {o_que}"), agora);
+        }
+        self.pedir(Envia::Cycle { what });
     }
 
     fn comando_copiar(&mut self, o: &str, agora: Instant) {
@@ -910,6 +1022,7 @@ impl App {
 
     pub fn ligou_motor(&mut self) {
         self.motor_ligado = true;
+        self.religado = self.motor.is_some();
     }
 
     fn ao_motor(&mut self, texto: String, agora: Instant) {
@@ -917,14 +1030,32 @@ impl App {
         if self.turno.is_some() {
             return self.pedir(Envia::Steer { text: texto });
         }
-        let files = std::mem::take(&mut self.anexos).into_iter().filter(|a| texto.contains(&a.nome)).map(|a| a.caminho).collect();
+        let files = self.tirar_anexos(&texto);
         self.comecar(agora);
         self.pedir(Envia::Send { text: texto, files });
     }
 
+    /// Os que o texto ainda cita.
+    fn tirar_anexos(&mut self, texto: &str) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.anexos).into_iter().filter(|a| texto.contains(&a.nome)).map(|a| a.caminho).collect()
+    }
+
+    fn ao_comando(&mut self, text: String, agora: Instant) {
+        self.n_comandos += 1;
+        let id = self.n_comandos;
+        self.por(Mensagem { comando: Some(id), ..Mensagem::nova(Autor::Voce, text.clone()) });
+        self.rodando.push((id, text.split_whitespace().next().unwrap_or("").into(), agora));
+        self.pulso = Some(agora + PULSO);
+        let files = self.tirar_anexos(&text);
+        // a coluna da barra, o símbolo e o respiro
+        let columns = self.lugar.conversa.width.saturating_sub(self.lugar.recuo + 1).max(20);
+        self.pedir(Envia::Command { id, text, files, columns });
+    }
+
     fn comecar(&mut self, agora: Instant) {
         if self.turno.is_none() {
-            self.turno = Some(Turno { inicio: agora, pulso: agora + PULSO, cancelando: false, fazendo: "Respondendo".into() });
+            self.pulso = Some(agora + PULSO);
+            self.turno = Some(Turno { inicio: agora, cancelando: false, fazendo: "Respondendo".into() });
         }
     }
 
@@ -1020,8 +1151,61 @@ impl App {
             Recebe::Compact { dropped } => self.nota(format!("Conversa resumida para caber no modelo ({dropped} mensagens antigas).")),
             Recebe::Error { message } => self.por(Mensagem::nova(Autor::Erro, limpar(message.trim()))),
             Recebe::Note { text } => self.nota(limpar(text.trim())),
+            Recebe::Commands { items } => {
+                let da_tela = |c: &Comando| DA_TELA.iter().any(|(n, _)| *n == c.name);
+                let estranho = |c: &Comando| c.name.contains(|c: char| c.is_control() || c.is_whitespace());
+                self.comandos = items.into_iter().filter(|c| !da_tela(c) && !estranho(c)).collect();
+                for c in &mut self.comandos {
+                    c.hint = revelar(&c.hint).replace('\n', " ");
+                    for a in &mut c.args {
+                        a.hint = revelar(&a.hint).replace('\n', " ");
+                    }
+                }
+            }
+            Recebe::CommandOutput { id, text, diff } => {
+                if !text.trim().is_empty() || diff.is_some() {
+                    self.por(Mensagem { comando: Some(id), diff: diff.map(|d| limpar_com_tab(&d)), ..Mensagem::nova(Autor::Saida, text) });
+                }
+            }
+            Recebe::CommandEnd { id } => self.rodando.retain(|(n, ..)| *n != id),
+            Recebe::Conversation { id, items } => self.trocar_conversa(id, items, agora),
+            Recebe::Panel(p) => self.painel = p,
             Recebe::Outra => {}
         }
+    }
+
+    /// Outra conversa foi aberta, ou parte desta foi desfeita. O que veio do comando que
+    /// fez isso em diante fica; ao abrir, fica o que já se escreveu.
+    fn trocar_conversa(&mut self, comando: Option<u64>, itens: Vec<Item>, agora: Instant) {
+        if comando.is_none() && self.religado {
+            return; // é a que já está na tela
+        }
+        self.assentar();
+        let fica = comando.and_then(|c| self.conversa.iter().position(|m| m.comando == Some(c))).unwrap_or(0);
+        let resto = self.conversa.split_off(fica);
+        self.conversa.clear();
+        for i in itens {
+            match i {
+                Item::Message { role, text, reasoning } => {
+                    if let Some(r) = reasoning.filter(|r| !r.trim().is_empty()) {
+                        self.por(Mensagem::nova(Autor::Pensamento, limpar_com_tab(r.trim())));
+                    }
+                    let autor = if role == "user" { Autor::Voce } else { Autor::Ia };
+                    if !text.trim().is_empty() {
+                        self.por(Mensagem::nova(autor, limpar_com_tab(text.trim_matches('\n'))));
+                    }
+                }
+                Item::Note { text } => self.nota(limpar(text.trim())),
+                Item::Tool { id, name, args, result, is_error, diff } => {
+                    let mut f = Ferramenta::nova(id, name, &args, agora);
+                    let parou = result.is_none();
+                    f.acabou(&result.unwrap_or("interrompida".into()), is_error || parou, diff.as_deref(), agora);
+                    self.por(Mensagem { ferramenta: Some(Box::new(f)), ..Mensagem::nova(Autor::Ferramenta, "") });
+                }
+            }
+        }
+        self.conversa.extend(resto);
+        (self.topo, self.selecao, self.arrasto) = (None, None, None);
     }
 
     fn terminar(&mut self, ferramentas: &str, agora: Instant) {
@@ -1046,11 +1230,7 @@ impl App {
         };
         self.por(Mensagem::nova(Autor::Erro, t));
         self.motor_ligado = false;
-    }
-
-    /// Conversa a retomar quando o motor é ligado de novo.
-    pub fn conversa_aberta(&self) -> Option<String> {
-        self.motor.as_ref().and_then(|m| m.conversation.clone())
+        self.rodando.clear();
     }
 }
 
@@ -1071,7 +1251,7 @@ impl App {
             t.push_str(&format!("\n{}. {}{dica}", i + 1, revelar(o).replace('\n', " ")));
         }
         self.por(Mensagem::nova(Autor::Pergunta, if opcoes.is_empty() { texto.clone() } else { t }));
-        self.topo = None; // ela tem de ser vista
+        (self.topo, self.painel_aberto) = (None, None); // ela tem de ser vista
         self.fazendo("Esperando sua resposta");
         let sem_rascunho = self.entrada.trim().is_empty();
         self.pergunta = Some(Pergunta { id, texto, opcoes, atalhos, quieta: None, armada: None, sem_rascunho });
@@ -1168,6 +1348,10 @@ Escrever
   / no começo abre os comandos, @ abre os arquivos. Setas escolhem, Tab completa, Esc fecha.
   Seta para cima traz o que você já enviou.
   Ctrl+setas pulam palavra. Ctrl+W, Ctrl+U e Ctrl+K apagam.
+
+Comandos
+  / mostra todos, e /help explica cada um. /painel abre a janelinha; Esc fecha.
+  Shift+Tab troca o modo. Ctrl+T troca o raciocínio. Ctrl+L limpa a tela.
 
 Rolar
   Rodinha, PgUp e PgDn, ou arraste a barrinha da direita.
@@ -1344,17 +1528,17 @@ mod tests {
     #[test]
     fn menu_de_comandos_e_de_arquivos() {
         let mut a = App::default();
-        digitar(&mut a, "/ex");
-        assert_eq!(a.menu.as_ref().unwrap().itens[0].rotulo, "/exemplo");
+        digitar(&mut a, "/aj");
+        assert_eq!(a.menu.as_ref().unwrap().itens[0].rotulo, "/ajuda");
         tecla(&mut a, KeyCode::Esc);
         assert!(a.menu.is_none());
-        digitar(&mut a, "e");
+        digitar(&mut a, "u");
         tecla(&mut a, KeyCode::Tab);
-        assert_eq!(a.entrada, "/exemplo ");
+        assert_eq!(a.entrada, "/ajuda ");
         ctrl(&mut a, 'u');
-        digitar(&mut a, "/exe");
+        digitar(&mut a, "/aju");
         tecla(&mut a, KeyCode::Enter);
-        assert!(a.conversa[0].texto.contains("3. tabelas"));
+        assert!(a.conversa[0].texto.contains("Shift+Tab"));
 
         digitar(&mut a, "veja @ma");
         assert_eq!(a.pedidos, [Pedido::ListarArquivos]);
@@ -1598,7 +1782,10 @@ mod tests {
         let mut a = App::default();
         a.ligou_motor();
         assert_eq!(a.ligando(), Some("Ligando o motor…"));
-        chega(&mut a, r#"{"type":"state","ready":true,"model":"m","reasoning":"r","mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":"abc"}"#);
+        chega(
+            &mut a,
+            r#"{"type":"state","ready":true,"model":"m","reasoning":"r","mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":"abc"}"#,
+        );
         assert_eq!(a.ligando(), None);
         a.mandar("oi".into(), Instant::now());
         chega(&mut a, r#"{"type":"tool_call","id":"1","name":"x","args":"{}"}"#);
@@ -1607,7 +1794,9 @@ mod tests {
         assert!(a.respondendo(Instant::now()).is_none() && a.pergunta.is_none());
         let u = a.conversa.last().unwrap();
         assert!(u.autor == Autor::Erro && u.texto.contains("sinal 9") && u.texto.contains("Escreva de novo"));
-        assert_eq!(a.conversa_aberta().as_deref(), Some("abc"));
+        a.ligou_motor();
+        chega(&mut a, r#"{"type":"conversation","items":[{"type":"message","role":"user","text":"repetida"}]}"#);
+        assert!(textos(&a).iter().all(|t| t.1 != "repetida"));
         // e quando nem abriu, diz o porquê
         let mut a = App::default();
         a.motor_acabou("Erro: falta configurar", Instant::now());
@@ -1615,12 +1804,117 @@ mod tests {
     }
 
     #[test]
-    fn comando_que_nao_existe_nao_vai_ao_modelo_mas_caminho_vai() {
+    fn comando_vai_ao_motor_e_caminho_vai_ao_modelo() {
         let mut a = App::default();
         a.mandar("/undo".into(), Instant::now());
-        assert!(a.pedidos.is_empty() && a.conversa[0].texto.contains("etapa 5"));
+        a.mandar("/nada x".into(), Instant::now()); // quem diz que não existe é o motor
+        a.mandar("/mcp:s:p/q a=1".into(), Instant::now());
+        let p = pedidos(&mut a);
+        assert!(p.iter().all(|p| matches!(p, Envia::Command { .. })) && p.len() == 3, "{p:?}");
         a.mandar("/etc/hosts tem o quê?".into(), Instant::now());
-        assert_eq!(pedidos(&mut a).len(), 1);
+        a.mandar("/tmp".into(), Instant::now());
+        assert!(matches!(&pedidos(&mut a)[..], [Envia::Send { .. }, Envia::Steer { .. }]));
+    }
+
+    const LISTA: &str = r#"{"type":"commands","items":[{"name":"/undo","hint":"desfaz"},{"name":"/resume","hint":"","needsArgument":true},
+        {"name":"/exemplo","hint":"do Eli"},{"name":"/sair","hint":""},{"name":"/ruim nome","hint":""},
+        {"name":"/mcp:tempo:hoje","hint":"a\nb","needsArgument":true,"args":[{"name":"cidade","hint":"obrigatório"}]}]}"#;
+
+    #[test]
+    fn os_comandos_do_motor_entram_no_menu() {
+        let mut a = App::default();
+        chega(&mut a, LISTA);
+        let nomes: Vec<String> = a.todos_os_comandos().into_iter().map(|c| c.name).collect();
+        assert_eq!(nomes, ["/undo", "/resume", "/exemplo", "/mcp:tempo:hoje", "/ajuda", "/copiar", "/detalhes", "/painel", "/sair"]);
+        let enviado = |a: &mut App| {
+            pedidos(a).into_iter().map(|p| if let Envia::Command { text, .. } = p { text } else { panic!("{p:?}") }).collect::<Vec<_>>()
+        };
+        // Enter no menu roda; o que precisa de mais alguma coisa só se completa
+        em(&mut a, Instant::now(), "/un\n");
+        assert_eq!(enviado(&mut a), ["/undo"]);
+        em(&mut a, Instant::now(), "/res\n");
+        assert_eq!(a.entrada, "/resume ");
+        em(&mut a, Instant::now(), "2\n");
+        assert_eq!(enviado(&mut a), ["/resume 2"]);
+        em(&mut a, Instant::now(), "/tempo\n");
+        assert!(enviado(&mut a).is_empty());
+        em(&mut a, Instant::now(), "ci\n");
+        assert_eq!(a.entrada, "/mcp:tempo:hoje cidade=");
+        em(&mut a, Instant::now(), "Natal\n");
+        assert_eq!(enviado(&mut a), ["/mcp:tempo:hoje cidade=Natal"]);
+        // um comando do Eli com o nome de um de teste é o dele
+        a.mandar("/exemplo".into(), Instant::now());
+        assert_eq!(enviado(&mut a), ["/exemplo"]);
+    }
+
+    #[test]
+    fn a_resposta_do_comando_e_a_espera() {
+        let mut a = App::default();
+        a.mandar("/compact".into(), Instant::now());
+        let Envia::Command { id, .. } = pedidos(&mut a).remove(0) else { panic!() };
+        let t = Instant::now();
+        assert!(a.comando_rodando(t).is_none()); // se for rápido, nem aparece
+        assert_eq!(a.comando_rodando(t + 900 * MS).unwrap().1, "/compact");
+        assert!(a.proximo().is_some());
+        chega(&mut a, &format!(r#"{{"type":"command_output","id":{id},"text":"\u001b[32mfeito\u001b[0m"}}"#));
+        chega(&mut a, &format!(r#"{{"type":"command_end","id":{id}}}"#));
+        assert!(a.proximo().is_none());
+        let m = a.conversa.last_mut().unwrap();
+        assert_eq!((m.autor, m.linhas(40)[0].pedacos[0].texto.as_str()), (Autor::Saida, "feito"));
+        // se o motor morrer no meio, não fica rodando para sempre
+        a.mandar("/compact".into(), Instant::now());
+        a.motor_acabou("", Instant::now());
+        assert!(a.proximo().is_none());
+    }
+
+    #[test]
+    fn abrir_e_desfazer_trocam_a_conversa() {
+        let conversa = |id: &str| {
+            format!(
+                r#"{{"type":"conversation"{id},"items":[{{"type":"message","role":"user","text":"antiga"}},{{"type":"tool","id":"1","name":"ler","args":"{{}}","result":"ok"}},
+                {{"type":"note","text":"fim"}},{{"type":"message","role":"assistant","text":"resposta","reasoning":"pensei"}}]}}"#
+            )
+        };
+        use Autor::*;
+        let antiga = [(Voce, "antiga"), (Ferramenta, ""), (Nota, "fim"), (Pensamento, "pensei"), (Ia, "resposta")];
+        // ao abrir, a mensagem dada na linha de comando fica depois dela
+        let mut a = App::default();
+        a.mandar("nova".into(), Instant::now());
+        chega(&mut a, &conversa(""));
+        assert_eq!(textos(&a), [&antiga[..], &[(Voce, "nova")]].concat());
+        chega(&mut a, r#"{"type":"turn_end","cancelled":false}"#);
+        // por um comando, fica do comando em diante
+        a.mandar("/undo".into(), Instant::now());
+        chega(&mut a, &conversa(r#","id":1"#));
+        assert_eq!(textos(&a), [&antiga[..], &[(Voce, "/undo")]].concat());
+        a.mandar("/clear".into(), Instant::now());
+        assert!(a.conversa.is_empty());
+    }
+
+    #[test]
+    fn trocar_modo_e_raciocinio() {
+        let mut a = App::default();
+        tecla(&mut a, KeyCode::BackTab);
+        ctrl(&mut a, 't');
+        assert_eq!(pedidos(&mut a), [Envia::Cycle { what: "mode" }, Envia::Cycle { what: "reasoning" }]);
+        a.mandar("oi".into(), Instant::now());
+        pedidos(&mut a);
+        tecla(&mut a, KeyCode::BackTab);
+        assert!(pedidos(&mut a).is_empty() && a.aviso().unwrap().contains("o modo"));
+        ctrl(&mut a, 'l'); // no meio da resposta, só repinta
+        assert_eq!(a.conversa.len(), 1);
+    }
+
+    #[test]
+    fn a_pergunta_fecha_o_painel() {
+        let mut a = App::default();
+        a.mandar("/painel".into(), Instant::now());
+        assert_eq!(a.painel_aberto, Some(0));
+        tecla(&mut a, KeyCode::Esc);
+        assert!(a.painel_aberto.is_none());
+        a.mandar("/painel".into(), Instant::now());
+        chega(&mut a, PERMISSAO);
+        assert!(a.painel_aberto.is_none());
     }
 
     #[test]

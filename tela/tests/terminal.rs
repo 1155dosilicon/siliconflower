@@ -141,7 +141,7 @@ fn matar_o_motor_nao_deixa_comando_solto_e_a_conversa_continua() {
     t.texto("continue daí");
     t.espera(|t| t.tela().contains("resposta falsa"), "motor novo responder");
     let log_final = std::fs::read_to_string(&log).unwrap();
-    assert!(log_final.lines().nth(1).unwrap().ends_with("--resume conversa-1 bridge"), "{log_final}");
+    assert!(log_final.lines().nth(1).unwrap().contains("--resume conversa-1 bridge --restore {"), "{log_final}");
     std::fs::remove_file(log).unwrap();
 }
 
@@ -284,7 +284,7 @@ fn redimensiona(semente: u64) {
         s ^= s << 17;
         a + s % (b - a + 1)
     };
-    t.abre("/longa");
+    let tela = t.abre("/longa");
     let muda = |w: u64, h: u64| t.cmd(&["resize-window", "-x", &w.to_string(), "-y", &h.to_string()]);
     for _ in 0..60 {
         muda(sorte(20, 300), sorte(5, 80)); // durante a resposta
@@ -299,7 +299,8 @@ fn redimensiona(semente: u64) {
         // o tmux só avisa o novo tamanho 250 ms depois da última mudança
         std::thread::sleep(Duration::from_millis(550));
         let antes = t.celulas();
-        t.tecla("C-l");
+        // voltar de uma pausa repinta tudo
+        assert!(Command::new("kill").args(["-CONT", &tela]).status().unwrap().success());
         std::thread::sleep(Duration::from_millis(100));
         let zero = t.celulas();
         assert!(t.tela().contains('╭') && t.tela().contains("Modelo:"));

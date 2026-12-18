@@ -20,6 +20,10 @@ export interface SlashCommandContext {
   /** Terminal width used to wrap `/help`; without it, lines are not wrapped. */
   columns?: number;
   doctor?: typeof runDoctor;
+  /** An interface that draws diffs by itself gets the raw one; without it, it is written colored. */
+  showDiff?: (diff: string) => void;
+  /** The interface shows the whole reopened conversation: no preview of the last messages. */
+  showsConversation?: boolean;
 }
 
 /** Slash commands offered by the prompt autocomplete (`@arquivo` and `/comando`). */
@@ -678,6 +682,8 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         write(s.yellow(`${res.detail ?? "Não foi possível calcular o diff."}\n`));
       } else if (!res.diff?.trim()) {
         write(s.gray("Sem alterações acumuladas nesta sessão.\n"));
+      } else if (ctx.showDiff) {
+        ctx.showDiff(res.diff);
       } else {
         write(`${formatUnifiedDiff(res.diff, s, "")}\n`);
       }
@@ -717,7 +723,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
       if (ok) {
         const msgs = session.getState().messages;
         write(s.green(`Conversa reaberta (${target}, ${msgs.length} mensagens).\n`));
-        for (const m of msgs.slice(-4)) {
+        for (const m of ctx.showsConversation ? [] : msgs.slice(-4)) {
           const who = m.role === "user" ? s.bold(s.cyan("voce>")) : s.bold(s.green("ia>"));
           const preview = m.content.length > 240 ? `${m.content.slice(0, 240)}…` : m.content;
           write(`${who} ${s.gray(preview.replace(/\n+/g, " "))}\n`);

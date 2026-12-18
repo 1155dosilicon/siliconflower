@@ -1,29 +1,60 @@
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
-import { extractDiffFromToolResult } from "./cli/ansi.js";
+import { createStyler, extractDiffFromToolResult } from "./cli/ansi.js";
+import { handleSlashCommand, SLASH_COMMANDS } from "./cli/commands.js";
+import { loadCommands } from "./commands.js";
 import { formatTokenCount } from "./context.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
 import { log } from "./logger.js";
 import { reasoningLabel } from "./reasoning.js";
 import { readUploads } from "./run.js";
-import { ConversationStore } from "./services/conversations.js";
-import { AgentSession, type SessionDeps, type SessionOverrides, type SessionQuestion, type SessionState } from "./session.js";
-import type { AppConfig, StreamEvent } from "./types.js";
+import { ConversationStore, type ToolActivity } from "./services/conversations.js";
+import { AgentSession, type SessionDeps, type SessionOverrides, type SessionQuestion, type SessionState, type UIMessage } from "./session.js";
+import { REASONING_LEVELS, type AppConfig, type StreamEvent, type TodoItem } from "./types.js";
+import { MODES } from "./modes.js";
+import { passiveUpdateNotice } from "./update.js";
 
 /**
  * The session behind the Rust interface (`tela/`): one JSON object per line, commands on stdin
  * and events on stdout. The interface starts this process and owns its life: when stdin closes
  * (the interface quit, crashed or was killed) the turn is cancelled, saved and everything ends.
  *
- * Commands: send, steer, cancel, answer. Events: see `BridgeEvent`.
+ * The slash commands are the ones of the CLI (`cli/commands.ts`), run here; the interface only
+ * shows what they write, colors included. Events: see `BridgeEvent`.
  */
 export type BridgeCommand =
   | { type: "send"; text: string; files?: string[] }
   | { type: "steer"; text: string }
   | { type: "cancel" }
   /** `id` names the question being answered: an answer to another one is refused. */
-  | { type: "answer"; id: number; text: string };
+  | { type: "answer"; id: number; text: string }
+  /** A slash command; `id` comes back in what it writes. `columns` is the width to wrap at. */
+  | { type: "command"; id: number; text: string; columns?: number; files?: string[] }
+  | { type: "cycle"; what: "mode" | "reasoning" };
+
+export interface CommandItem {
+  name: string;
+  hint: string;
+  /** Useless without an argument: choosing it must not run it yet. */
+  needsArgument?: boolean;
+  /** Names that can be completed as `nome=`. */
+  args?: { name: string; hint: string }[];
+}
+
+/** What the interface had chosen in an engine that died, for the one that takes its place. */
+export interface BridgeRestore {
+  model?: string;
+  level?: string;
+  mode?: string;
+  agent?: string | null;
+  bypass?: boolean;
+}
+
+export type ConversationItem =
+  | { type: "message"; role: "user" | "assistant"; text: string; reasoning?: string }
+  | { type: "note"; text: string }
+  | { type: "tool"; id: string; name: string; args: string; result?: string; isError?: boolean; diff?: string };
 
 export type BridgeEvent =
   | {
@@ -32,6 +63,8 @@ export type BridgeEvent =
       ready: boolean;
       model: string;
       reasoning: string;
+      /** What `/reasoning` takes; `reasoning` is how it is shown. */
+      level: string;
       mode: string;
       agent: string | null;
       bypass: boolean;
@@ -47,10 +80,28 @@ export type BridgeEvent =
   | { type: "tool_result"; id: string; name: string; result: string; isError: boolean; diff?: string }
   | Extract<StreamEvent, { type: "thinking" | "text" | "tool_call" | "tool_output" | "tool_progress" | "retry" | "compact" }>
   | { type: "error"; message: string }
-  | { type: "note"; text: string };
+  | { type: "note"; text: string }
+  /** What the interface offers after `/`. */
+  | { type: "commands"; items: CommandItem[] }
+  /** `text` may have colors (SGR sequences). */
+  | { type: "command_output"; id: number; text: string; diff?: string }
+  | { type: "command_end"; id: number }
+  /** The conversation open now. From a command (`id`), it replaces what came before the command. */
+  | { type: "conversation"; id?: number; items: ConversationItem[] }
+  | {
+      type: "panel";
+      todos: Pick<TodoItem, "content" | "status">[];
+      tasks: { id: string; type: string; description: string }[];
+      tools: number;
+      skills: number;
+      mcpActive: number;
+      mcpTotal: number;
+    };
 
 export interface BridgeOptions {
   resumeId?: string;
+  continueLatest?: boolean;
+  restore?: BridgeRestore;
   input?: Readable;
   output?: Writable;
   /** Replaceable in tests. */
@@ -58,6 +109,8 @@ export interface BridgeOptions {
 }
 
 const MAX_RESULT_CHARS = 50_000;
+/** In a reopened conversation each tool shows less: hundreds of them arrive at once. */
+const MAX_REPLAY_CHARS = 5_000;
 const CANCEL_RETRY_MS = 100;
 const CLOSE_TIMEOUT_MS = 5_000;
 
@@ -80,6 +133,55 @@ export function readLines(input: Readable, onLine: (line: string) => void): void
 function shortPath(line: string, mark: string, path: string): string {
   const root = `${process.cwd()}/`;
   return path.startsWith(root) ? `${mark} ${path.slice(root.length)}` : line;
+}
+
+function toolDiff(name: string, result: string): string | undefined {
+  if (!/^(edit_file|apply_patch|write_file)$/.test(name)) return undefined;
+  return extractDiffFromToolResult(result)?.replace(/^(---|\+\+\+) (.*)$/gm, shortPath);
+}
+
+const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max)}\n[... cortado na tela]` : text);
+
+/** Messages and tools in the order they happened. */
+export function conversationItems(messages: UIMessage[], activities: ToolActivity[]): ConversationItem[] {
+  const items: ConversationItem[] = [];
+  const tools = (check: (a: ToolActivity) => boolean) => {
+    for (const a of activities.filter(check)) {
+      const diff = a.result !== undefined && !a.isError ? toolDiff(a.name, a.result) : undefined;
+      items.push({
+        type: "tool",
+        id: a.id,
+        name: a.name,
+        args: a.args.length > MAX_REPLAY_CHARS ? JSON.stringify({ cortado: a.args.slice(0, 200) }) : a.args,
+        ...(a.result !== undefined ? { result: clip(a.result, MAX_REPLAY_CHARS) } : {}),
+        ...(a.isError ? { isError: true } : {}),
+        ...(diff ? { diff } : {}),
+      });
+    }
+  };
+  messages.forEach((m, index) => {
+    tools((a) => a.afterMessage === index);
+    if (m.role === "user" && m.content.startsWith(WAKEUP_PREFIX)) items.push({ type: "note", text: wakeupNote(m.content) });
+    else items.push({ type: "message", role: m.role, text: m.content, ...(m.reasoning ? { reasoning: m.reasoning } : {}) });
+  });
+  tools((a) => a.afterMessage >= messages.length);
+  return items;
+}
+
+/** Commands that only look at things, or that a running answer does not mind. */
+function worksDuringTurn(text: string): boolean {
+  const [name = "", first = ""] = text.trim().toLowerCase().split(/\s+/);
+  if (name === "/mcp") return !/^(reconnect|restart|on|off|enable|disable)$/.test(first);
+  if (name === "/model" || name === "/doctor") return !first;
+  return /^\/(help|h|cost|tasks|permissions|hooks|skills|logs|conversations|list|commands)$/.test(name);
+}
+
+const WAKEUP_PREFIX = "[Mensagem automática do siliconflower";
+
+/** The line shown when a background task ends and wakes the agent. */
+function wakeupNote(text: string): string {
+  const task = /tarefa em background (\S+)\] \S+ — (.*)/.exec(text.split("\n")[0]!);
+  return task ? `Tarefa em segundo plano ${task[1]}: ${clip(task[2]!, 200)}` : clip(text.replace(/\s+/g, " "), 200);
 }
 
 /** Serves one session until the interface goes away. */
@@ -136,28 +238,74 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
   });
 
   let ready = false;
-  let lastState = "";
+  /** Last event of each kind that only goes out when it changes. */
+  const lastSent = new Map<string, string>();
+  const sendChanged = (event: BridgeEvent) => {
+    const text = JSON.stringify(event);
+    if (lastSent.get(event.type) === text) return;
+    lastSent.set(event.type, text);
+    send(event);
+  };
   const sendState = (state: SessionState) => {
     const event: BridgeEvent = {
       type: "state",
       ready,
       model: state.model,
       reasoning: reasoningLabel(state.reasoning, state.model),
+      level: state.reasoning,
       mode: state.mode,
       agent: state.agent ?? null,
       bypass: Boolean(state.bypassPermissions),
       tokens: formatTokenCount(state.apiTokens || state.estimatedTokens),
       conversation: state.conversationId,
     };
-    const text = JSON.stringify(event);
-    if (text === lastState) return;
-    lastState = text;
-    send(event);
+    sendChanged(event);
+    sendChanged({
+      type: "panel",
+      todos: state.todos.map(({ content, status }) => ({ content, status })),
+      tasks: state.backgroundTasks.map(({ id, type, description }) => ({ id, type, description })),
+      tools: state.toolCount,
+      skills: state.skillCount,
+      mcpActive: state.mcpActive ?? 0,
+      mcpTotal: state.mcpTotal ?? 0,
+    });
   };
 
+  const sendCommands = async () => {
+    const custom = await loadCommands(session.cwd, { reserved: SLASH_COMMANDS.map((c) => c.name) }).catch(() => []);
+    sendChanged({
+      type: "commands",
+      items: [
+        ...SLASH_COMMANDS.map((c) => ({ ...c, ...(c.name === "/resume" ? { needsArgument: true } : {}) })),
+        ...custom.map((c) => ({
+          name: `/${c.name}`,
+          hint: c.description ?? "comando do usuário",
+          ...(c.prompt.includes("$ARGUMENTS") ? { needsArgument: true } : {}),
+        })),
+        ...session.mcpPrompts().map((p) => ({
+          name: `/mcp:${p.server}:${p.name}`,
+          hint: p.description || "prompt MCP",
+          needsArgument: (p.arguments ?? []).some((a) => a.required),
+          args: (p.arguments ?? []).map((a) => ({
+            name: a.name,
+            hint: [a.required ? "obrigatório" : "opcional", a.description].filter(Boolean).join(" — "),
+          })),
+        })),
+      ],
+    });
+  };
+
+  /** One thing at a time: turns, and the commands that cannot run beside one. */
+  let running: "turn" | "command" | null = null;
+  let working = false;
   let lastError: string | null = null;
   let failed = false;
+  let tasks = new Map<string, string>();
   session.subscribe((state) => {
+    // Idle, the wakeup tells it; in the middle of a turn only the model is told.
+    const still = new Map(state.backgroundTasks.map((t) => [t.id, t.description]));
+    if (running === "turn") for (const [id, what] of tasks) if (!still.has(id)) send({ type: "note", text: `Tarefa em segundo plano terminou: ${clip(what, 200)}` });
+    tasks = still;
     if (state.error && state.error !== lastError) {
       failed = true;
       send({ type: "error", message: state.error });
@@ -192,9 +340,8 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
         send(ev);
         break;
       case "tool_result": {
-        const diff = /^(edit_file|apply_patch|write_file)$/.test(ev.name) && !ev.isError ? extractDiffFromToolResult(ev.result)?.replace(/^(---|\+\+\+) (.*)$/gm, shortPath) : undefined;
-        const result = ev.result.length > MAX_RESULT_CHARS ? `${ev.result.slice(0, MAX_RESULT_CHARS)}\n[... cortado na tela]` : ev.result;
-        send({ type: "tool_result", id: ev.id, name: ev.name, result, isError: ev.isError, ...(diff ? { diff } : {}) });
+        const diff = ev.isError ? undefined : toolDiff(ev.name, ev.result);
+        send({ type: "tool_result", id: ev.id, name: ev.name, result: clip(ev.result, MAX_RESULT_CHARS), isError: ev.isError, ...(diff ? { diff } : {}) });
         break;
       }
       case "usage":
@@ -204,10 +351,10 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
     }
   });
 
-  let busy = false;
+  type Turn = { kind: "turn"; text: string; files: string[]; automatic?: boolean };
+  type Command = { kind: "command"; id: number; text: string; files: string[]; columns?: number };
   let cancelled = false;
-  /** Sent while no turn could take it: goes as the next message. */
-  let waiting: { text: string; files: string[] }[] = [];
+  let waiting: (Turn | Command)[] = [];
 
   const runTurn = async (text: string, files: string[]): Promise<void> => {
     send({ type: "turn_start" });
@@ -233,31 +380,79 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
     send({ type: "turn_end", cancelled });
   };
 
-  const enqueue = (text: string, files: string[] = []) => {
-    waiting.push({ text, files });
-    if (busy) return;
-    busy = true;
-    void (async () => {
-      while (waiting.length && !gone) {
-        const batch = waiting.splice(0);
+  const runCommand = async ({ id, text, files, columns }: Command): Promise<void> => {
+    await started;
+    let written = "";
+    let diff: string | undefined;
+    const before = session.getState().messages;
+    const styler = createStyler(true);
+    let result: Awaited<ReturnType<typeof handleSlashCommand>> = "handled";
+    try {
+      result = await handleSlashCommand(text, {
+        session,
+        write: (t) => void (written += t),
+        clearScreen: () => {},
+        styler,
+        columns,
+        showDiff: (d) => void (diff = d),
+        showsConversation: true,
+      });
+    } catch (e) {
+      written += styler.red(e instanceof Error ? e.message : String(e));
+    }
+    const { messages } = session.getState();
+    if (messages !== before && running !== "turn") send({ type: "conversation", id, items: conversationItems(messages, session.getActivities()) });
+    if (typeof result === "object") written += styler.gray(clip(result.text.trim(), 400));
+    send({ type: "command_output", id, text: written.trimEnd(), ...(diff ? { diff } : {}) });
+    send({ type: "command_end", id });
+    if (typeof result === "object") {
+      running = "turn";
+      await runTurn(result.text, files);
+    }
+  };
+
+  const work = async () => {
+    working = true;
+    while (waiting.length && !gone) {
+      const job = waiting.shift()!;
+      running = job.kind;
+      if (job.kind === "command") await runCommand(job);
+      else {
+        // What piled up goes as one message; the notice of a task is not the user talking.
+        const batch = [job];
+        while (!job.automatic && waiting[0]?.kind === "turn" && !waiting[0].automatic) batch.push(waiting.shift() as Turn);
         await runTurn(batch.map((m) => m.text).join("\n\n"), batch.flatMap((m) => m.files));
       }
-      busy = false;
-    })();
+      running = null;
+      await sendCommands(); // the turn may have created one
+    }
+    working = false;
+  };
+  const enqueue = (job: Turn | Command) => {
+    waiting.push(job);
+    if (!working) void work();
   };
 
   const cancel = () => {
-    cancelled = true;
+    const dropped = waiting;
     waiting = [];
+    for (const job of dropped) if (job.kind === "command") send({ type: "command_end", id: job.id });
+    if (running !== "turn") {
+      // A command goes on (nothing in it can be interrupted); a message behind it does not.
+      if (dropped.some((job) => job.kind === "turn")) send({ type: "turn_end", cancelled: true });
+      return;
+    }
+    cancelled = true;
     // A turn still preparing (attachments, hooks) has nothing to abort yet: insist until it ends.
     const insist = () => {
-      if (!busy || !cancelled || gone) return;
+      if (running !== "turn" || !cancelled || gone) return;
       session.cancel();
       setTimeout(insist, CANCEL_RETRY_MS);
     };
     insist();
   };
 
+  const pathsOf = (files: unknown): string[] => (Array.isArray(files) ? files.map(String) : []);
   const onCommand = (line: string) => {
     let command: BridgeCommand;
     try {
@@ -268,12 +463,26 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
     }
     switch (command?.type) {
       case "send":
-        enqueue(String(command.text ?? ""), Array.isArray(command.files) ? command.files.map(String) : []);
+        enqueue({ kind: "turn", text: String(command.text ?? ""), files: pathsOf(command.files) });
         break;
       case "steer":
         // Once the answer ended `steer` still accepts the text, but only the next turn would see
         // it; and a cancelled turn throws away what it was holding.
-        if (cancelled || !session.getState().streaming || !session.steer(String(command.text ?? ""))) enqueue(String(command.text ?? ""));
+        if (cancelled || !session.getState().streaming || !session.steer(String(command.text ?? ""))) enqueue({ kind: "turn", text: String(command.text ?? ""), files: [] });
+        break;
+      case "command": {
+        const job: Command = { kind: "command", id: Number(command.id), text: String(command.text ?? ""), files: pathsOf(command.files), columns: Number(command.columns) || undefined };
+        if (running !== "turn") enqueue(job);
+        else if (worksDuringTurn(job.text)) void runCommand(job);
+        else {
+          send({ type: "command_output", id: job.id, text: "Espere a resposta acabar para usar este comando (Esc cancela a resposta)." });
+          send({ type: "command_end", id: job.id });
+        }
+        break;
+      }
+      case "cycle":
+        if (command.what === "mode") session.cycleMode();
+        else session.cycleReasoning();
         break;
       case "cancel":
         cancel();
@@ -296,22 +505,50 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
 
   const started = (async () => {
     try {
-      await session.loadConversations();
+      if (opts.restore?.agent) await session.setAgent(opts.restore.agent);
+      if (opts.restore) {
+        // The agent brings its own; what was chosen after it wins.
+        const { model, level, mode } = opts.restore;
+        if (model) session.setModel(model);
+        const known = REASONING_LEVELS.find((l) => l === level);
+        if (known) session.setReasoning(known);
+        const same = MODES.find((m) => m === mode);
+        if (same) session.setMode(same);
+      }
+      await session.loadConversations({ resumeLatest: Boolean(opts.continueLatest) });
       if (opts.resumeId && !(await session.resumeConversation(opts.resumeId))) {
         send({ type: "error", message: `Conversa "${opts.resumeId}" não encontrada neste projeto.` });
       }
+      const { messages, conversationId } = session.getState();
+      if (conversationId) {
+        send({ type: "conversation", items: conversationItems(messages, session.getActivities()) });
+        send({ type: "note", text: `Conversa retomada (${messages.length} mensagens).` });
+      } else if (opts.continueLatest) {
+        send({ type: "note", text: "Ainda não há conversa salva neste projeto: esta é nova." });
+      }
       sendState(session.getState());
+      await sendCommands();
       await session.start();
     } catch (e) {
       send({ type: "error", message: e instanceof Error ? e.message : String(e) });
     }
     ready = true;
     sendState(session.getState());
+    await sendCommands();
   })();
+  session.onWakeup((text) => {
+    send({ type: "note", text: wakeupNote(text) });
+    enqueue({ kind: "turn", text, files: [], automatic: true });
+  });
+  const updateAbort = new AbortController();
+  void passiveUpdateNotice({ signal: updateAbort.signal }).then((notice) => {
+    if (notice) send({ type: "note", text: notice });
+  });
 
   readLines(input, onCommand);
   await finished;
   gone = true;
+  updateAbort.abort();
   refuse?.();
   session.cancel();
   await Promise.race([

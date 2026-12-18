@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
@@ -31,7 +31,8 @@ class Screen {
   readonly dataDir = tempDir();
   readonly env: Record<string, string>;
 
-  constructor(readonly fake: FakeProvider, config: Record<string, unknown>) {
+  constructor(readonly fake: FakeProvider, config: Record<string, unknown>, setup?: (project: string) => void) {
+    setup?.(this.project);
     const base = { baseURL: "https://exemplo.invalid/v1", apiKey: "chave-local", model: "m", reasoning: "high", mcpServers: {}, ...config };
     writeFileSync(join(this.dataDir, "config.json"), JSON.stringify(base));
     const engine = join(this.dataDir, "engine");
@@ -77,14 +78,21 @@ class Screen {
     await this.sees("Responda de 1 a 4");
     this.type(text);
   }
+  /** Leaves and opens it again in the same project. */
+  async reopen(...args: string[]): Promise<void> {
+    this.type("/sair");
+    await this.sees("Pane is dead");
+    this.tmux("respawn-pane", "-k", "-c", this.project, BINARY!, ...args);
+    await this.ready();
+  }
   close(): void {
     this.tmux("kill-server");
   }
 }
 
-async function withScreen(scripts: FakeScript[], config: Record<string, unknown>, run: (s: Screen) => Promise<void>): Promise<void> {
+async function withScreen(scripts: FakeScript[], config: Record<string, unknown>, run: (s: Screen) => Promise<void>, setup?: (project: string) => void): Promise<void> {
   const fake = await startFakeProvider(scripts);
-  const screen = new Screen(fake, config);
+  const screen = new Screen(fake, config, setup);
   try {
     await screen.ready();
     await run(screen);
@@ -213,4 +221,135 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       expect(await new Response(run.stdout).text()).toContain("lembrei");
       expect(JSON.stringify(s.fake.requests.at(-1)!.messages)).toContain("abacaxi");
     }), 40_000);
+
+  each("os comandos, do menu ao resultado", () =>
+    withScreen([], {}, async (s) => {
+      // What each one shows, in a project where nothing happened yet.
+      const all: Record<string, string | RegExp> = {
+        "/help": "executa um prompt MCP",
+        "/mode plano": "Modo: plano",
+        "/mode programação": "Modo: programação",
+        "/model": "Modelo atual: fake-model",
+        "/reasoning": "Raciocínio atual",
+        "/agent": "Nenhum agente",
+        "/permissions": "Regras de permissão efetivas",
+        "/hooks": "Hooks efetivos",
+        "/tasks": "Nenhuma tarefa em background",
+        "/new": "Nova conversa iniciada",
+        "/compact": "Nada para compactar",
+        "/commands": "/resumir (projeto)",
+        "/cost": "Custo da sessão",
+        "/undo": "Nenhum turno para desfazer",
+        "/diff": "Não é um repositório Git",
+        "/conversations": "Nenhuma conversa salva",
+        "/resume 1": "Não consegui abrir",
+        "/mcp": "Nenhum servidor MCP configurado",
+        "/skills": /· |• /,
+        "/logs 3": /\d\d:\d\d/,
+        "/doctor": /onfigura/,
+        "/nada": "Comando desconhecido: /nada",
+      };
+      for (const [command, expected] of Object.entries(all)) {
+        s.type("/clear");
+        await s.sees("ajuda mostra as teclas");
+        s.type(command);
+        await s.sees(expected);
+      }
+      s.type("/res", false);
+      await s.sees("comando do projeto");
+      s.tmux("send-keys", "Down");
+      s.tmux("send-keys", "Enter");
+      s.type("o livro");
+      await s.sees("● ok"); // the script went to /doctor, which also asks the provider
+      expect(JSON.stringify(s.fake.requests.at(-1)!.messages)).toContain("Resuma: o livro");
+    }, (p) => {
+      mkdirSync(join(p, ".siliconflower", "commands"), { recursive: true });
+      writeFileSync(join(p, ".siliconflower", "commands", "resumir.md"), "---\ndescription: comando do projeto\n---\nResuma: $ARGUMENTS");
+    }), 60_000);
+
+  each("Shift+Tab, Ctrl+T, /painel, e o modo plano que sobrevive à queda do motor", () =>
+    withScreen([], {}, async (s) => {
+      await s.sees("Modo: programação");
+      s.tmux("send-keys", "BTab");
+      await s.sees("Modo: sistema");
+      s.tmux("send-keys", "BTab");
+      await s.sees("Modo: plano");
+      const before = /Raciocínio: \S+/.exec(s.text())![0];
+      s.tmux("send-keys", "C-t");
+      for (let i = 0; i < 200 && s.text().includes(before); i++) await Bun.sleep(25);
+      const after = /Raciocínio: \S+/.exec(s.text())![0];
+      expect(after).not.toBe(before);
+      s.type("/painel");
+      await s.sees("Tarefas em segundo plano");
+      s.tmux("send-keys", "Escape");
+      for (let i = 0; i < 200 && s.text().includes("Esc fecha"); i++) await Bun.sleep(25);
+      expect(s.text()).not.toContain("Esc fecha");
+      const engine = spawnSync("pgrep", ["-f", `^${process.execPath} ${join(ROOT, "src", "index.tsx")}`], { encoding: "utf8" }).stdout.trim().split("\n")
+        .find((pid) => readFileSync(`/proc/${pid}/environ`, "utf8").includes(s.dataDir))!;
+      process.kill(Number(engine), "SIGKILL");
+      await s.sees("O motor parou");
+      s.type("oi");
+      await s.sees("● ok");
+      expect(s.text()).toContain("Modo: plano");
+      expect(s.text()).toContain(after);
+    }), 40_000);
+
+  each("/undo volta o arquivo e a conversa; /diff mostra o que mudou", () =>
+    withScreen(
+      [{ kind: "tool_calls", calls: [{ name: "edit_file", arguments: { path: "a.txt", oldText: "antigo", newText: "novo" } }] }, END],
+      {},
+      async (s) => {
+        s.type("mude a.txt");
+        await s.sees("Terminei tudo.");
+        s.type("/clear");
+        await s.sees("ajuda mostra as teclas");
+        s.type("/diff");
+        await s.sees(/1 \+ novo/);
+        s.type("/undo");
+        const text = await s.sees("Último turno desfeito");
+        expect(text).not.toContain("mude a.txt");
+        expect(readFileSync(join(s.project, "a.txt"), "utf8")).toBe("antigo\n");
+      },
+      (p) => {
+        writeFileSync(join(p, "a.txt"), "antigo\n");
+        for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]]) spawnSync("git", args, { cwd: p });
+      }
+    ), 40_000);
+
+  each("--continue traz a conversa de volta; /new e /resume trocam de conversa", () =>
+    withScreen([command("echo x"), { kind: "text", text: "guardei o abacaxi" }], {}, async (s) => {
+      s.type("lembre do abacaxi");
+      await s.sees("guardei o abacaxi");
+      await s.reopen("--continue");
+      const text = await s.sees("Conversa retomada");
+      expect(text).toContain("› lembre do abacaxi");
+      expect(text).toContain("▸ execute_command  echo x");
+      expect(text).toContain("● guardei o abacaxi");
+      s.type("/new");
+      await s.sees("Nova conversa iniciada");
+      expect(s.text()).not.toContain("guardei");
+      s.type("/conversations");
+      await s.sees("1. lembre do abacaxi");
+      s.type("/resume 1");
+      await s.sees("Conversa reaberta");
+      await s.sees("● guardei o abacaxi");
+    }), 40_000);
+
+  each("tarefa em segundo plano que termina avisa, sem mexer no que se está escrevendo", () =>
+    withScreen(
+      [
+        { kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: "sleep 2", runInBackground: true } }] },
+        { kind: "text", text: "deixei rodando" },
+        { kind: "text", text: "a tarefa acabou" },
+      ],
+      {},
+      async (s) => {
+        s.type("rode atrás");
+        await s.sees("deixei rodando");
+        s.type("meu rascunho", false);
+        const text = await s.sees("● a tarefa acabou");
+        expect(text).toContain("Tarefa em segundo plano concluída");
+        expect(text).toContain("│ meu rascunho");
+      }
+    ), 40_000);
 });

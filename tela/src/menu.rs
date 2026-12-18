@@ -1,5 +1,6 @@
 //! Menus de `/comando` e `@arquivo` acima da caixa de digitação. A ordem das
 //! sugestões é a mesma da tela antiga (`src/services/completion.ts`).
+use crate::motor::{Argumento, Comando};
 use std::ops::Range;
 use std::path::Path;
 
@@ -8,13 +9,21 @@ const MAX_ARQUIVOS: usize = 20_000;
 
 pub struct Item {
     pub rotulo: String,
-    pub dica: &'static str,
+    pub dica: String,
     /// Letras digitadas, dentro do rótulo.
     pub acha: Range<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tipo {
+    Comando,
+    Arquivo,
+    /// De um prompt de MCP: `nome=`.
+    Argumento,
+}
+
 pub struct Menu {
-    pub comando: bool,
+    pub tipo: Tipo,
     /// Trecho da entrada que a escolha substitui.
     pub troca: Range<usize>,
     pub itens: Vec<Item>,
@@ -49,24 +58,31 @@ fn achar(s: &str, busca: &str, de: usize) -> Option<Range<usize>> {
     })
 }
 
-pub fn abrir(texto: &str, cursor: usize, comandos: &[(&'static str, &'static str)], arquivos: &[String]) -> Option<Menu> {
+pub fn abrir(texto: &str, cursor: usize, comandos: &[Comando], arquivos: &[String]) -> Option<Menu> {
     let antes = &texto[..cursor];
     let ini = antes.rfind([' ', '\n']).map_or(0, |i| i + 1);
     let palavra = &antes[ini..];
-    let (comando, itens) = if let Some(q) = palavra.strip_prefix('/').filter(|q| ini == 0 && !q.contains('/')) {
+    let (tipo, itens) = if let Some(q) = palavra.strip_prefix('/').filter(|q| ini == 0 && !q.contains('/')) {
         // começa igual primeiro; depois, quem tem as letras no meio
-        let mut achados: Vec<_> = comandos.iter().filter_map(|(n, d)| Some((achar(n, q, 1)?, *n, *d))).collect();
-        achados.sort_by_key(|(r, ..)| r.start > 1);
-        (true, achados.into_iter().map(|(acha, n, dica)| Item { rotulo: n.into(), dica, acha }).collect::<Vec<_>>())
+        let mut achados: Vec<_> = comandos.iter().filter_map(|c| Some((achar(&c.name, q, 1)?, c))).collect();
+        achados.sort_by_key(|(r, c)| (r.start > 1, r.end - r.start + 1 < c.name.len()));
+        let item = |(acha, c): (_, &Comando)| Item { rotulo: c.name.clone(), dica: c.hint.clone(), acha };
+        (Tipo::Comando, achados.into_iter().map(item).collect::<Vec<_>>())
+    } else if antes.starts_with("/mcp:") && ini > 0 {
+        let nome = antes.split([' ', '\n']).next()?;
+        let c = comandos.iter().find(|c| c.name == nome)?;
+        let comeca = |a: &&Argumento| !palavra.contains('=') && a.name.to_lowercase().starts_with(&palavra.to_lowercase());
+        let item = |a: &Argumento| Item { rotulo: format!("{}=", a.name), dica: a.hint.clone(), acha: 0..palavra.len() };
+        (Tipo::Argumento, c.args.iter().filter(comeca).map(item).collect())
     } else {
         let q = palavra.strip_prefix('@')?;
         let q = q.strip_prefix("./").unwrap_or(q);
         let mut achados: Vec<_> = arquivos.iter().filter_map(|a| Some((nota(a, q)?, a))).collect();
         achados.sort_by(|((na, _), a), ((nb, _), b)| na.cmp(nb).then(a.len().cmp(&b.len())).then(a.cmp(b)));
         achados.truncate(50);
-        (false, achados.into_iter().map(|((_, acha), a)| Item { rotulo: a.clone(), dica: "", acha }).collect())
+        (Tipo::Arquivo, achados.into_iter().map(|((_, acha), a)| Item { rotulo: a.clone(), dica: String::new(), acha }).collect())
     };
-    (!itens.is_empty()).then_some(Menu { comando, troca: ini..cursor, itens, atual: 0 })
+    (!itens.is_empty()).then_some(Menu { tipo, troca: ini..cursor, itens, atual: 0 })
 }
 
 /// Quanto menor, melhor: caminho igual, começo do caminho, começo do nome, meio.
@@ -139,17 +155,28 @@ fn visivel(n: &str) -> bool {
 mod tests {
     use super::*;
 
-    const COMANDOS: [(&str, &str); 4] = [("/copiar", ""), ("/arquivo", ""), ("/exemplo", ""), ("/sair", "")];
+    fn comandos_de_teste() -> Vec<Comando> {
+        let nomes = ["/copiar", "/arquivo", "/exemplo", "/sair", "/arq"];
+        let mut v: Vec<Comando> = nomes.iter().map(|n| Comando { name: n.to_string(), ..Default::default() }).collect();
+        let args = ["cidade", "dia"].map(|n| Argumento { name: n.into(), hint: String::new() }).to_vec();
+        v.push(Comando { name: "/mcp:tempo:previsao".into(), args, ..Default::default() });
+        v
+    }
 
     fn nomes(t: &str, arquivos: &[&str]) -> Vec<String> {
         let a: Vec<String> = arquivos.iter().map(|a| a.to_string()).collect();
-        abrir(t, t.len(), &COMANDOS, &a).map_or(vec![], |m| m.itens.into_iter().map(|i| i.rotulo).collect())
+        abrir(t, t.len(), &comandos_de_teste(), &a).map_or(vec![], |m| m.itens.into_iter().map(|i| i.rotulo).collect())
     }
 
     #[test]
     fn comandos() {
-        assert_eq!(nomes("/", &[]).len(), 4);
-        assert_eq!(nomes("/AR", &[]), ["/arquivo", "/copiar"]);
+        assert_eq!(nomes("/", &[]).len(), 6);
+        assert_eq!(nomes("/AR", &[]), ["/arquivo", "/arq", "/copiar"]);
+        assert_eq!(nomes("/arq", &[]), ["/arq", "/arquivo"]); // o nome inteiro vem primeiro
+        assert_eq!(nomes("/mcp:t", &[]), ["/mcp:tempo:previsao"]);
+        assert_eq!(nomes("/mcp:tempo:previsao ", &[]), ["cidade=", "dia="]);
+        assert_eq!(nomes("/mcp:tempo:previsao cidade=Natal d", &[]), ["dia="]);
+        assert_eq!(nomes("/mcp:tempo:previsao cidade=", &[]), [""; 0]);
         assert_eq!(nomes("/ar x", &[]), [""; 0]);
         assert_eq!(nomes("oi /ar", &[]), [""; 0]);
         assert_eq!(nomes("/usr/bin", &[]), [""; 0]);
@@ -165,15 +192,15 @@ mod tests {
 
     #[test]
     fn marca_as_letras_digitadas() {
-        let m = abrir("@PP.r", 5, &COMANDOS, &["src/app.rs".into()]).unwrap();
+        let m = abrir("@PP.r", 5, &comandos_de_teste(), &["src/app.rs".into()]).unwrap();
         let i = &m.itens[0];
         assert_eq!(&i.rotulo[i.acha.clone()], "pp.r");
     }
 
     #[test]
     fn o_item_atual_fica_a_vista() {
-        let mut m = Menu { comando: true, troca: 0..0, itens: Vec::new(), atual: 0 };
-        m.itens.extend((0..20).map(|_| Item { rotulo: String::new(), dica: "", acha: 0..0 }));
+        let mut m = Menu { tipo: Tipo::Comando, troca: 0..0, itens: Vec::new(), atual: 0 };
+        m.itens.extend((0..20).map(|_| Item { rotulo: String::new(), dica: String::new(), acha: 0..0 }));
         m.mover(false);
         assert_eq!((m.atual, m.topo()), (19, 12));
         m.mover(true);

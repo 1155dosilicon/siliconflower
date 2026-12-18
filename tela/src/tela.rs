@@ -4,6 +4,7 @@ use crate::app::{App, Autor, Onde};
 use crate::linha::recorte;
 use crate::logo::logo;
 use crate::menu::{A_VISTA, Menu};
+use crate::painel;
 use crate::tema::*;
 use crate::texto::{largura as larg_de, quebrar};
 use ratatui::buffer::Buffer;
@@ -42,6 +43,9 @@ pub fn desenhar(app: &mut App, largura: u16, altura: u16, agora: Instant) -> Buf
             let cor = if t.as_millis() / 500 % 2 == 0 { MARCA } else { MARCA_CLARA };
             x = por(&mut b, 0, y_conversa, &format!("● {fazendo}… "), Style::new().fg(cor));
             x = por(&mut b, x, y_conversa, &format!("{}s · Esc cancela", t.as_secs()), fraco);
+        } else if let Some((t, nome)) = app.comando_rodando(agora) {
+            x = por(&mut b, 0, y_conversa, &format!("● Rodando {nome}… "), Style::new().fg(MARCA));
+            x = por(&mut b, x, y_conversa, &format!("{}s", t.as_secs()), fraco);
         } else if let Some(t) = app.ligando() {
             x = por(&mut b, 0, y_conversa, &format!("● {t}"), fraco);
         }
@@ -51,6 +55,7 @@ pub fn desenhar(app: &mut App, largura: u16, altura: u16, agora: Instant) -> Buf
             por(&mut b, x, y_conversa, &format!("{sep}mais {abaixo} linhas abaixo (PgDn)"), fraco);
         }
     }
+    painel(&mut b, app, y_conversa);
     entrada(&mut b, app, &linhas, Rect::new(0, y_caixa, largura, caixa));
     if let Some(m) = &app.menu {
         menu(&mut b, m, y_caixa);
@@ -92,7 +97,9 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     for m in &mut app.conversa {
         let n = m.linhas(largura).len();
         // linha em branco entre as mensagens; ferramentas seguidas ficam juntas, e a escondida não conta
-        total += usize::from(n > 0 && !(m.autor == Autor::Ferramenta && antes == Some(Autor::Ferramenta)));
+        // e a resposta de um comando fica logo abaixo dele
+        let junto = matches!((antes, m.autor), (Some(Autor::Ferramenta), Autor::Ferramenta) | (Some(Autor::Voce), Autor::Saida));
+        total += usize::from(n > 0 && !junto);
         app.lugar.inicios.push(total);
         total += n;
         if n > 0 {
@@ -173,6 +180,42 @@ fn barra_de_rolagem(b: &mut Buffer, area: Rect, topo: usize, total: usize) -> Op
     Some((x, puxador as u16, area.y + y as u16))
 }
 
+/// O `/painel`, por cima da conversa.
+fn painel(b: &mut Buffer, app: &mut App, alto: u16) {
+    let Some(topo) = app.painel_aberto else { return };
+    let largura = b.area.width.saturating_sub(4).min(110);
+    if largura < 12 || alto < 4 {
+        return;
+    }
+    let linhas = painel::linhas(&app.painel, app.motor.as_ref(), &app.todos_os_comandos(), largura as usize - 4);
+    let h = (linhas.len() as u16 + 2).min(alto);
+    let dentro = h as usize - 2;
+    let topo = topo.min(linhas.len() - dentro);
+    app.painel_aberto = Some(topo);
+    let area = Rect::new((b.area.width - largura) / 2, (alto - h) / 2, largura, h);
+    // um emoji da conversa pela metade na borda deixaria a linha torta
+    for y in area.top()..area.bottom() {
+        if let Some(x) = area.x.checked_sub(1).filter(|x| b[(*x, y)].symbol().width() > 1) {
+            b[(x, y)].set_symbol(" ");
+        }
+    }
+    ratatui::widgets::Clear.render(area, b);
+    let sobra = linhas.len() - dentro - topo;
+    let embaixo = if sobra > 0 { format!(" mais {sobra} abaixo (PgDn) · Esc fecha ") } else { " Esc fecha ".into() };
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(BORDA))
+        .title(" Painel ")
+        .title_bottom(embaixo)
+        .render(area, b);
+    for (i, l) in linhas.iter().skip(topo).take(dentro).enumerate() {
+        let mut x = area.x + 2;
+        for s in &l.spans {
+            x = b.set_stringn(x, area.y + 1 + i as u16, &s.content, (area.right() - 2).saturating_sub(x) as usize, s.style).0;
+        }
+    }
+}
+
 /// As sugestões, logo acima da caixa, por cima da conversa.
 fn menu(b: &mut Buffer, m: &Menu, y_caixa: u16) {
     let cabem = (y_caixa as usize).min(A_VISTA + 2).saturating_sub(2).min(m.itens.len());
@@ -203,7 +246,7 @@ fn menu(b: &mut Buffer, m: &Menu, y_caixa: u16) {
         }
         let x = 3 + nomes + 2;
         if !item.dica.is_empty() && x + 8 < area.width as usize {
-            b.set_stringn(x as u16, y, item.dica, area.width as usize - x - 1, Style::new().fg(TEXTO_FRACO));
+            b.set_stringn(x as u16, y, &item.dica, area.width as usize - x - 1, Style::new().fg(TEXTO_FRACO));
         }
     }
 }
@@ -338,6 +381,7 @@ mod tests {
     #[test]
     fn redimensionar_nao_deixa_resto() {
         redimensiona("/longa", 600);
+        redimensiona("/painel", 120);
     }
     #[test]
     fn redimensionar_com_tabela_diff_codigo_e_emoji() {
@@ -541,7 +585,39 @@ mod tests {
         }
         let b = desenhar(&mut a, 80, 24, Instant::now());
         let t: String = b.content.iter().map(|c| c.symbol()).collect();
-        assert!(t.contains("› /ajuda") && t.contains(" 1 de 7 "));
+        assert!(t.contains("› /ajuda") && t.contains(" 1 de 5 "));
+    }
+
+    #[test]
+    fn o_painel_em_qualquer_tamanho() {
+        let mut a = App::default();
+        for j in [
+            r#"{"type":"panel","todos":[{"content":"ler 🌸 o código com calma","status":"completed"},{"content":"mudar","status":"in_progress"}],
+                "tasks":[{"id":"t1","type":"command","description":"npm run dev"}],"tools":40,"skills":3,"mcpActive":1,"mcpTotal":2}"#,
+            r#"{"type":"commands","items":[{"name":"/undo","hint":"desfaz o último turno"}]}"#,
+            r#"{"type":"text","text":"🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸"}"#,
+        ] {
+            a.do_motor(serde_json::from_str(j).unwrap(), Instant::now());
+        }
+        a.mandar("/painel".into(), Instant::now());
+        for w in 1..130 {
+            for h in 1..45 {
+                desenhar(&mut a, w, h, Instant::now());
+            }
+        }
+        let ver = |a: &mut App, h| desenhar(a, 80, h, Instant::now()).content.iter().map(|c| c.symbol()).collect::<String>();
+        let t = ver(&mut a, 60);
+        for s in ["✓ ler 🌸", "▸ mudar", "▸ t1 (command) npm run dev", "1 de 2 servidores, 40 ferramentas", "/undo", "Esc fecha"] {
+            assert!(t.contains(s), "{s}: {t}");
+        }
+        // não cabe: rola até o fim e para nele
+        assert!(ver(&mut a, 20).contains("mais "));
+        for _ in 0..30 {
+            mouse(&mut a, MouseEventKind::ScrollDown, 5, 5);
+            ver(&mut a, 20);
+        }
+        let t = ver(&mut a, 20);
+        assert!(t.contains("/sair") && !t.contains("mais ") && a.topo.is_none());
     }
 
     #[test]

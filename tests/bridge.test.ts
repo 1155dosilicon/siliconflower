@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { readLines, type BridgeCommand, type BridgeEvent } from "../src/bridge.js";
+import { stripAnsi } from "../src/cli/ansi.js";
+import { SLASH_COMMANDS } from "../src/cli/commands.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
 
 const ENTRY = join(import.meta.dir, "..", "src", "index.tsx");
@@ -305,6 +307,187 @@ describe("bridge: permissões", () => {
     await b.next("question_closed");
     expect((await b.next("text")).text).toBe("oi");
     expect(existsSync(join(b.project, "conectou"))).toBe(false);
+  }, 30_000);
+});
+
+describe("bridge: comandos", () => {
+  const FALSO = { mcpServers: { falso: { command: process.execPath, args: [join(import.meta.dir, "helpers", "mcp-falso.ts")] } } };
+  let id = 100;
+  /** Runs a slash command and returns what it wrote, without the colors. */
+  const run = async (b: Bridge, text: string) => {
+    const n = ++id;
+    b.send({ type: "command", id: n, text, columns: 80 });
+    const out = await b.next("command_output", (e) => e.id === n);
+    await b.next("command_end", (e) => e.id === n);
+    return { text: stripAnsi(out.text), raw: out.text, diff: out.diff };
+  };
+  const git = (project: string) => {
+    for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]]) spawnSync("git", args, { cwd: project });
+  };
+  const edit: FakeScript = { kind: "tool_calls", calls: [{ name: "edit_file", arguments: { path: "a.txt", oldText: "antigo", newText: "novo" } }] };
+
+  test("os 22 comandos de hoje", async () => {
+    const b = await start([edit, { kind: "text", text: "feito" }], FALSO, (p) => {
+      writeFileSync(join(p, "a.txt"), "antigo\n");
+      mkdirSync(join(p, ".siliconflower", "agents"), { recursive: true });
+      mkdirSync(join(p, ".siliconflower", "commands"), { recursive: true });
+      writeFileSync(join(p, ".siliconflower", "agents", "revisor.md"), "---\ndescription: revisa\n---\nRevise.");
+      writeFileSync(join(p, ".siliconflower", "commands", "resumir.md"), "---\ndescription: resume algo\n---\nResuma: $ARGUMENTS");
+      git(p);
+    });
+    await b.next("state", (s) => s.ready);
+    const listed = await b.next("commands", (e) => e.items.some((i) => i.name.startsWith("/mcp:")));
+    expect(listed.items.filter((i) => SLASH_COMMANDS.some((c) => c.name === i.name))).toHaveLength(22);
+    expect(listed.items.find((i) => i.name === "/resumir")).toEqual({ name: "/resumir", hint: "resume algo", needsArgument: true });
+    expect(listed.items.find((i) => i.name === "/mcp:falso:previsao")).toMatchObject({ needsArgument: true, args: [{ name: "cidade" }, { name: "dia" }] });
+
+    const tried = new Set<string>();
+    const check = async (text: string, expected: string | RegExp) => {
+      tried.add(text.split(" ")[0]!);
+      const out = await run(b, text);
+      if (typeof expected === "string") expect(out.text).toContain(expected);
+      else expect(out.text).toMatch(expected);
+      return out;
+    };
+    expect((await check("/help", "/conversations")).raw).toContain("\x1b[");
+    await check("/mode plano", "Modo atual: plano");
+    expect(b.events.findLast((e) => e.type === "state")!.mode).toBe("plano");
+    await check("/mode programação", "Modo atual: programação");
+    await check("/model", "Modelo atual: fake-model");
+    await check("/reasoning low", /baixo|low/i);
+    await check("/agent", "revisor (projeto) — revisa");
+    await check("/agent revisor", 'Agente "revisor" ativado');
+    expect(b.events.findLast((e) => e.type === "state")!.agent).toBe("revisor");
+    await check("/agent off", "desativado");
+    await check("/permissions", "Regras de permissão efetivas");
+    await check("/permissions deny command:rm *", "command:rm *");
+    expect(readFileSync(join(b.dataDir, "config.json"), "utf8")).toContain("command:rm *");
+    await check("/hooks", "Hooks efetivos");
+    await check("/tasks", "Nenhuma tarefa");
+    await check("/commands", "/resumir (projeto)");
+    await check("/skills", /./);
+    await check("/logs 5", /./);
+    await check("/mcp", "✓ falso: 1 ferramenta(s)");
+    await check("/mcp falso", "somar");
+    await check("/mcp off falso", "desativado");
+    await b.next("commands", (e) => !e.items.some((i) => i.name.startsWith("/mcp:")));
+    await check("/mcp on falso", "ativado");
+    await b.next("commands", (e) => e.items.some((i) => i.name.startsWith("/mcp:")));
+
+    b.send({ type: "send", text: "mude a.txt" });
+    await b.next("turn_end");
+    await check("/cost", "Custo da sessão");
+    await check("/doctor", /./); // asks the provider something: only now, not to use up the script
+    expect((await check("/diff", /^$/)).diff).toContain("+novo");
+    await check("/compact", /./);
+    await check("/conversations", "mude a.txt");
+    await check("/undo", "Último turno desfeito");
+    expect(readFileSync(join(b.project, "a.txt"), "utf8")).toBe("antigo\n");
+    expect(b.events.findLast((e) => e.type === "conversation")).toEqual({ type: "conversation", id, items: [] });
+
+    b.send({ type: "send", text: "guarde" });
+    await b.next("turn_end");
+    const saved = b.events.findLast((e) => e.type === "state")!.conversation!;
+    await check("/new", "Nova conversa");
+    expect(b.events.findLast((e) => e.type === "conversation")!.items).toEqual([]);
+    await check(`/resume ${saved}`, "Conversa reaberta");
+    expect(b.events.findLast((e) => e.type === "conversation")!.items).toEqual([
+      { type: "message", role: "user", text: "guarde" },
+      { type: "message", role: "assistant", text: "ok" },
+    ]);
+    await check("/nada", "Comando desconhecido: /nada");
+    // /clear and /exit are the interface's: here they only must not break anything.
+    for (const name of ["/clear", "/exit"]) {
+      tried.add(name);
+      expect((await run(b, name)).text).toBe("");
+    }
+    expect(SLASH_COMMANDS.map((c) => c.name).filter((name) => !tried.has(name))).toEqual([]);
+  }, 60_000);
+
+  test("comando do usuário e prompt de MCP viram mensagem", async () => {
+    const b = await start([], FALSO, (p) => {
+      mkdirSync(join(p, ".siliconflower", "commands"), { recursive: true });
+      writeFileSync(join(p, ".siliconflower", "commands", "resumir.md"), "Resuma: $ARGUMENTS");
+    });
+    const last = () => JSON.stringify(b.fake.requests.at(-1)!.messages);
+    await run(b, "/resumir o plano");
+    await b.next("turn_end");
+    expect(last()).toContain("Resuma: o plano");
+    await run(b, "/mcp:falso:previsao cidade=Natal");
+    await b.next("turn_end");
+    expect(last()).toContain("Qual a previsão para Natal?");
+  }, 30_000);
+
+  test("no meio da resposta: os de consulta respondem, os que mexem na conversa esperam", async () => {
+    const b = await start([command("sleep 1"), { kind: "text", text: "fim" }]);
+    b.send({ type: "send", text: "vai" });
+    await b.next("tool_call");
+    expect((await run(b, "/cost")).text).toContain("Custo do turno");
+    for (const text of ["/new", "/undo", "/doctor --fix", "/model x", "/mcp off a", "/compact"]) expect((await run(b, text)).text).toContain("Espere a resposta acabar");
+    expect((await b.next("text")).text).toContain("fim");
+    await b.next("turn_end");
+    // right after the end there is no waiting
+    expect((await run(b, "/new")).text).toContain("Nova conversa");
+  }, 30_000);
+
+  test("Shift+Tab e Ctrl+T: trocam o modo e o raciocínio", async () => {
+    const b = await start([]);
+    const first = await b.next("state", (s) => s.ready);
+    b.send({ type: "cycle", what: "mode" });
+    expect((await b.next("state", (s) => s.mode !== first.mode)).mode).toBe("sistema");
+    b.send({ type: "cycle", what: "reasoning" });
+    await b.next("state", (s) => s.level !== first.level);
+  }, 20_000);
+
+  test("tarefa em segundo plano que termina avisa e acorda o modelo", async () => {
+    const b = await start([
+      { kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: "sleep 1; echo resultado-da-tarefa", runInBackground: true } }] },
+      { kind: "text", text: "deixei rodando" },
+      { kind: "text", text: "a tarefa acabou" },
+    ]);
+    b.send({ type: "send", text: "rode atrás" });
+    expect((await b.next("panel", (p) => p.tasks.length === 1)).tasks[0]!.description).toContain("sleep 1");
+    await b.next("turn_end");
+    expect((await b.next("note")).text).toStartWith("Tarefa em segundo plano concluída:");
+    expect((await b.next("text")).text).toContain("a tarefa acabou");
+    expect(JSON.stringify(b.fake.requests.at(-1)!.messages)).toContain("resultado-da-tarefa");
+    const saved = (await b.next("turn_end"), b.events.findLast((e) => e.type === "state")!.conversation!);
+    // reopened, the notice is still a notice, and not something the user said
+    const again = spawnBridge(b.project, b.dataDir, tempDir(), b.fake, ["--resume", saved]);
+    const { items } = await again.next("conversation");
+    expect(items.map((i) => (i.type === "message" ? i.role : i.type))).toEqual(["user", "tool", "assistant", "note", "assistant"]);
+  }, 40_000);
+
+  test("o plano do modelo chega ao painel", async () => {
+    const todos = [{ content: "ler", status: "completed", priority: "high" }, { content: "mudar", status: "in_progress", priority: "high" }];
+    const b = await start([{ kind: "tool_calls", calls: [{ name: "todowrite", arguments: { todos } }] }]);
+    b.send({ type: "send", text: "planeje" });
+    expect((await b.next("panel", (p) => p.todos.length === 2)).todos).toEqual(todos.map(({ content, status }) => ({ content, status })) as never);
+  }, 20_000);
+
+  test("--continue abre a última; sem nenhuma, avisa", async () => {
+    const b = await start([{ kind: "text", text: "anotado" }]);
+    b.send({ type: "send", text: "abacaxi" });
+    await b.next("turn_end");
+    const again = spawnBridge(b.project, b.dataDir, tempDir(), b.fake, ["--continue"]);
+    expect((await again.next("conversation")).items).toHaveLength(2);
+    expect((await again.next("note")).text).toBe("Conversa retomada (2 mensagens).");
+    const empty = spawnBridge(tempDir(), b.dataDir, tempDir(), b.fake, ["--continue"]);
+    expect((await empty.next("note")).text).toContain("esta é nova");
+  }, 40_000);
+
+  test("motor religado volta com o modo, o agente e as permissões que valiam", async () => {
+    const b = await start([], { bypassPermissions: true });
+    const restore = { model: "outro", level: "low", mode: "plano", agent: null, bypass: false };
+    const child = spawn(process.execPath, [ENTRY, "bridge", "--restore", JSON.stringify(restore)], {
+      cwd: b.project,
+      env: { ...process.env, HOME: tempDir(), SILICONFLOWER_DATA_DIR: b.dataDir, SILICONFLOWER_NO_UPDATE_CHECK: "1" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const again = new Bridge(child, b.project, b.dataDir, b.fake);
+    expect(await again.next("state", (s) => s.ready)).toMatchObject({ model: "outro", mode: "plano", bypass: false, agent: null });
+    child.stdin!.end();
+    expect(await again.exit).toBe(0);
   }, 30_000);
 });
 

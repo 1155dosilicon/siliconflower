@@ -4,6 +4,7 @@
 //! Entre os dois fica um processo pequeno que cuida do motor: se ele for morto, os
 //! comandos que estava rodando sobrariam soltos; se a tela for morta, o motor tem
 //! um prazo para salvar e sair.
+use crate::painel::Painel;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,6 +27,50 @@ pub enum Envia {
     Steer { text: String },
     Cancel,
     Answer { id: u64, text: String },
+    Command { id: u64, text: String, files: Vec<PathBuf>, columns: u16 },
+    Cycle { what: &'static str },
+}
+
+/// Um comando que o motor (ou a tela) oferece.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Comando {
+    pub name: String,
+    pub hint: String,
+    /// Sem argumento não serve: escolher no menu ainda não envia.
+    #[serde(default, rename = "needsArgument")]
+    pub precisa: bool,
+    /// Argumentos que se completam como `nome=`.
+    #[serde(default)]
+    pub args: Vec<Argumento>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Argumento {
+    pub name: String,
+    pub hint: String,
+}
+
+/// Parte de uma conversa salva.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Item {
+    Message {
+        role: String,
+        text: String,
+        reasoning: Option<String>,
+    },
+    Note {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        args: String,
+        result: Option<String>,
+        #[serde(default, rename = "isError")]
+        is_error: bool,
+        diff: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -33,6 +78,9 @@ pub struct Estado {
     pub ready: bool,
     pub model: String,
     pub reasoning: String,
+    /// Como o `/reasoning` aceita; `reasoning` é como se mostra.
+    #[serde(default)]
+    pub level: String,
     pub mode: String,
     pub agent: Option<String>,
     pub bypass: bool,
@@ -106,6 +154,22 @@ pub enum Recebe {
     Note {
         text: String,
     },
+    Commands {
+        items: Vec<Comando>,
+    },
+    CommandOutput {
+        id: u64,
+        text: String,
+        diff: Option<String>,
+    },
+    CommandEnd {
+        id: u64,
+    },
+    Conversation {
+        id: Option<u64>,
+        items: Vec<Item>,
+    },
+    Panel(Painel),
     #[serde(other)]
     Outra,
 }
@@ -123,18 +187,36 @@ pub struct Motor {
 
 fn programa() -> PathBuf {
     // até a etapa 6 o motor é o que `bun run build` deixou neste repositório
-    std::env::var_os("SILICONFLOWER_ENGINE").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../dist/siliconflower").into(), PathBuf::from)
+    std::env::var_os("SILICONFLOWER_ENGINE")
+        .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../dist/siliconflower").into(), PathBuf::from)
+}
+
+/// As opções do motor: as de quem abriu a tela e, se ele está sendo religado, a
+/// conversa e as escolhas que estavam valendo (o modo plano não pode se perder).
+pub fn opcoes(dadas: &[String], antes: Option<&Estado>) -> Vec<String> {
+    let mut v = dadas.to_vec();
+    let Some(e) = antes else {
+        v.push("bridge".into());
+        return v;
+    };
+    v.retain(|a| a != "--continue");
+    if let Some(i) = v.iter().position(|a| a == "--resume") {
+        v.drain(i..i + 2);
+    }
+    if let Some(c) = &e.conversation {
+        v.extend(["--resume".into(), c.clone()]);
+    }
+    let escolhas = serde_json::json!({ "model": e.model, "level": e.level, "mode": e.mode, "agent": e.agent, "bypass": e.bypass });
+    v.extend(["bridge".into(), "--restore".into(), escolhas.to_string()]);
+    v
 }
 
 impl Motor {
     /// `avisar` é chamada de outra linha de execução, na ordem em que o motor fala.
-    pub fn ligar(retomar: Option<&str>, avisar: impl Fn(DoMotor) + Send + 'static) -> std::io::Result<Motor> {
+    pub fn ligar(opcoes: &[String], avisar: impl Fn(DoMotor) + Send + 'static) -> std::io::Result<Motor> {
         let mut cmd = Command::new("/proc/self/exe");
-        cmd.arg0("cuida-do-motor").arg(ARG_CUIDA).arg(programa());
-        if let Some(id) = retomar {
-            cmd.args(["--resume", id]);
-        }
-        cmd.arg("bridge").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg0("cuida-do-motor").arg(ARG_CUIDA).arg(programa()).args(opcoes);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // sessão própria: fechar o terminal não derruba o motor antes de ele salvar
         // SAFETY: setsid pode ser chamada entre o fork e o exec.
         unsafe {
@@ -271,8 +353,11 @@ fn limpar_sobras(morreu: bool) {
     let inicio = Instant::now();
     let mut avisados = HashSet::new();
     loop {
-        let sobras: Vec<(i32, i32)> =
-            processos().into_iter().filter(|p| p.pai == eu && (p.sessao == sessao || morreu && p.pid == p.sessao)).map(|p| (p.pid, p.sessao)).collect();
+        let sobras: Vec<(i32, i32)> = processos()
+            .into_iter()
+            .filter(|p| p.pai == eu && (p.sessao == sessao || morreu && p.pid == p.sessao))
+            .map(|p| (p.pid, p.sessao))
+            .collect();
         if sobras.is_empty() || inicio.elapsed() > Duration::from_secs(4) {
             return;
         }
@@ -322,10 +407,30 @@ mod tests {
         assert_eq!(serde_json::to_string(&Envia::Cancel).unwrap(), r#"{"type":"cancel"}"#);
         let ler = |s: &str| serde_json::from_str::<Recebe>(s).unwrap();
         assert!(matches!(ler(r#"{"type":"question","id":3,"question":"?"}"#), Recebe::Question { id: 3, .. }));
-        assert!(matches!(ler(r#"{"type":"tool_result","id":"a","name":"b","result":"c","isError":true}"#), Recebe::ToolResult { is_error: true, diff: None, .. }));
+        assert!(matches!(
+            ler(r#"{"type":"tool_result","id":"a","name":"b","result":"c","isError":true}"#),
+            Recebe::ToolResult { is_error: true, diff: None, .. }
+        ));
         assert!(matches!(ler(r#"{"type":"novidade","x":1}"#), Recebe::Outra));
         let e = r#"{"type":"state","ready":true,"model":"m","reasoning":"high","mode":"plano","agent":null,"bypass":false,"tokens":"1.2K","conversation":null}"#;
         assert!(matches!(ler(e), Recebe::State(Estado { ready: true, .. })));
+    }
+
+    #[test]
+    fn religar_mantem_a_conversa_e_o_que_estava_valendo() {
+        let dadas = ["--resume", "velha", "--model", "x", "--bypass-permissions"].map(String::from);
+        assert_eq!(opcoes(&dadas, None).last().unwrap(), "bridge");
+        let e = Estado {
+            model: "y".into(),
+            level: "high".into(),
+            mode: "plano".into(),
+            conversation: Some("abc".into()),
+            ..Default::default()
+        };
+        let v = opcoes(&dadas, Some(&e));
+        assert_eq!(v[..7], ["--model", "x", "--bypass-permissions", "--resume", "abc", "bridge", "--restore"]);
+        let r: serde_json::Value = serde_json::from_str(&v[7]).unwrap();
+        assert_eq!((&r["mode"], &r["bypass"], &r["level"]), (&"plano".into(), &false.into(), &"high".into()));
     }
 
     #[test]
