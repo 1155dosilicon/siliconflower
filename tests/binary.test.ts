@@ -61,7 +61,7 @@ const BINARY = process.env.SILICONFLOWER_TEST_BINARY && resolve(process.env.SILI
 let counter = 0;
 
 /** Opens the binary in a tmux of its own, with nothing from who runs the test. */
-async function withScreen(binary: string, run: (s: { sees: (what: string) => Promise<string>; type: (text: string) => void; dataDir: string }) => Promise<void>, args = "--mode plano", setup?: (dataDir: string) => void): Promise<void> {
+async function withScreen(binary: string, run: (s: { sees: (what: string) => Promise<string>; ended: () => Promise<void>; type: (text: string) => void; dataDir: string }) => Promise<void>, args = "--mode plano", setup?: (dataDir: string) => void): Promise<void> {
   const fake = await startFakeProvider([{ kind: "text", text: "resposta falsa" }]);
   const [server, dataDir, home, project] = [`sf-binary-${process.pid}-${counter++}`, tempDir(), tempDir(), tempDir()];
   const env = {
@@ -88,9 +88,20 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
       await Bun.sleep(25);
     }
   };
+  // Not the text "Pane is dead": under load, tmux 3.4 does not always draw it (nor knows the status).
+  const ended = async (): Promise<void> => {
+    const limit = Date.now() + 20_000;
+    for (;;) {
+      const [dead, status] = tmux("display-message", "-p", "#{pane_dead} #{pane_dead_status}").trim().split(" ");
+      if (dead === "1") return expect(status || "0").toBe("0");
+      if (Date.now() > limit) throw new Error(`não terminou:\n${tmux("capture-pane", "-p")}`);
+      await Bun.sleep(25);
+    }
+  };
   try {
     await run({
       sees,
+      ended,
       dataDir,
       type: (text) => {
         tmux("send-keys", "-l", text);
@@ -111,7 +122,7 @@ describe.skipIf(!BINARY)("binário pronto", () => {
       await s.sees("● resposta falsa");
       expect(readdirSync(join(s.dataDir, "bin"))).toHaveLength(1);
       s.type("/exit");
-      await s.sees("Pane is dead (status 0");
+      await s.ended();
     });
 
   test("instalar (scripts/install.sh) e abrir a tela nova", async () => {

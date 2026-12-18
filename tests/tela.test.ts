@@ -66,6 +66,14 @@ class Screen {
       await Bun.sleep(25);
     }
   }
+  /** Asks tmux instead of reading "Pane is dead": under load, tmux 3.4 does not always draw it. */
+  async ended(): Promise<void> {
+    const limit = Date.now() + 15_000;
+    while (this.tmux("display-message", "-p", "#{pane_dead}").trim() !== "1") {
+      if (Date.now() > limit) throw new Error(`não terminou:\n${this.text()}`);
+      await Bun.sleep(25);
+    }
+  }
   type(text: string, enter = true): void {
     this.tmux("send-keys", "-l", text);
     if (enter) this.tmux("send-keys", "Enter");
@@ -81,7 +89,7 @@ class Screen {
   /** Leaves and opens it again in the same project. */
   async reopen(...args: string[]): Promise<void> {
     this.type("/sair");
-    await this.sees("Pane is dead");
+    await this.ended();
     this.tmux("respawn-pane", "-k", "-c", this.project, BINARY!, ...args);
     await this.ready();
   }
@@ -170,7 +178,8 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       expect(readdirSync(s.project)).toEqual([]);
     }), 40_000);
 
-  each("o que já estava sendo digitado não libera nada, e volta para a caixa", () =>
+  // Alone: beside the others the typing has pauses, and after half a second without keys an answer counts.
+  test("o que já estava sendo digitado não libera nada, e volta para a caixa", () =>
     withScreen([command("echo x > feito.txt"), END], ASK, async (s) => {
       s.type("rode");
       // "1" and Enter, over and over, since before the question exists
@@ -213,7 +222,7 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       s.type("lembre do abacaxi");
       await s.sees("Rodando execute_command");
       s.type("/sair");
-      await s.sees("Pane is dead");
+      await s.ended();
       expect(spawnSync("pgrep", ["-fx", "sleep 98764"]).status).toBe(1);
       const env = { ...process.env, ...s.env };
       // Not spawnSync: it would freeze the typing of the tests running beside this one.

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, rmSync, readdirSync, renameSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -84,13 +85,16 @@ export default {
 `;
 
 /** Compiles the interface with libc inside, so it runs on any distribution the rest runs on. */
+/** The C library goes inside, and the paths of who builds stay out. */
+const RUST_FLAGS = ["-C", "target-feature=+crt-static", `--remap-path-prefix=${homedir()}=~`];
+
 function buildScreen(): string | undefined {
   if (process.env.SILICONFLOWER_SEM_TELA === "1") return undefined;
   const rustTarget = "x86_64-unknown-linux-gnu";
   const { error, status } = spawnSync("cargo", ["build", "--release", "--locked", "--target", rustTarget], {
     cwd: join(root, "tela"),
     stdio: "inherit",
-    env: { ...process.env, CARGO_TARGET_DIR: join(root, "tela", "target"), RUSTFLAGS: "-C target-feature=+crt-static" },
+    env: { ...process.env, CARGO_TARGET_DIR: join(root, "tela", "target"), CARGO_ENCODED_RUSTFLAGS: RUST_FLAGS.join("\x1f") },
   });
   if (error || status !== 0) {
     console.error(
