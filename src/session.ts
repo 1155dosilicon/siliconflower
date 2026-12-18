@@ -1478,16 +1478,20 @@ export class AgentSession {
         return undefined;
       });
     let snapshotRecorded = false;
+    // This conversation's undo points: opening another one replaces the list, and a snapshot that
+    // arrives after that must not become an undo point of the other conversation.
+    const undoPoints = this.turnSnapshots;
     const recordSnapshot = async (): Promise<void> => {
       if (snapshotRecorded) return;
       snapshotRecorded = true;
       const beforeSnapshot = await snapshotPromise;
-      if (beforeSnapshot && !this.closed) this.turnSnapshots.push({ before: beforeSnapshot });
+      if (beforeSnapshot && !this.closed) undoPoints.push({ before: beforeSnapshot });
     };
     // Text since the last finished step: what came before is already in `steps`.
     let stepText = "";
     let stepThinking = "";
     let hadError = false;
+    let saving: Promise<void> | undefined;
     let assistantMsgAdded = false;
     // Set when llm.ts stopped the turn at a limit: reported to onTurnEnd as "limit".
     let limitReached = false;
@@ -1665,13 +1669,16 @@ export class AgentSession {
       }
       this.abort = null;
       if (controller.signal.aborted) this.steering = [];
+      // Starts before the turn is shown as over: from then on another conversation may be opened,
+      // and saving only after the hooks and the snapshot would lose this turn.
+      saving = this.saveConversation();
       this.patch({ question: null, streaming: false, liveText: "" });
     }
     const turnStatus: TurnEndStatus = controller.signal.aborted ? "cancelled" : hadError ? "error" : limitReached ? "limit" : "completed";
     const endHooks = await resolveHooks(this.config.hooks, this.cwd);
     if (endHooks?.onTurnEnd) await runHook("onTurnEnd", endHooks, { cwd: this.cwd, turnStatus }, undefined);
     await recordSnapshot();
-    await this.saveConversation();
+    await saving;
   }
 
   /** `onCompact`: after a compaction (semantic summary or deterministic compression). Never blocks. */

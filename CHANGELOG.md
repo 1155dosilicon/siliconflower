@@ -18,6 +18,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Imagem em modelo só de texto**: `glm-5.2`, `glm-5.3`, `qwen3.7-max` e `deepseek-v4-pro` recebem na hora um erro que manda avisar o usuário e sugere um modelo com visão, em vez de gastar minutos decodificando o arquivo por comandos (`isTextOnlyModel` em `src/reasoning.ts`, transporte `text-only` em `src/services/media.ts`).
 - **Resposta vazia do provedor**: o passo é repetido até 2 vezes, sem `reasoning_effort`, antes de mostrar o aviso; com esse parâmetro, o `glm-5.2` às vezes escreve a resposta inteira como pensamento (`src/llm.ts`).
 - **Arquivo não encontrado**: o erro traz os caminhos parecidos do projeto, ou lembra de usar `search_files` (`src/services/path-hint.ts`).
+- **Último turno podia não ser salvo ao trocar de conversa**: o salvamento começa antes de o turno aparecer como terminado, sem esperar hooks e snapshot, e o ponto de `/undo` do turno não vai mais para a outra conversa (`src/session.ts`).
 - **Ferramenta inexistente**: a sugestão considera palavras em comum e nomes usuais de shell (`run_command` e `bash` → `execute_command`) (`src/mcp.ts`).
 
 ## [0.22.0] - 2026-12-17

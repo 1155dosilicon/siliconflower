@@ -3215,3 +3215,41 @@ describe("modelos perdidos (teste com modelos reais)", () => {
     expect(toolNotFoundMessage("algo_sem_relacao", names)).not.toContain("parecidos");
   });
 });
+
+test("trocar de conversa logo depois do turno não perde o turno nem mistura o /undo", async () => {
+  const store = new ConversationStore(tempDir());
+  const config = { baseURL: "https://exemplo.invalid/v1", apiKey: "k", model: "m", reasoning: "none", mode: "programação", mcpServers: {} } as unknown as AppConfig;
+  const session = new AgentSession(config, {}, {
+    store,
+    stream: async function* () {
+      yield { type: "done", content: "resposta", reasoning: "" };
+    },
+  });
+  await session.send("conversa A");
+  const idA = session.getState().conversationId!;
+  session.newConversation();
+  await session.send("conversa B");
+  const idB = session.getState().conversationId!;
+  await session.resumeConversation(idA);
+
+  const inner = session as unknown as { snapshots: { capture: () => Promise<unknown> }; turnSnapshots: unknown[] };
+  inner.snapshots.capture = () => Bun.sleep(300).then(() => ({})); // slow git
+  let ended: () => void = () => {};
+  const over = new Promise<void>((resolve) => { ended = resolve; });
+  let running = false;
+  const stop = session.subscribe((state) => {
+    if (running && !state.streaming) ended();
+    running = state.streaming;
+  });
+  const turn = session.send("mais uma em A");
+  await over;
+  stop();
+  expect(await session.resumeConversation(idB)).toBe(true);
+  await turn;
+
+  expect(session.getState().conversationId).toBe(idB);
+  expect(inner.turnSnapshots).toEqual([]);
+  expect((await store.load(idA)).messages.map((m) => m.content)).toContain("mais uma em A");
+  expect((await store.load(idB)).messages.map((m) => m.content)).not.toContain("mais uma em A");
+  await session.close();
+});
