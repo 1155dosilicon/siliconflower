@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.22.3] - 2026-12-18
+
 ### Corrigido
 - **Sem internet ou servidor fora do ar**: o pedido desistia na primeira falha com "Connection error."; agora tenta de novo até 3 vezes e diz o motivo (`src/llm.ts`, `src/providers/errors.ts`).
 - **Falta de saldo não é repetida**: a resposta sai na hora e manda conferir os créditos (`src/providers/errors.ts`).
