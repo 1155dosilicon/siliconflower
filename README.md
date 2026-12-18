@@ -3,7 +3,7 @@
 # Siliconflower
 
 **Um agente de IA na linha de comando para Linux (x86_64).**<br>
-CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o modelo que você escolher.
+Tela cheia em Rust, com MCP, controle de raciocínio, subagentes e os modelos da Alibaba Cloud (Qwen, DeepSeek e GLM).
 
 [![Versão](https://img.shields.io/badge/version-0.24.1-e879a9.svg)](https://github.com/1155dosilicon/siliconflower/releases/latest)
 [![Plataforma](https://img.shields.io/badge/platform-Linux%20x86__64-0078D6.svg)](docs/PLATAFORMAS.md)
@@ -14,7 +14,7 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 
 <br>
 
-<img src="assets/preview.png" alt="CLI interativa do Siliconflower no terminal: banner ASCII em magenta, histórico de conversa com Markdown colorido, prompt com divisórias e barra de status" width="820">
+<img src="assets/preview.png" alt="Tela do Siliconflower no terminal: logo, pedido do usuário, ferramentas usadas com o diff colorido da edição, resposta com código e tabela, caixa de digitação e barra de status" width="820">
 
 </div>
 
@@ -22,18 +22,19 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 
 ## ✨ Recursos
 
-- 💻 **Tela cheia que não pisca**: feita em Rust, redimensiona sem deixar resto, com rolagem e cópia pelo mouse, colagem de imagem, Markdown e código coloridos, `/painel` e comandos `/`. A anterior, de fluxo contínuo, segue em `--tela-antiga` por mais uma versão.
-- 🎨 **Acabamento de terminal**: autocomplete de `@arquivo` e `/comando` no prompt (`Tab` aceita, `↑`/`↓` escolhem), saída de `execute_command` e progresso MCP aparecendo em tempo real abaixo do cartão da ferramenta, diff colorido com numeração de linhas (inclusive em `write_file`), **agentes customizáveis** em `~/.siliconflower/agents/*.md` ou `.siliconflower/agents/*.md` (`/agent <nome>`, e delegáveis por `run_task` com `agent`) e **comandos `/` próprios** em `~/.siliconflower/commands/*.md` ou `.siliconflower/commands/*.md` (`/commands`, `$ARGUMENTS`).
-- ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
-- 🔌 **Feito para a Alibaba Cloud**: Qwen, DeepSeek e GLM pelo Qwen Cloud, Token Plan ou API do Model Studio (endereços `aliyuncs.com`, o único provedor suportado), com raciocínio e cache completos, imagem e vídeo nos modelos que os aceitam, limites de cada modelo medidos na API, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
-- 🛠️ **34 ferramentas nativas**: arquivos, busca, shell (`$SHELL -c`), web, RepoMap, memória por projeto e Git worktrees.
-- 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo.
-- 🧠 **Inteligência de código**: diagnósticos LSP automáticos depois de cada edição (via `lsp_diagnostics` do MCP conectado ou cliente LSP nativo com `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright` e `gopls`), edição segura com stale check e mini-diff colorido, `grep_content` via ripgrep respeitando `.gitignore` e `repo_map` com C/C++.
-- 🧩 **MCP, hooks e skills**: servidores MCP por stdio, HTTP ou SSE (inclusive `.mcp.json` do projeto com aprovação e carregamento sob demanda) com cliente completo (`elicitation`, `sampling`, `completion` e `logging`), comandos disparados por eventos (`preTool`/`onCommand`/`onPromptSubmit` podem bloquear a ação; `onCompact`/`onTurnEnd` acompanham o turno) e skills em `~/.siliconflower/skills/*.md`, `skills/<nome>/SKILL.md` e `.agents/skills/<nome>/SKILL.md` com YAML frontmatter (`name`/`description`).
-- 🛡️ **Permissões e snapshots**: regras `allow`/`ask`/`deny` por ferramenta, comando, caminho e MCP, com prompt inline (`[S]im / [N]ão / [E]sta sessão / [P]rojeto`); `/diff` mostra o diff acumulado e `/undo` desfaz os arquivos e o histórico do último turno com snapshots Git isolados.
-- 💵 **Custo em dinheiro**: `/cost` (e `run --json`) mostra tokens de entrada/cache/saída e o custo do turno e da sessão a partir de `prices` no `config.json` (sem consultar a rede).
-- 🤝 **Junto com o Claude Code**: `siliconflower mcp` vira um servidor MCP, e o Claude delega tarefas ou pede uma segunda opinião a outro modelo.
-- 📦 **Binário único Linux x86_64**, feito com o Bun: não precisa de Node.js instalado.
+- 💻 **Tela cheia que não pisca**: redimensiona sem deixar resto, rola e copia com o mouse, cola imagem e mostra Markdown, código e diff coloridos. `/` lista os comandos e `@` os arquivos.
+- 🔌 **Feito para a Alibaba Cloud**: Qwen, DeepSeek e GLM pelo Qwen Cloud, Token Plan ou API do Model Studio, com raciocínio, cache, imagem e vídeo nos modelos que os aceitam. `/model` troca na hora.
+- 🛠️ **34 ferramentas nativas**: arquivos, busca, shell, web, mapa do repositório, memória por projeto e Git worktrees. As de leitura rodam em paralelo.
+- 🧠 **Inteligência de código**: depois de cada edição, o agente recebe os erros novos do LSP (TypeScript, Rust, C/C++, Python e Go) e não sobrescreve um arquivo que mudou por fora.
+- 🤖 **Subagentes e tarefas em background**: pesquisa, plano, verificação e código em paralelo, com aviso quando terminam.
+- 🧩 **Extensível**: servidores MCP (stdio, HTTP e SSE, inclusive o `.mcp.json` do projeto), hooks, e skills, agentes e comandos `/` próprios em arquivos Markdown.
+- 🛡️ **Permissões e volta atrás**: regras `allow`/`ask`/`deny` por ferramenta, comando, caminho e MCP; `/diff` mostra o que mudou e `/undo` desfaz o último turno.
+- ♻️ **Conversas longas**: o histórico é resumido perto do limite de contexto, e você ajusta o rumo no meio da resposta.
+- 💵 **Custo em dinheiro**: `/cost` mostra tokens e custo, com os preços que você puser no `config.json`.
+- 🤝 **Junto com o Claude Code**: `siliconflower mcp` vira um servidor MCP, e o Claude delega tarefas ou pede uma segunda opinião.
+- 📦 **Um arquivo só**: não precisa de Node.js nem de Rust instalados.
+
+Os detalhes de cada um estão no [Guia de uso](docs/GUIA.md).
 
 ---
 
@@ -51,7 +52,7 @@ chmod +x siliconflower-linux-x64
 mv siliconflower-linux-x64 ~/.local/bin/siliconflower
 ```
 
-Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica em `siliconflower.old`). Rodando pelo código-fonte (`bun start`), ele recusa e pede `git pull && bun run install:bin`.
+Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica em `siliconflower.old`). Quem roda pelo código-fonte atualiza com `git pull && bun install && bun run build && npm run install:bin`.
 
 ### A partir do código-fonte
 
@@ -61,22 +62,24 @@ Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](
 git clone https://github.com/1155dosilicon/siliconflower.git
 cd siliconflower
 bun install
-bun start                # abre a CLI interativa (assistente de configuração na 1ª vez)
 bun run build            # gera dist/siliconflower
 npm run install:bin      # copia para ~/.local/bin/siliconflower
+bun start                # roda sem compilar, com a tela anterior
 ```
 
 ---
 
 ## 👋 Primeiros passos
 
-1. Entre na pasta do seu projeto e rode `siliconflower`. Na primeira vez, o assistente pede **provedor, chave e modelo**.
+1. Entre na pasta do seu projeto e rode `siliconflower`. Na primeira vez, o assistente pede **endereço da Alibaba, chave e modelo**.
 2. Digite o pedido e tecle `Enter`.
 3. Quer regras e memória persistente no projeto? Rode `siliconflower init` para criar `SILICONFLOWER.md` (ou `--agents` para `AGENTS.md`).
 
 | Ação | Como |
 | :--- | :--- |
-| Enviar / quebrar linha | `Enter` / `Alt+Enter` (ou colar multi-linha) |
+| Enviar / quebrar linha | `Enter` / `Alt+Enter` ou `Ctrl+J` |
+| Rolar / copiar / colar | rodinha ou `PgUp`/`PgDn` / arrastar o mouse / `Ctrl+V`, também com imagem (precisa do `xclip`) |
+| Ver as teclas / o painel | `/ajuda` / `/painel` (plano, tarefas e o que está ligado) |
 | Ajustar o rumo durante a resposta | digite e tecle `Enter` |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode` |
@@ -85,18 +88,18 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 | Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
 | Comandos próprios / custo | `/commands`, `/<nome> [argumentos]` / `/cost` |
 | Desfazer o último turno / ver o diff | `/undo` / `/diff` |
-| Conversas salvas | `/conversations`, `/resume <n|id>`, `/new`, `/compact` |
+| Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
-| Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos por evento e origem, incluindo `onPromptSubmit`, `onCompact` e `onTurnEnd`) |
+| Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` |
 | Tarefas em background | `/tasks` (lista comandos e subagentes), `/tasks <id>` (detalhe e últimas linhas) e `/tasks stop <id\|all>` |
-| Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/exit`) |
+| Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/sair`) |
 
 ---
 
 ## ⌨️ Comandos
 
 ```bash
-siliconflower                # abre a CLI interativa na pasta atual (-c/--continue, --resume <id>)
+siliconflower                # abre a tela na pasta atual (-c/--continue, --resume <id>, --tela-antiga)
 siliconflower run "pedido"   # roda um turno sem interface interativa e imprime a resposta
 siliconflower mcp            # servidor MCP para o Claude Code e outros clientes
 siliconflower config         # assistente de configuração
@@ -149,7 +152,7 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 
 `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem esses campos sem gravar nada.
 
-Campos opcionais além desses (e dos detalhados no [Guia de uso](docs/GUIA.md)): `modelProfiles`, `permissions`, `hooks` (incluindo `onPromptSubmit`, `onCompact` e `onTurnEnd`), `mcpServers` (com `"sampling": false` por servidor se quiser desligar `sampling`) e `prices` para o `/cost`.
+Os campos opcionais (`modelProfiles`, `permissions`, `hooks`, `mcpServers`, `prices` e os limites por resposta) estão no [Guia de uso](docs/GUIA.md#configuração).
 
 > **Só Alibaba Cloud.** São suportados Qwen Cloud, Token Plan e a API do Model Studio (`aliyuncs.com`). Outros provedores não são testados nem suportados desde a 0.23.0: para eles, fique na [0.22.x](https://github.com/1155dosilicon/siliconflower/releases).
 
