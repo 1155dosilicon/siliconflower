@@ -22,10 +22,11 @@ import {
 import type { LspManager } from "./services/lsp.js";
 import { generateRepoMap, findSymbolInRepo } from "./services/repomap.js";
 import { saveMemory, recallMemories, forgetMemory } from "./services/memory.js";
-import { loadMedia, maxMediaBytesFor, mediaKindsFor } from "./services/media.js";
+import { BLIND_ADVICE, loadMedia, maxMediaBytesFor, mediaKindsFor } from "./services/media.js";
 
 import { enterWorktree, exitWorktree, listWorktrees } from "./services/worktree.js";
 import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile, hookBlockReason } from "./core/hooks.js";
+import { missingPathHint } from "./services/path-hint.js";
 import { processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
 import { getShellLabel } from "./platform.js";
@@ -42,6 +43,8 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
 
 const MAX_HOOK_OUTPUT_CHARS = 8000;
 const LIST_RESULT_PREVIEW_CHARS = 300;
+// Tools whose "file not found" error gets the similar paths of the project.
+const PATH_HINT_TOOLS = new Set(["read_file", "read_media", "list_directory", "edit_file", "apply_patch", "file_info"]);
 // Tools whose result gets post-edit diagnostics appended.
 const DIAGNOSTIC_TOOLS = new Set(["edit_file", "write_file", "apply_patch"]);
 
@@ -266,10 +269,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
+      const mediaOptions: ReturnType<typeof mediaKindsFor> = ctx?.config
+        ? mediaKindsFor(ctx.config)
+        : { allowAudio: false, allowVideo: false, allowDocument: false };
       try {
-        const mediaOptions = ctx?.config
-          ? mediaKindsFor(ctx.config)
-          : { allowAudio: false, allowVideo: false, allowDocument: false };
         const attachment = await loadMedia(path, {
           ...mediaOptions,
           ...(ctx?.config ? { maxBytes: maxMediaBytesFor(ctx.config) } : {}),
@@ -279,7 +282,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         await log("info", `read_media: ${path} (${attachment.mime})`);
         return { result: `Arquivo anexado para o modelo: ${path} (${attachment.mime}).`, isError: false, media: [attachment] };
       } catch (e) {
-        return { result: `Erro ao ler ${path}: ${e instanceof Error ? e.message : String(e)}`, isError: true };
+        const advice = mediaOptions.allowImage === false ? `. ${BLIND_ADVICE}` : "";
+        return { result: `Erro ao ler ${path}: ${e instanceof Error ? e.message : String(e)}${advice}`, isError: true };
       }
     },
   },
@@ -1473,6 +1477,11 @@ export async function runBuiltin(
   try {
     const toolPromise = tool.run(args, { ...ctx, signal: controller.signal });
     let res = cancellable ? await Promise.race([toolPromise, timeoutPromise]) : await toolPromise;
+
+    if (res.isError && filePath && PATH_HINT_TOOLS.has(name) && !turnSignal?.aborted) {
+      const hint = await missingPathHint(filePath, cwd, { directory: name === "list_directory", signal: turnSignal });
+      if (hint) res = { ...res, result: `${res.result}\n${hint}` };
+    }
 
     // On-edit and Post-tool hooks
     if (!timedOut && hooks) {

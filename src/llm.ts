@@ -301,6 +301,8 @@ function throwIfAborted(signal?: AbortSignal): void {
 /** Result of the calls of a step that never ran: every call needs one, or the history is invalid. */
 export const NOT_RUN_AFTER_CANCEL = "Não executada: o usuário cancelou o turno antes desta chamada.";
 
+/** An empty response (no text, no tool call) is requested again this many times. */
+const EMPTY_RESPONSE_RETRIES = 2;
 /** A connection that drops in the middle of a response: the step is requested again this many times. */
 const STREAM_DROP_RETRIES = 2;
 /** A rate limit or a provider failure: how many times the same request is sent again. */
@@ -634,6 +636,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     const contentBefore = finalContent;
     const thinkingBefore = finalThinking;
     let drops = 0;
+    let empties = 0;
     // The step spent the whole output limit thinking: it is requested again with less thinking.
     lowered = false;
     const thinkingField = () =>
@@ -663,7 +666,9 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       const onExternalAbort = () => requestController?.abort();
       signal?.addEventListener("abort", onExternalAbort, { once: true });
       detachRequestAbort = () => signal?.removeEventListener("abort", onExternalAbort);
-      const sentEffort = effort && lowered ? "low" : effort;
+      // After an empty response, the retry goes without reasoning_effort: with it, GLM-5.2 on
+      // Alibaba sometimes writes the whole answer as thinking (10 of 36 requests; 0 of 12 without).
+      const sentEffort = empties > 0 ? undefined : effort && lowered ? "low" : effort;
       const fields = thinkingField();
       // qwen4-max has a smaller output ceiling when thinking is off; the "less thinking" retry
       // may disable it, so the limit follows the request actually being sent.
@@ -903,6 +908,13 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         lowered = true;
         void log("warn", `LLM step ${step}: limite de saída gasto só com raciocínio (${thinking.length} chars); repetindo com menos raciocínio`);
         yield { type: "retry", message: "🧠 o modelo gastou o limite de saída pensando; repetindo com menos pensamento..." };
+        continue;
+      }
+      // Some models end the response with nothing now and then (GLM-5.2 with a short answer).
+      if (finishReason === "stop" && !content.trim() && argBuffers.size === 0 && empties < EMPTY_RESPONSE_RETRIES) {
+        empties++;
+        void log("warn", `LLM step ${step}: resposta vazia; repetindo o passo (${empties}/${EMPTY_RESPONSE_RETRIES})`);
+        yield { type: "retry", message: `🔁 o modelo respondeu vazio; repetindo (${empties}/${EMPTY_RESPONSE_RETRIES})...` };
         continue;
       }
       break;

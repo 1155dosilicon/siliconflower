@@ -1353,7 +1353,7 @@ export function resolveMcpToolName(name: string, tools: McpTool[]): McpTool | un
   return bare.length === 1 ? bare[0] : undefined;
 }
 
-function editDistance(a: string, b: string): number {
+export function editDistance(a: string, b: string): number {
   let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const current = [i];
@@ -1367,6 +1367,21 @@ function editDistance(a: string, b: string): number {
 
 const MAX_SUGGESTIONS = 3;
 
+/** Shell tool names of other agents, which models call out of habit. */
+const SHELL_ALIASES = new Set(["bash", "sh", "shell", "terminal", "exec", "run_shell", "shell_exec"]);
+
+/** Names that share a whole word with the unknown one (`run_command` → `execute_command`). */
+function namesSharingWord(name: string, names: string[]): string[] {
+  if (SHELL_ALIASES.has(name.toLowerCase()) && names.includes("execute_command")) return ["execute_command"];
+  const words = new Set(name.toLowerCase().split(/[_-]/).filter((word) => word.length >= 4));
+  const shared = (n: string) => withoutHash(n).toLowerCase().split(/[_-]/).filter((word) => words.has(word)).length;
+  return names
+    .map((n) => ({ n, count: shared(n) }))
+    .filter(({ count }) => count > 0)
+    .sort((a, b) => b.count - a.count)
+    .map(({ n }) => n);
+}
+
 /** The answer to a call of an unknown tool: the right names, so the next call gets it right. */
 export function toolNotFoundMessage(name: string, names: string[]): string {
   const ambiguous = names.filter((n) => withoutHash(n) === name);
@@ -1375,12 +1390,12 @@ export function toolNotFoundMessage(name: string, names: string[]): string {
   }
   // The bare name of an MCP tool ("brave_web_search") is the end of its qualified name.
   const distance = (n: string) => (withoutHash(n).endsWith(`_${name}`) ? 0 : editDistance(name, withoutHash(n)));
-  const similar = names
+  const close = names
     .map((n) => ({ n, d: distance(n) }))
     .filter(({ d }) => d <= Math.max(2, Math.floor(name.length / 4)))
     .sort((a, b) => a.d - b.d)
-    .slice(0, MAX_SUGGESTIONS)
     .map(({ n }) => n);
+  const similar = (close.length ? close : namesSharingWord(name, names)).slice(0, MAX_SUGGESTIONS);
   return similar.length
     ? `Ferramenta não encontrada: ${name}. Nomes parecidos: ${similar.join(", ")}. Chame com o nome exato, como aparece na lista de ferramentas.`
     : `Ferramenta não encontrada: ${name}. Use um dos nomes da lista de ferramentas.`;

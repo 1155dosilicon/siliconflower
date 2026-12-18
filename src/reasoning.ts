@@ -96,6 +96,16 @@ export function isQwenVideoModel(model: string): boolean {
   return /qwen[-_.]?4|qwen3\.(5|6|7|8)|qwen3[-_.]?vl|qwen3[-_.]?omni/i.test(model);
 }
 
+/**
+ * Models that take only text, measured on the real API: GLM-5.2/5.3 and qwen3.7-max refuse an
+ * image with HTTP 400, and deepseek-v4-pro ignores it without any error (the model answers as if
+ * nothing had been sent). Exact versions only: the vision variants (`glm-5.2v`) and the
+ * neighbours (`qwen3.7-plus`, `deepseek-v4.1-flash`, `glm-5.4`) do see images.
+ */
+export function isTextOnlyModel(model: string): boolean {
+  return /(?:^|\/)(?:glm-5\.[23]|qwen3\.7-max|deepseek-v4-pro)(?:-\d{4,8})?$/i.test(model.trim());
+}
+
 /** Qwen3-VL models: video input on SiliconFlow too, without the Qwen-Omni audio support. */
 export function isQwen3VlModel(model: string): boolean {
   return /qwen3[-_.]?vl/i.test(model);

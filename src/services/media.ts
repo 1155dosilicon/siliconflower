@@ -7,6 +7,7 @@ import {
   isQwenOmniModel,
   isQwenVideoModel,
   isSiliconFlowEndpoint,
+  isTextOnlyModel,
   isXiaomiMimoEndpoint,
   isXiaomiMimoModel,
 } from "../reasoning.js";
@@ -43,6 +44,8 @@ const MIN_FPS = 0.1;
 const MAX_FPS = 10;
 
 export interface LoadMediaOptions {
+  /** Images: every model except the text-only ones (default: true). */
+  allowImage?: boolean;
   /** Audio: Xiaomi MiMo (native or hosted by Alibaba) and Qwen-Omni. */
   allowAudio: boolean;
   /** Video: MiMo, Qwen-Omni, Qwen video models on Alibaba and Qwen3-VL on SiliconFlow. */
@@ -68,7 +71,8 @@ export interface LoadMediaOptions {
  * - `qwen-video`: video-only Qwen models on Alibaba Model Studio (Qwen4, Qwen3.8, Qwen3.7,
  *   Qwen3.6, Qwen3.5 and Qwen3-VL), with the same `video_url` part as `qwen-omni`;
  * - `siliconflow-video`: video-only Qwen3-VL on SiliconFlow, with `fps` inside `video_url`;
- * - `none`: images only.
+ * - `none`: images only;
+ * - `text-only`: no media at all (models that cannot see, see `isTextOnlyModel`).
  */
 export type MediaTransport =
   | "mimo"
@@ -77,9 +81,10 @@ export type MediaTransport =
   | "siliconflow-omni"
   | "qwen-video"
   | "siliconflow-video"
-  | "none";
+  | "none"
+  | "text-only";
 
-const MEDIA_KINDS: Record<MediaTransport, { audio: boolean; video: boolean }> = {
+const MEDIA_KINDS: Record<MediaTransport, { image?: false; audio: boolean; video: boolean }> = {
   mimo: { audio: true, video: true },
   "qwen-omni": { audio: true, video: true },
   "alibaba-mimo": { audio: true, video: true },
@@ -87,10 +92,21 @@ const MEDIA_KINDS: Record<MediaTransport, { audio: boolean; video: boolean }> = 
   "qwen-video": { audio: false, video: true },
   "siliconflow-video": { audio: false, video: true },
   none: { audio: false, video: false },
+  "text-only": { image: false, audio: false, video: false },
 };
+
+const VISION_MODELS = "(ex.: /model qwen4-max ou /model glm-5.4)";
+
+/**
+ * Advice for the model. Without it, models spend minutes trying to decode the pixels with shell commands or to
+ * install OCR tools, and still fail.
+ */
+export const BLIND_ADVICE =
+  "Não tente decodificar o arquivo por comandos nem instalar OCR, a menos que o usuário peça: avise o usuário e sugira trocar para um modelo com visão " + VISION_MODELS + ".";
 
 /** The media transport the configured endpoint/model accepts. */
 export function mediaTransportFor(config: Pick<AppConfig, "baseURL" | "model">): MediaTransport {
+  if (isTextOnlyModel(config.model)) return "text-only";
   if (isXiaomiMimoEndpoint(config.baseURL)) return "mimo";
   if (isQwenOmniModel(config.model)) {
     return isSiliconFlowEndpoint(config.baseURL) ? "siliconflow-omni" : "qwen-omni";
@@ -121,6 +137,8 @@ export function maxMediaBytesFor(config: Pick<AppConfig, "baseURL" | "model">): 
 
 /** The media kinds the configured provider accepts; the others are refused before sending. */
 export function mediaKindsFor(config: Pick<AppConfig, "baseURL" | "model" | "provider">): {
+  /** Only present (false) for text-only models. */
+  allowImage?: false;
   allowAudio: boolean;
   allowVideo: boolean;
   allowDocument: boolean;
@@ -128,13 +146,16 @@ export function mediaKindsFor(config: Pick<AppConfig, "baseURL" | "model" | "pro
   // Images are the common part; audio belongs to MiMo and Qwen-Omni, video also to Qwen video
   // models (Alibaba) and Qwen3-VL (SiliconFlow); PDF has no common OpenAI-compatible part.
   const kinds = MEDIA_KINDS[mediaTransportFor(config)];
-  return { allowAudio: kinds.audio, allowVideo: kinds.video, allowDocument: false };
+  return { ...(kinds.image === false ? { allowImage: false } : {}), allowAudio: kinds.audio, allowVideo: kinds.video, allowDocument: false };
 }
 
 /** Throws with a message for the model when the file cannot be sent. */
 export async function loadMedia(path: string, opts: LoadMediaOptions): Promise<MediaAttachment> {
   const format = FORMATS[extname(path).toLowerCase()];
   if (!format) throw new Error(`formato não suportado. Use: ${Object.keys(FORMATS).join(", ")}`);
+  if (opts.allowImage === false && format.kind !== "document") {
+    throw new Error(`o modelo atual só lê texto e não recebe imagem, áudio nem vídeo; troque para um modelo com visão ${VISION_MODELS}`);
+  }
   if (format.kind === "audio" && !opts.allowAudio) {
     throw new Error(
       `áudio só está disponível nos modelos Xiaomi MiMo e Qwen-Omni; neste provedor, envie apenas imagens${opts.allowVideo ? " ou vídeo" : ""}`
@@ -308,9 +329,10 @@ function mediaPart(attachment: MediaAttachment, transport: MediaTransport): Reco
   };
 }
 
-function omittedNote(attachment: MediaAttachment): string {
+function omittedNote(attachment: MediaAttachment, textOnly: boolean): string {
+  if (textOnly) return `[O modelo atual só lê texto e não recebeu o conteúdo desta mídia: ${attachment.path}. O que já foi dito sobre ela nesta conversa continua valendo. ${BLIND_ADVICE}]`;
   return attachment.rejected
-    ? `[O provedor recusou esta mídia e o modelo não recebeu o conteúdo dela: ${attachment.path}]`
+    ? `[O provedor recusou esta mídia e o modelo não recebeu o conteúdo dela: ${attachment.path}. ${BLIND_ADVICE}]`
     : `[Mídia lida antes e não reenviada: ${attachment.path}. Use read_media de novo se ainda precisar dela.]`;
 }
 
@@ -324,9 +346,9 @@ export function userContent(message: ChatMessage, transport: MediaTransport | bo
   const kinds = MEDIA_KINDS[mode];
   const sendable = (a: MediaAttachment) =>
     Boolean(a.data) &&
-    (a.kind === "image" || (a.kind === "audio" ? kinds.audio : a.kind === "video" ? kinds.video : false));
+    (a.kind === "image" ? kinds.image !== false : a.kind === "audio" ? kinds.audio : a.kind === "video" ? kinds.video : false);
   const media = message.media ?? [];
-  const notes = media.filter((a) => !sendable(a)).map(omittedNote);
+  const notes = media.filter((a) => !sendable(a)).map((a) => omittedNote(a, mode === "text-only"));
   const text = [message.content, ...notes].filter(Boolean).join("\n");
   const parts = media.filter(sendable).map((a) => mediaPart(a, mode));
   return parts.length ? [{ type: "text", text }, ...parts] : text;

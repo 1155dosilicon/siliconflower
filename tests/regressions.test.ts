@@ -24,6 +24,9 @@ import { REPEAT_STOP_AT, TurnBudget } from "../src/turn-limits.js";
 import { computePromptLayout, readPrompt, visualRowCount, type PromptEvent, type PromptOptions } from "../src/cli/prompt.js";
 import { createStyler, clipCells, formatUnifiedDiff, stripAnsi, stripControls, visibleLength, wrapItems, wrappedLength } from "../src/cli/ansi.js";
 import { handleSlashCommand } from "../src/cli/commands.js";
+import { isTextOnlyModel } from "../src/reasoning.js";
+import { loadMedia, mediaKindsFor, mediaTransportFor, userContent } from "../src/services/media.js";
+import { similarPaths } from "../src/services/path-hint.js";
 import { LiveRegion, tailLines } from "../src/cli/index.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "../src/cli/markdown.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
@@ -3128,4 +3131,87 @@ describe("CLI real em PTY: rascunho e cancelamento", () => {
     const text = stripAnsi(await pty.waitFor(/\[cancelando\.\.\.\]/));
     expect(text).toMatch(/texto sem quebra \n\n\[cancelando/);
   }, 45_000);
+});
+
+describe("modelos perdidos (teste com modelos reais)", () => {
+  const baseURL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+
+  test("modelo só de texto recusa imagem com orientação, e os que enxergam seguem aceitando", async () => {
+    for (const model of ["glm-5.2", "zai-org/GLM-5.3", "qwen3.7-max", "deepseek-v4-pro", "deepseek-v4-pro-0813"]) {
+      expect(isTextOnlyModel(model)).toBe(true);
+      expect(mediaTransportFor({ baseURL, model })).toBe("text-only");
+    }
+    for (const model of ["glm-5.4", "glm-5.2v", "qwen3.7-plus", "qwen4-max", "deepseek-v4.1-flash-1214", "mimo-v2.6-pro"]) {
+      expect(isTextOnlyModel(model)).toBe(false);
+      expect(mediaKindsFor({ baseURL, model }).allowImage).not.toBe(false);
+    }
+    const file = join(tempDir(), "foto.png");
+    writeFileSync(file, "x");
+    await expect(loadMedia(file, mediaKindsFor({ baseURL, model: "glm-5.2" }))).rejects.toThrow(/só lê texto[\s\S]*\/model qwen4-max/);
+    expect((await loadMedia(file, mediaKindsFor({ baseURL, model: "glm-5.4" }))).kind).toBe("image");
+    // The orientation for the model goes in the tool result only, not in the error the user reads.
+    const config = { baseURL, apiKey: "k", model: "glm-5.2", reasoning: "high", mcpServers: {} } as unknown as AppConfig;
+    expect((await runBuiltin("read_media", { path: file }, { cwd: tmpdir(), config })).result).toContain("nem instalar OCR");
+    await expect(loadMedia(file, mediaKindsFor(config))).rejects.not.toThrow(/avise o usuário/);
+  });
+
+  test("trocar para um modelo só de texto não reenvia a imagem do histórico", () => {
+    const message: ChatMessage = { role: "user", content: "veja", media: [{ kind: "image", path: "/a/foto.png", mime: "image/png", data: "eA==" }] };
+    const sent = userContent(message, "text-only");
+    expect(typeof sent).toBe("string");
+    expect(sent).toContain("/a/foto.png");
+    expect(sent).not.toContain("Use read_media de novo");
+    expect(Array.isArray(userContent(message, "none"))).toBe(true);
+  });
+
+  async function turn(scripts: FakeScript[]) {
+    const provider = await startFakeProvider(scripts);
+    providers.push(provider);
+    const events: StreamEvent[] = [];
+    const config = { baseURL: provider.baseURL, apiKey: "k", model: "glm-5.2", reasoning: "high", mcpServers: {} } as unknown as AppConfig;
+    for await (const ev of streamChat({ config, reasoning: "high", messages: [{ role: "user", content: "oi" }], tools: [], executeTool: async () => ({ result: "", isError: false }) } as unknown as Parameters<typeof streamChat>[0])) events.push(ev);
+    return { events, requests: provider.requests.length, bodies: provider.requests.map((r) => r.json) };
+  }
+
+  test("resposta vazia é repetida, no máximo duas vezes", async () => {
+    const empty: FakeScript = { kind: "text", text: "" };
+    const recovered = await turn([empty, { kind: "text", text: "391" }]);
+    expect(recovered.requests).toBe(2);
+    expect(recovered.bodies[0]!.reasoning_effort).toBe("high");
+    expect(recovered.bodies[1]!.reasoning_effort).toBeUndefined();
+    expect(recovered.events.some((ev) => ev.type === "retry")).toBe(true);
+    expect(recovered.events.at(-1)).toMatchObject({ type: "done", content: "391" });
+
+    const silent = await turn([empty, empty, empty, { kind: "text", text: "tarde demais" }]);
+    expect(silent.requests).toBe(3);
+    expect(silent.events.at(-1)).toMatchObject({ type: "done", content: "" });
+  });
+
+  test("arquivo não encontrado mostra onde ele está", async () => {
+    const cwd = tempDir();
+    mkdirSync(join(cwd, "app", "conf"), { recursive: true });
+    writeFileSync(join(cwd, "app", "conf", "servidor.ini"), "x\n");
+    for (const [tool, args] of [
+      ["read_file", { path: "conf/servidor.ini" }],
+      ["edit_file", { path: "conf/servidor.ini", oldText: "x", newText: "y" }],
+      ["list_directory", { path: "conf" }],
+    ] as const) {
+      const res = await runBuiltin(tool, args, { cwd });
+      expect(res.isError).toBe(true);
+      expect(res.result).toContain("app/conf");
+    }
+    const none = await runBuiltin("read_file", { path: "nada-parecido.xyz" }, { cwd });
+    expect(none.result).toContain("search_files");
+    // Any other failure keeps the original error.
+    const wrong = await runBuiltin("edit_file", { path: "app/conf/servidor.ini", oldText: "zzz", newText: "y" }, { cwd });
+    expect(wrong.result).not.toContain("parecidos");
+    expect(similarPaths("conf/a.ini", ["a.ini", "x/conf/a.ini", "b.ini"])).toEqual(["x/conf/a.ini", "a.ini"]);
+  });
+
+  test("nome de ferramenta de outro agente sugere a equivalente", () => {
+    const names = ["execute_command", "read_file", "todowrite"];
+    expect(toolNotFoundMessage("run_command", names)).toContain("execute_command");
+    expect(toolNotFoundMessage("bash", names)).toContain("execute_command");
+    expect(toolNotFoundMessage("algo_sem_relacao", names)).not.toContain("parecidos");
+  });
 });
