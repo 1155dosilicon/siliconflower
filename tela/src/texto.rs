@@ -4,19 +4,57 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Tira o que o terminal interpretaria como comando e troca tab por espaços.
+/// Tira as sequências de comando do terminal (cor, título, limpar tela) e os
+/// caracteres de controle, e troca tab por espaços até a próxima coluna de 4.
 pub fn limpar(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let s = s.replace("\r\n", "\n");
-    for c in s.chars() {
+    let mut it = s.chars().peekable();
+    let mut col = 0;
+    while let Some(c) = it.next() {
         match c {
-            '\n' | '\r' => out.push('\n'),
-            '\t' => out.push_str("    "),
+            '\x1b' => pular_comando(&mut it),
+            '\r' if it.peek() == Some(&'\n') => {}
+            '\n' | '\r' => {
+                out.push('\n');
+                col = 0;
+            }
+            '\t' => {
+                let n = 4 - col % 4;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            }
             c if c.is_control() => {}
-            c => out.push(c),
+            c => {
+                out.push(c);
+                col += 1;
+            }
         }
     }
     out
+}
+
+/// O `ESC` já foi lido: descarta o resto da sequência.
+fn pular_comando(it: &mut std::iter::Peekable<std::str::Chars>) {
+    match it.peek() {
+        Some('[') => {
+            it.next();
+            while it.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            it.next_if(|c| ('@'..='~').contains(c));
+        }
+        // texto até o BEL ou o `ESC \`; sem fim, vai só até o fim da linha
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            while it.next_if(|c| !matches!(c, '\x07' | '\x1b' | '\n')).is_some() {}
+            if it.next_if_eq(&'\x1b').is_some() {
+                it.next_if_eq(&'\\');
+            } else {
+                it.next_if_eq(&'\x07');
+            }
+        }
+        _ => {
+            while it.next_if(|c| (' '..='/').contains(c)).is_some() {}
+            it.next_if(|c| ('0'..='~').contains(c));
+        }
+    }
 }
 
 /// Quebra por palavra; palavra maior que a linha é cortada entre letras. Devolve
@@ -96,6 +134,8 @@ mod tests {
 
     #[test]
     fn limpar_tira_comandos_do_terminal() {
-        assert_eq!(limpar("a\x1b[31mb\tc\r\nd\x07"), "a[31mb    c\nd");
+        assert_eq!(limpar("a\x1b[31mb\tc\r\nd\x07"), "ab  c\nd");
+        assert_eq!(limpar("\x1b]0;título\x07a\x1b]8;;x\x1b\\b\x1b[2J\x1b(Bc\x1b"), "abc");
+        assert_eq!(limpar("\x1b]sem fim\nresto"), "\nresto");
     }
 }

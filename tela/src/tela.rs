@@ -27,13 +27,22 @@ pub fn desenhar(app: &mut App, largura: u16, altura: u16, agora: Instant) -> Buf
 
     // linha do "Respondendo", sempre reservada para a conversa não pular
     let y_conversa = if y_caixa >= 4 { y_caixa - 1 } else { y_caixa };
-    conversa(&mut b, app, Rect::new(0, 0, largura, y_conversa), altura);
-    if y_conversa < y_caixa
-        && let Some(t) = app.respondendo(agora)
-    {
-        let cor = if t.as_millis() / 500 % 2 == 0 { MARCA } else { MARCA_CLARA };
-        let x = por(&mut b, 0, y_conversa, "● Respondendo… ", Style::new().fg(cor));
-        por(&mut b, x, y_conversa, &format!("{}s · Esc cancela", t.as_secs()), Style::new().fg(TEXTO_FRACO));
+    // com lugar sobrando, uma linha em branco separa o texto dela
+    let folga = u16::from(y_caixa >= 12);
+    conversa(&mut b, app, Rect::new(0, 0, largura, y_conversa - folga), altura);
+    if y_conversa < y_caixa {
+        let fraco = Style::new().fg(TEXTO_FRACO);
+        let mut x = 0;
+        if let Some(t) = app.respondendo(agora) {
+            let cor = if t.as_millis() / 500 % 2 == 0 { MARCA } else { MARCA_CLARA };
+            x = por(&mut b, 0, y_conversa, "● Respondendo… ", Style::new().fg(cor));
+            x = por(&mut b, x, y_conversa, &format!("{}s · Esc cancela", t.as_secs()), fraco);
+        }
+        if let Some(topo) = app.topo {
+            let abaixo = app.medida.0.saturating_sub(topo + app.medida.1);
+            let sep = if x > 0 { " · " } else { "" };
+            por(&mut b, x, y_conversa, &format!("{sep}mais {abaixo} linhas abaixo (PgDn)"), fraco);
+        }
     }
     entrada(&mut b, app, &linhas, Rect::new(0, y_caixa, largura, caixa));
     if barra == 1 {
@@ -55,14 +64,17 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     let arte = logo(area.width, altura);
     let marca = Style::new().fg(MARCA).add_modifier(Modifier::BOLD);
     let fraco = Style::new().fg(TEXTO_FRACO);
-    let largura = area.width.saturating_sub(RECUO).max(1);
-    let saudacao = "Tela nova em teste: a conversa é de mentira. Escreva algo, ou /longa, ou /sair.";
+    let largura = area.width.saturating_sub(RECUO + 1).max(1); // uma coluna de respiro à direita
+    let saudacao = "Tela nova em teste: a conversa é de mentira. Escreva /exemplo para começar.";
     let saudacao: Vec<&str> = quebrar(saudacao, area.width).into_iter().map(|r| &saudacao[r]).collect();
 
     let cabeca = arte.len() + 1 + saudacao.len();
     let total = cabeca + app.conversa.iter_mut().map(|m| 1 + m.linhas(largura).len()).sum::<usize>();
-    // a conversa encosta embaixo: mostra as últimas linhas que cabem
-    let pular = total.saturating_sub(area.height as usize);
+    // a conversa encosta embaixo: mostra as últimas linhas que cabem, ou onde o `PgUp` parou
+    let fim = total.saturating_sub(area.height as usize);
+    app.topo = app.topo.filter(|t| *t < fim);
+    app.medida = (total, area.height as usize);
+    let pular = app.topo.unwrap_or(fim);
     let linha_y = |n: usize| (n >= pular && n - pular < area.height as usize).then(|| (n - pular) as u16);
 
     for (i, l) in arte.iter().enumerate() {
@@ -78,21 +90,21 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     let mut n = cabeca;
     for m in &mut app.conversa {
         n += 1; // linha em branco entre as mensagens
-        let (sinal, st_sinal, st) = match m.autor {
-            Autor::Voce => ("›", Style::new().fg(TEXTO_FRACO), Style::new().fg(TEXTO).add_modifier(Modifier::BOLD)),
-            Autor::Ia => ("●", Style::new().fg(MARCA), Style::new().fg(TEXTO)),
-            Autor::Nota => ("·", fraco, fraco),
+        let (sinal, st) = match m.autor {
+            Autor::Voce => ("›", fraco),
+            Autor::Ia => ("●", Style::new().fg(MARCA)),
+            Autor::Nota => ("·", fraco),
         };
-        let trechos = m.linhas(largura).to_vec();
-        for (i, r) in trechos.iter().enumerate() {
+        let linhas = m.linhas(largura);
+        for (i, l) in linhas.iter().enumerate() {
             if let Some(y) = linha_y(n + i) {
                 if i == 0 {
-                    por(b, 0, y, sinal, st_sinal);
+                    por(b, 0, y, sinal, st);
                 }
-                por(b, RECUO, y, &m.texto[r.clone()], st);
+                b.set_line(RECUO, y, l, largura);
             }
         }
-        n += trechos.len();
+        n += linhas.len();
     }
 }
 
@@ -160,16 +172,15 @@ mod tests {
             .collect()
     }
 
-    /// 600 tamanhos seguidos com a resposta chegando: a tela tem de ficar igual à
+    /// Tamanhos seguidos com a resposta chegando: a tela tem de ficar igual à
     /// desenhada do zero, mesmo com lixo deixado pelo terminal no redimensionar.
-    #[test]
-    fn redimensionar_nao_deixa_resto() {
+    fn redimensiona(comando: &str, vezes: usize) {
         let mut sorte = Sorte(0x51C0);
         let mut app = App::default();
         let mut agora = Instant::now();
-        app.mandar("/longa".into(), agora);
+        app.mandar(comando.into(), agora);
         let mut pintor = Pintor::default();
-        for n in 0..600 {
+        for n in 0..vezes {
             let (w, h) = (sorte.entre(20, 300), sorte.entre(5, 80));
             // o pior que o terminal pode deixar: todas as células com outra coisa
             let mut p = vt100::Parser::new(h, w, 0);
@@ -187,7 +198,18 @@ mod tests {
             }
             let mut zero = vt100::Parser::new(h, w, 0);
             zero.process(Pintor::default().quadro(desenhar(&mut app, w, h, agora)).as_bytes());
-            assert!(foto(&p) == foto(&zero), "tamanho {n} ({w}x{h}) difere");
+            assert!(foto(&p) == foto(&zero), "{comando}: tamanho {n} ({w}x{h}) difere");
+        }
+    }
+
+    #[test]
+    fn redimensionar_nao_deixa_resto() {
+        redimensiona("/longa", 600);
+    }
+    #[test]
+    fn redimensionar_com_tabela_diff_codigo_e_emoji() {
+        for n in 1..=5 {
+            redimensiona(&format!("/exemplo {n}"), 120);
         }
     }
 

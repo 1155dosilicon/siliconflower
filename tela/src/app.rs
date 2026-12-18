@@ -1,6 +1,10 @@
 //! Estado da tela e teclas. A conversa ainda é falsa: o motor entra na etapa 4.
+use crate::markdown;
+use crate::tema::{TEXTO, TEXTO_FRACO};
 use crate::texto::{limpar, quebrar};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -18,25 +22,35 @@ pub enum Autor {
 pub struct Mensagem {
     pub autor: Autor,
     pub texto: String,
-    quebra: Option<(u16, Vec<Range<usize>>)>,
+    chegando: bool,
+    prontas: Option<(u16, Vec<Line<'static>>)>,
 }
 
 impl Mensagem {
     fn nova(autor: Autor, texto: impl Into<String>) -> Self {
-        Mensagem { autor, texto: texto.into(), quebra: None }
+        Mensagem { autor, texto: texto.into(), chegando: false, prontas: None }
     }
 
     /// Linhas nesta largura; só recalcula quando o texto ou a largura muda.
-    pub fn linhas(&mut self, largura: u16) -> &[Range<usize>] {
-        if self.quebra.as_ref().is_none_or(|(w, _)| *w != largura) {
-            self.quebra = Some((largura, quebrar(&self.texto, largura)));
+    pub fn linhas(&mut self, largura: u16) -> &[Line<'static>] {
+        if self.prontas.as_ref().is_none_or(|(w, _)| *w != largura) {
+            let simples =
+                |st: Style| quebrar(&self.texto, largura).into_iter().map(|r| Line::styled(self.texto[r].to_string(), st)).collect();
+            let linhas = match self.autor {
+                Autor::Ia => markdown::montar(&self.texto, largura, self.chegando),
+                Autor::Voce => simples(Style::new().fg(TEXTO).add_modifier(Modifier::BOLD)),
+                Autor::Nota => simples(Style::new().fg(TEXTO_FRACO)),
+            };
+            self.prontas = Some((largura, linhas));
         }
-        &self.quebra.as_ref().unwrap().1
+        &self.prontas.as_ref().unwrap().1
     }
 }
 
 struct Resposta {
     falta: String,
+    /// Letras por passo: os exemplos chegam rápido, a `/longa` no ritmo de um modelo.
+    ritmo: usize,
     inicio: Instant,
     proximo: Instant,
 }
@@ -50,6 +64,10 @@ pub struct App {
     resposta: Option<Resposta>,
     aviso: Option<(String, Instant)>,
     pub sair: bool,
+    /// Primeira linha à mostra, depois de um `PgUp`. Sem valor, acompanha o fim.
+    pub topo: Option<usize>,
+    /// Linhas da conversa e linhas à mostra no último quadro.
+    pub medida: (usize, usize),
 }
 
 impl App {
@@ -76,11 +94,12 @@ impl App {
         }
         if let Some(r) = self.resposta.as_mut().filter(|r| agora >= r.proximo) {
             r.proximo = agora + PASSO;
-            let n = r.falta.grapheme_indices(true).nth(12).map_or(r.falta.len(), |(i, _)| i);
+            let n = r.falta.grapheme_indices(true).nth(r.ritmo).map_or(r.falta.len(), |(i, _)| i);
             let m = self.conversa.last_mut().expect("a resposta tem mensagem");
             m.texto.extend(r.falta.drain(..n));
-            m.quebra = None;
-            if r.falta.is_empty() {
+            m.prontas = None;
+            m.chegando = !r.falta.is_empty();
+            if !m.chegando {
                 self.resposta = None;
             }
             mudou = true;
@@ -134,9 +153,20 @@ impl App {
                 self.cancelar();
             }
             KeyCode::Enter => self.enviar(agora),
+            KeyCode::PageUp => self.rolar(false),
+            KeyCode::PageDown => self.rolar(true),
             _ => {}
         }
         self.aviso = None;
+    }
+
+    fn rolar(&mut self, desce: bool) {
+        let (total, altura) = self.medida;
+        let fim = total.saturating_sub(altura);
+        let passo = altura.saturating_sub(2).max(1);
+        let agora = self.topo.unwrap_or(fim);
+        let topo = if desce { agora + passo } else { agora.saturating_sub(passo) };
+        self.topo = (topo < fim).then_some(topo);
     }
 
     fn ctrl_c(&mut self, agora: Instant) {
@@ -159,6 +189,8 @@ impl App {
         if havia {
             if self.conversa.last().is_some_and(|m| m.texto.is_empty()) {
                 self.conversa.pop();
+            } else if let Some(m) = self.conversa.last_mut() {
+                (m.chegando, m.prontas) = (false, None);
             }
             self.conversa.push(Mensagem::nova(Autor::Nota, "Resposta cancelada."));
         }
@@ -176,28 +208,57 @@ impl App {
     }
 
     pub fn mandar(&mut self, texto: String, agora: Instant) {
-        let falta = match texto.as_str() {
-            "/sair" | "/exit" => {
+        self.topo = None;
+        let (comando, resto) = texto.split_once(' ').unwrap_or((&texto, ""));
+        let (falta, ritmo) = match (comando, resto.trim()) {
+            ("/sair" | "/exit", _) => {
                 self.sair = true;
                 return;
             }
-            "/longa" => resposta_longa(),
-            t if t.starts_with('/') => {
-                let nota = format!("{t}: ainda não existe. Nesta etapa só há /longa e /sair.");
-                self.conversa.push(Mensagem::nova(Autor::Nota, nota));
-                return;
+            ("/longa", _) => (resposta_longa(), 12),
+            ("/exemplo", n) => match n.parse::<usize>().ok().and_then(|n| EXEMPLOS.get(n.wrapping_sub(1))) {
+                Some((_, t)) => (t.to_string(), 24),
+                None => return self.nota(lista_de_exemplos()),
+            },
+            ("/arquivo", c) => match std::fs::read(c) {
+                Ok(b) => {
+                    let t = limpar(&String::from_utf8_lossy(&b));
+                    let ritmo = (t.len() / 150).max(24);
+                    (t, ritmo)
+                }
+                Err(e) => return self.nota(format!("Não consegui abrir \"{c}\": {e}")),
+            },
+            (c, _) if c.starts_with('/') => {
+                return self.nota(format!("{c}: ainda não existe. Nesta etapa há /exemplo, /arquivo, /longa e /sair."));
             }
-            _ => CURTA.to_string(),
+            _ => (CURTA.to_string(), 12),
         };
         self.conversa.push(Mensagem::nova(Autor::Voce, texto));
-        self.conversa.push(Mensagem::nova(Autor::Ia, ""));
-        self.resposta = Some(Resposta { falta, inicio: agora, proximo: agora });
+        self.conversa.push(Mensagem { chegando: true, ..Mensagem::nova(Autor::Ia, "") });
+        self.resposta = Some(Resposta { falta, ritmo, inicio: agora, proximo: agora });
     }
+
+    fn nota(&mut self, t: String) {
+        self.conversa.push(Mensagem::nova(Autor::Nota, t));
+    }
+}
+
+const EXEMPLOS: [(&str, &str); 5] = [
+    ("texto, listas e citação", include_str!("../exemplos/1-texto.md")),
+    ("código colorido", include_str!("../exemplos/2-codigo.md")),
+    ("tabelas", include_str!("../exemplos/3-tabela.md")),
+    ("diff", include_str!("../exemplos/4-diff.md")),
+    ("acentos e emoji", include_str!("../exemplos/5-acentos.md")),
+];
+
+fn lista_de_exemplos() -> String {
+    let itens = EXEMPLOS.iter().enumerate().map(|(i, (n, _))| format!("  {}. {n}\n", i + 1));
+    format!("Exemplos:\n{}Escreva /exemplo e o número. Ex.: /exemplo 2", itens.collect::<String>())
 }
 
 const CURTA: &str = "Esta é uma resposta de mentira, só para testar a tela. O motor de verdade entra na etapa 4.\n\n\
 Ela tem acentos (ação, você, pêssego), emoji 🌸 🚀 👩‍💻 e uma palavra que não cabe em janela estreita: \
-anticonstitucionalissimamente.\n\nDigite /longa para ver uma resposta comprida.";
+anticonstitucionalissimamente.\n\nDigite `/exemplo` para ver os exemplos da conversa bonita.";
 
 fn resposta_longa() -> String {
     let mut s = String::from("Resposta longa de teste. Pode redimensionar a janela à vontade enquanto ela chega.\n");
@@ -274,6 +335,33 @@ mod tests {
         assert!(!a.sair && a.aviso().is_some());
         ctrl(&mut a, 'c');
         assert!(a.sair);
+    }
+
+    #[test]
+    fn rolar_para_no_comeco_e_volta_a_acompanhar_no_fim() {
+        let mut a = App { medida: (50, 20), ..Default::default() };
+        tecla(&mut a, KeyCode::PageUp);
+        assert_eq!(a.topo, Some(12));
+        tecla(&mut a, KeyCode::PageUp);
+        assert_eq!(a.topo, Some(0));
+        tecla(&mut a, KeyCode::PageDown);
+        tecla(&mut a, KeyCode::PageDown);
+        assert_eq!(a.topo, None);
+        a.medida = (5, 20);
+        tecla(&mut a, KeyCode::PageUp);
+        assert_eq!(a.topo, None);
+    }
+
+    #[test]
+    fn exemplos_e_arquivo() {
+        let mut a = App::default();
+        a.mandar("/exemplo".into(), Instant::now());
+        assert!(a.conversa[0].texto.contains("3. tabelas"));
+        a.mandar("/exemplo 9".into(), Instant::now());
+        a.mandar("/arquivo /nao/existe".into(), Instant::now());
+        assert!(a.conversa.iter().all(|m| m.autor == Autor::Nota));
+        a.mandar("/exemplo 3".into(), Instant::now());
+        assert!(a.respondendo(Instant::now()).is_some());
     }
 
     #[test]

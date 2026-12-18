@@ -1,6 +1,9 @@
 //! Tela nova do siliconflower. Etapa 1: só a tela, com uma conversa falsa.
 mod app;
+mod codigo;
+mod diff;
 mod logo;
+mod markdown;
 mod pintor;
 mod tela;
 mod tema;
@@ -26,7 +29,8 @@ const AJUDA: &str = "siliconflower-tela: tela nova do siliconflower, em teste (a
 
 Uso: siliconflower-tela [mensagem]
 
-Na tela: /longa mostra uma resposta comprida, /sair encerra.
+Na tela: /exemplo lista os exemplos, /arquivo nome.md mostra um arquivo,
+/longa mostra uma resposta comprida, /sair encerra. PgUp e PgDn rolam.
 Esc ou Ctrl+C cancela a resposta, Ctrl+C duas vezes sai, Ctrl+L redesenha.";
 
 /// Tempo entre dois quadros: rajadas de eventos viram um quadro só.
@@ -80,7 +84,9 @@ fn rodar(primeira: String) -> Result<i32> {
 }
 
 fn laco(app: &mut app::App, rx: &Receiver<Aviso>) -> Result<i32> {
+    let no_tmux = ["TMUX", "STY"].iter().any(|v| std::env::var_os(v).is_some());
     let mut pintor = pintor::Pintor::default();
+    pintor.emoji_simples = no_tmux;
     let mut sujo = true;
     let mut ultimo: Option<Instant> = None;
     // repintura de garantia depois que a janela para de mudar de tamanho

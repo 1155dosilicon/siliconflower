@@ -9,3 +9,13 @@ pub const TEXTO: Color = Color::Reset;
 pub const TEXTO_FRACO: Color = Color::Rgb(153, 153, 153);
 pub const BORDA: Color = Color::Rgb(136, 136, 136);
 pub const AVISO: Color = Color::Rgb(255, 193, 7);
+pub const SUCESSO: Color = Color::Rgb(78, 186, 101);
+pub const ERRO: Color = Color::Rgb(255, 107, 128);
+/// Código no meio do texto.
+pub const CODIGO: Color = Color::Rgb(177, 185, 249);
+/// Texto sobre os fundos do diff, que são escuros em qualquer tema.
+pub const BRANCO: Color = Color::Rgb(255, 255, 255);
+pub const DIFF_MAIS: Color = Color::Rgb(34, 92, 43);
+pub const DIFF_MENOS: Color = Color::Rgb(122, 41, 54);
+pub const DIFF_MAIS_PALAVRA: Color = Color::Rgb(56, 166, 96);
+pub const DIFF_MENOS_PALAVRA: Color = Color::Rgb(179, 89, 107);
