@@ -6,6 +6,9 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **`upgrade` pelo código-fonte**: a mensagem mandava instalar sem compilar, o que reinstalava a versão velha (`src/update.ts`).
+
 ## [0.24.1] - 2026-12-18
 
 ### Corrigido

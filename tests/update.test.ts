@@ -174,7 +174,7 @@ describe("Fase 7 — upgrade do binário", () => {
     expect(res.ok).toBe(false);
     expect(res.exitCode).toBe(1);
     expect(res.messages.join("\n")).toContain("código-fonte");
-    expect(res.messages.join("\n")).toContain("git pull");
+    expect(res.messages.join("\n")).toContain("git pull && bun install && bun run build");
     expect(server.hits.binary).toBe(0);
   });
 

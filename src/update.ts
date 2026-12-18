@@ -348,7 +348,7 @@ export async function runUpgrade(opts: UpgradeOptions = {}): Promise<UpgradeResu
   if (runningFromSource(execPath)) {
     return fail(
       `O siliconflower está rodando a partir do código-fonte (${execPath}); o upgrade só troca o binário standalone. ` +
-        "Atualize o código com `git pull && bun run install:bin`."
+        "Atualize o código com `git pull && bun install && bun run build && npm run install:bin`."
     );
   }
 
