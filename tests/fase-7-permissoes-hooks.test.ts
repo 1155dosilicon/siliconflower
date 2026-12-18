@@ -258,12 +258,12 @@ describe("Fase 7 — /permissions", () => {
     try {
       const { ctx, output } = makeCtx(session);
       expect(session.getState().bypassPermissions).toBe(false);
-      expect(formatStatusBar(session.getState(), BASE.baseURL, createStyler(false))).not.toContain("Bypass: ON");
+      expect(formatStatusBar(session.getState(), createStyler(false))).not.toContain("Bypass: ON");
 
       // Toggle on for the session
       expect(await handleSlashCommand("/permissions bypass", ctx)).toBe("handled");
       expect(session.getState().bypassPermissions).toBe(true);
-      expect(formatStatusBar(session.getState(), BASE.baseURL, createStyler(false))).toContain("Bypass: ON");
+      expect(formatStatusBar(session.getState(), createStyler(false))).toContain("Bypass: ON");
 
       await handleSlashCommand("/permissions", ctx);
       expect(output()).toContain("Modo bypass: ATIVO");

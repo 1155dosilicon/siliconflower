@@ -6,10 +6,8 @@ import { getWorkspaceDataDir } from "../src/fs-util.js";
 import { buildOpenAIMessages } from "../src/providers/openai-chat.js";
 import {
   MAX_MEDIA_BYTES,
-  MAX_OMNI_MEDIA_BYTES,
   audioFormatOf,
   loadMedia,
-  maxMediaBytesFor,
   mediaKindsFor,
   mediaTransportFor,
   userContent,
@@ -30,11 +28,9 @@ afterAll(() => {
 });
 
 const PDF_BYTES = Buffer.from("%PDF-1.4 conteudo de teste");
-const AUDIO_REFUSAL = "áudio só está disponível nos modelos Xiaomi MiMo e Qwen-Omni";
-const VIDEO_REFUSAL =
-  "vídeo só está disponível nos modelos Xiaomi MiMo, Qwen-Omni, Qwen3-VL e nos Qwen com vídeo (Qwen4/Qwen3.5+)";
-const PDF_REFUSAL = "PDF não é suportado por esta API OpenAI-compatible; envie apenas imagens";
-const SF_HOST = "https://api.siliconflow.cn/v1";
+const AUDIO_REFUSAL = "áudio só está disponível nos modelos Qwen-Omni";
+const VIDEO_REFUSAL = "este modelo não recebe vídeo";
+const PDF_REFUSAL = "PDF não é suportado pela API da Alibaba; envie apenas imagens";
 
 let fileCounter = 0;
 function file(name: string, content: string | Uint8Array = "conteudo"): string {
@@ -45,15 +41,9 @@ function file(name: string, content: string | Uint8Array = "conteudo"): string {
 const pdfFile = () => file("contrato.pdf", PDF_BYTES);
 
 const DEEPSEEK: AppConfig = {
-  baseURL: "https://api.deepseek.com/v1",
+  baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
   apiKey: "k-ds",
   model: "deepseek-v4.1-flash",
-  reasoning: "high",
-};
-const MIMO: AppConfig = {
-  baseURL: "https://api.xiaomimimo.com/v1",
-  apiKey: "k-mimo",
-  model: "mimo-v2.6-pro",
   reasoning: "high",
 };
 const QWEN: AppConfig = {
@@ -63,20 +53,8 @@ const QWEN: AppConfig = {
   reasoning: "high",
 };
 const GLM: AppConfig = {
-  baseURL: "https://open.bigmodel.cn/api/paas/v4",
-  apiKey: "k-glm",
-  model: "glm-5.4",
-  reasoning: "high",
-};
-const SILICONFLOW_QWEN: AppConfig = {
-  baseURL: "https://api.siliconflow.cn/v1",
-  apiKey: "k-sf",
-  model: "Qwen/Qwen3.8-Max",
-  reasoning: "high",
-};
-const DASHSCOPE_GLM: AppConfig = {
   baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-  apiKey: "k-qwen",
+  apiKey: "k-glm",
   model: "glm-5.4",
   reasoning: "high",
 };
@@ -86,55 +64,31 @@ const QWEN_OMNI_ALI: AppConfig = {
   model: "qwen3.5-omni",
   reasoning: "high",
 };
-const QWEN_OMNI_SF: AppConfig = {
-  baseURL: "https://api.siliconflow.cn/v1",
-  apiKey: "k-sf",
-  model: "Qwen/Qwen3.5-Omni",
-  reasoning: "high",
-};
-const MIMO_ALI: AppConfig = {
-  baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-  apiKey: "k-ali",
-  model: "xiaomi/mimo-v2.6-pro-ultraspeed",
-  reasoning: "high",
-};
-const QWEN3VL_SF: AppConfig = {
-  baseURL: "https://api.siliconflow.cn/v1",
-  apiKey: "k-sf",
-  model: "Qwen/Qwen3-VL-32B-Instruct",
-  reasoning: "high",
-};
 const GENERIC: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "modelo", reasoning: "high" };
 
-/** As quatro famílias oficiais. */
+const AUTO: AppConfig = { ...QWEN, model: "auto" };
+const DEEPSEEK_TEXT: AppConfig = { ...DEEPSEEK, model: "deepseek-v4-flash-0731" };
+
 const FAMILIES = [
-  { name: "DeepSeek oficial", config: DEEPSEEK },
-  { name: "Xiaomi MiMo oficial", config: MIMO },
-  { name: "Qwen no Alibaba Model Studio", config: QWEN },
-  { name: "GLM no Zhipu BigModel", config: GLM },
+  { name: "DeepSeek", config: DEEPSEEK },
+  { name: "Qwen", config: QWEN },
+  { name: "GLM", config: GLM },
 ];
 
-/** Casos que só aceitam imagem (DeepSeek, GLM, Qwen3.8 no SiliconFlow, genérico). */
+/** Só imagem. */
 const IMAGE_ONLY = [
-  { name: "DeepSeek oficial", config: DEEPSEEK },
-  { name: "GLM no Zhipu BigModel", config: GLM },
-  { name: "SiliconFlow com Qwen3.8 (sem omni/vl)", config: SILICONFLOW_QWEN },
-  { name: "Alibaba Model Studio com GLM", config: DASHSCOPE_GLM },
-  { name: "endpoint genérico", config: GENERIC },
+  { name: "DeepSeek V4.1", config: DEEPSEEK },
+  { name: "modelo desconhecido", config: GENERIC },
 ];
 
-/** Provedores que aceitam áudio e vídeo: Xiaomi MiMo (nativo ou no Alibaba) e os Qwen-Omni. */
-const AUDIO_VIDEO_CAPABLE = [
-  { name: "Xiaomi MiMo oficial", config: MIMO },
-  { name: "Xiaomi MiMo hospedado no Alibaba Model Studio", config: MIMO_ALI },
-  { name: "Qwen-Omni no Alibaba Model Studio", config: QWEN_OMNI_ALI },
-  { name: "Qwen-Omni no SiliconFlow", config: QWEN_OMNI_SF },
-];
+/** Áudio e vídeo. */
+const AUDIO_VIDEO_CAPABLE = [{ name: "Qwen-Omni", config: QWEN_OMNI_ALI }];
 
-/** Modelos que aceitam vídeo sem áudio: Qwen de texto no Alibaba e Qwen3-VL no SiliconFlow. */
+/** Vídeo sem áudio. */
 const VIDEO_ONLY_CAPABLE = [
-  { name: "Qwen4-Max no Alibaba Model Studio", config: QWEN },
-  { name: "Qwen3-VL no SiliconFlow", config: QWEN3VL_SF },
+  { name: "Qwen4-Max", config: QWEN },
+  { name: "GLM-5.4", config: GLM },
+  { name: "auto", config: AUTO },
 ];
 
 const ALL_CONFIGS = [...IMAGE_ONLY, ...AUDIO_VIDEO_CAPABLE, ...VIDEO_ONLY_CAPABLE];
@@ -161,7 +115,7 @@ const videoAttachment = (extra: Partial<MediaAttachment> = {}): MediaAttachment 
   ...extra,
 });
 
-describe("imagem nas quatro famílias e gateways", () => {
+describe("imagem em todas as famílias", () => {
   for (const f of ALL_CONFIGS) {
     test(`${f.name}: read_media + buildOpenAIMessages viram image_url com data URL`, async () => {
       const png = file("tela.png", "png-bytes");
@@ -220,37 +174,24 @@ describe("imagem nas quatro famílias e gateways", () => {
 });
 
 describe("transporte de mídia, tipos aceitos e limites por arquivo", () => {
-  test("mediaTransportFor escolhe pelo endpoint e pelo modelo (Omni, vídeo Qwen, MiMo no Alibaba)", () => {
-    expect(mediaTransportFor(MIMO)).toBe("mimo");
-    expect(mediaTransportFor({ baseURL: "https://mimo.mi.com/v1", model: "mimo-v2.6-pro" })).toBe("mimo");
-
-    expect(mediaTransportFor(QWEN_OMNI_ALI)).toBe("qwen-omni");
-    expect(mediaTransportFor({ baseURL: "https://exemplo.test/v1", model: "qwen3.5-omni" })).toBe("qwen-omni");
-    expect(mediaTransportFor({ baseURL: QWEN.baseURL, model: "qwen3-omni" })).toBe("qwen-omni");
-    // MiMo hospedado no Alibaba usa o formato de mídia do gateway.
-    expect(mediaTransportFor(MIMO_ALI)).toBe("alibaba-mimo");
-
-    expect(mediaTransportFor(QWEN_OMNI_SF)).toBe("siliconflow-omni");
-    expect(mediaTransportFor({ baseURL: "https://api.siliconflow.com/v1", model: "Qwen/Qwen3-Omni" })).toBe(
-      "siliconflow-omni"
-    );
-
-    // Vídeo em Qwen não-Omni: Alibaba aceita video_url em Qwen4/3.8/3.7/3.6/3.5/Qwen3-VL;
-    // no SiliconFlow só o Qwen3-VL tem vídeo (Qwen3.8 de texto continua sem).
-    expect(mediaTransportFor(QWEN)).toBe("qwen-video");
-    expect(mediaTransportFor({ baseURL: QWEN.baseURL, model: "qwen3.7-plus" })).toBe("qwen-video");
-    expect(mediaTransportFor({ baseURL: QWEN.baseURL, model: "qwen3-vl-plus" })).toBe("qwen-video");
-    expect(mediaTransportFor(QWEN3VL_SF)).toBe("siliconflow-video");
-
-    for (const config of [DEEPSEEK, GLM, SILICONFLOW_QWEN, DASHSCOPE_GLM, GENERIC]) {
-      expect(mediaTransportFor(config)).toBe("none");
+  test("mediaTransportFor segue o que cada modelo respondeu na API da Alibaba", () => {
+    const expected = {
+      omni: ["qwen3.5-omni", "qwen3-omni-flash"],
+      video: ["qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus", "qwen3.6-flash", "qwen3-vl-plus", "glm-5.4", "auto"],
+      image: ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017", "modelo"],
+      "text-only": ["qwen3.7-max", "glm-5.3", "glm-5.2", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731"],
+    } as const;
+    for (const [transport, models] of Object.entries(expected)) {
+      for (const model of models) expect([model, mediaTransportFor({ model })]).toEqual([model, transport]);
     }
-    // Qwen de texto fora do Alibaba/SiliconFlow não recebe vídeo automaticamente.
-    expect(mediaTransportFor({ baseURL: "https://exemplo.test/v1", model: "qwen3.7-plus" })).toBe("none");
-    // Modelo MiMo num gateway não vira transporte MiMo; no endpoint MiMo o endpoint tem prioridade.
-    expect(mediaTransportFor({ baseURL: SF_HOST, model: "mimo-v2.6-pro" })).toBe("none");
-    expect(mediaTransportFor({ baseURL: MIMO.baseURL, model: "qwen3.5-omni" })).toBe("mimo");
   });
+
+  test("deepseek-v4-flash-0731 ignora a imagem sem erro: ela é recusada antes de enviar", async () => {
+    const res = await runBuiltin("read_media", { path: file("tela.png", "png") }, { config: DEEPSEEK_TEXT });
+    expect(res.isError).toBe(true);
+    expect(res.result).toContain("o modelo atual só lê texto");
+  });
+
 
   test("mediaKindsFor libera áudio/vídeo conforme o modelo; PDF nunca", () => {
     for (const f of IMAGE_ONLY) {
@@ -262,85 +203,12 @@ describe("transporte de mídia, tipos aceitos e limites por arquivo", () => {
     for (const f of VIDEO_ONLY_CAPABLE) {
       expect(mediaKindsFor(f.config)).toEqual({ allowAudio: false, allowVideo: true, allowDocument: false });
     }
-    // MiMo num gateway não-Alibaba continua sem áudio/vídeo (o endpoint decide).
-    expect(mediaKindsFor({ baseURL: SF_HOST, model: "mimo-v2.6-pro" })).toEqual({
-      allowAudio: false,
-      allowVideo: false,
-      allowDocument: false,
-    });
-  });
-
-  test("maxMediaBytesFor: 7 MB nos caminhos multimídia de gateway; 37 MB no MiMo nativo e demais", () => {
-    expect(MAX_MEDIA_BYTES).toBe(37_000_000);
-    expect(MAX_OMNI_MEDIA_BYTES).toBe(7_000_000);
-    expect(maxMediaBytesFor(MIMO)).toBe(MAX_MEDIA_BYTES);
-    for (const config of [DEEPSEEK, GLM, SILICONFLOW_QWEN, GENERIC]) {
-      expect(maxMediaBytesFor(config)).toBe(MAX_MEDIA_BYTES);
-    }
-    expect(maxMediaBytesFor(QWEN_OMNI_ALI)).toBe(MAX_OMNI_MEDIA_BYTES);
-    expect(maxMediaBytesFor(QWEN_OMNI_SF)).toBe(MAX_OMNI_MEDIA_BYTES);
-    expect(maxMediaBytesFor(QWEN)).toBe(MAX_OMNI_MEDIA_BYTES);
-    expect(maxMediaBytesFor(MIMO_ALI)).toBe(MAX_OMNI_MEDIA_BYTES);
-    expect(maxMediaBytesFor(QWEN3VL_SF)).toBe(MAX_OMNI_MEDIA_BYTES);
   });
 });
 
-describe("áudio e vídeo no Xiaomi MiMo (formato inalterado)", () => {
-  test("input_audio com data URL (sem format) e video_url com fps/media_resolution no topo da parte", () => {
-    const messages: ChatMessage[] = [
-      {
-        role: "user",
-        content: "nota",
-        media: [imageAttachment(), audioAttachment(), videoAttachment({ fps: 1, mediaResolution: "max" })],
-      },
-    ];
-    const parts = buildOpenAIMessages(MIMO, messages)[0]!.content as unknown[];
-    expect(parts).toEqual([
-      { type: "text", text: "nota" },
-      { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
-      { type: "input_audio", input_audio: { data: "data:audio/mpeg;base64,SUQz" } },
-      { type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA" }, fps: 1, media_resolution: "max" },
-    ]);
+describe("formatos de áudio e vídeo", () => {
 
-    // Sem fps/mediaResolution, as chaves nem aparecem na parte de vídeo.
-    const plain = buildOpenAIMessages(MIMO, [{ role: "user", content: "nota", media: [videoAttachment()] }])[0]!
-      .content as any[];
-    expect(plain[1]).toEqual({ type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA" } });
-    expect(Object.keys(plain[1])).not.toContain("fps");
-    expect(Object.keys(plain[1])).not.toContain("media_resolution");
-  });
-
-  test("read_media carrega áudio e vídeo no MiMo e o pedido sai nos formatos do provedor", async () => {
-    const audioPath = file("voz.mp3", "audio-bytes");
-    const videoPath = file("clipe.mp4", "video-bytes");
-    const audioB64 = Buffer.from("audio-bytes").toString("base64");
-    const videoB64 = Buffer.from("video-bytes").toString("base64");
-
-    const audio = await runBuiltin("read_media", { path: audioPath }, { config: MIMO });
-    expect(audio.isError).toBe(false);
-    expect(audio.media?.[0]).toMatchObject({ kind: "audio", mime: "audio/mpeg", data: audioB64 });
-
-    const video = await runBuiltin("read_media", { path: videoPath, fps: 99, mediaResolution: "max" }, { config: MIMO });
-    expect(video.isError).toBe(false);
-    expect(video.media?.[0]).toMatchObject({
-      kind: "video",
-      mime: "video/mp4",
-      data: videoB64,
-      fps: 10,
-      mediaResolution: "max",
-    });
-
-    const parts = buildOpenAIMessages(MIMO, [
-      { role: "user", content: "ouça e veja", media: [...audio.media!, ...video.media!] },
-    ])[0]!.content as unknown[];
-    expect(parts).toEqual([
-      { type: "text", text: "ouça e veja" },
-      { type: "input_audio", input_audio: { data: `data:audio/mpeg;base64,${audioB64}` } },
-      { type: "video_url", video_url: { url: `data:video/mp4;base64,${videoB64}` }, fps: 10, media_resolution: "max" },
-    ]);
-  });
-
-  test("reconhece os mimes de áudio e vídeo do MiMo", async () => {
+  test("reconhece os mimes de áudio e vídeo", async () => {
     const audioFormats: [string, string][] = [
       ["mp3", "audio/mpeg"],
       ["wav", "audio/wav"],
@@ -364,14 +232,13 @@ describe("áudio e vídeo no Xiaomi MiMo (formato inalterado)", () => {
     }
   });
 
-  test("fps é limitado a 0.1–10 e mediaResolution aceita default/max", async () => {
+  test("fps é limitado a 0.1–10", async () => {
     const videoPath = file("quadros.mp4", "video");
     const read = (opts: {
       allowAudio: boolean;
       allowVideo: boolean;
       allowDocument?: boolean;
       fps?: unknown;
-      mediaResolution?: unknown;
     }) =>
       loadMedia(videoPath, opts);
 
@@ -390,33 +257,23 @@ describe("áudio e vídeo no Xiaomi MiMo (formato inalterado)", () => {
     expect((await read({ ...av, fps: Number.POSITIVE_INFINITY })).fps).toBeUndefined();
     expect((await read({ ...av })).fps).toBeUndefined();
 
-    expect((await read({ ...av, mediaResolution: "default" })).mediaResolution).toBe("default");
-    expect((await read({ ...av, mediaResolution: "max" })).mediaResolution).toBe("max");
-    expect((await read({ ...av, mediaResolution: "enorme" })).mediaResolution).toBeUndefined();
-    expect((await read({ ...av })).mediaResolution).toBeUndefined();
-
-    // Via read_media (schema): mesmos limites.
-    expect((await runBuiltin("read_media", { path: videoPath, fps: 99 }, { config: MIMO })).media?.[0]?.fps).toBe(10);
-    expect((await runBuiltin("read_media", { path: videoPath, fps: 0 }, { config: MIMO })).media?.[0]?.fps).toBe(0.1);
     const invalid = await runBuiltin(
       "read_media",
-      { path: videoPath, fps: "x", mediaResolution: "enorme" },
-      { config: MIMO }
+      { path: videoPath, fps: "x" },
+      { config: QWEN_OMNI_ALI }
     );
     expect(invalid.isError).toBe(false);
     expect(invalid.media?.[0]).toMatchObject({ kind: "video" });
     expect(invalid.media?.[0]?.fps).toBeUndefined();
-    expect(invalid.media?.[0]?.mediaResolution).toBeUndefined();
 
-    // fps e mediaResolution são só de vídeo: áudio não recebe esses campos.
-    const audio = await loadMedia(file("som.wav", "audio"), { ...av, fps: 5, mediaResolution: "max" });
+    // fps é só de vídeo.
+    const audio = await loadMedia(file("som.wav", "audio"), { ...av, fps: 5 });
     expect(audio).toMatchObject({ kind: "audio", mime: "audio/wav" });
     expect(audio.fps).toBeUndefined();
-    expect(audio.mediaResolution).toBeUndefined();
   });
 });
 
-describe("Qwen-Omni no Alibaba Model Studio (transporte qwen-omni)", () => {
+describe("Qwen-Omni no Alibaba Model Studio (transporte omni)", () => {
   test("imagem continua image_url com MIME", () => {
     const content = buildOpenAIMessages(QWEN_OMNI_ALI, [
       { role: "user", content: "veja", media: [imageAttachment()] },
@@ -467,13 +324,12 @@ describe("Qwen-Omni no Alibaba Model Studio (transporte qwen-omni)", () => {
     expect(audioFormatOf({ path: "/tmp/voz.mp3", mime: "audio/ogg" })).toBe("mp3");
   });
 
-  test("vídeo: video_url com data:;base64 sem MIME, fps no topo e media_resolution ignorado", async () => {
+  test("vídeo: video_url com data:;base64 sem MIME, fps no topo", async () => {
     const content = "video-bytes";
     const b64 = Buffer.from(content).toString("base64");
     const path = file("clipe.mp4", content);
-    const attachment = await loadMedia(path, { ...mediaKindsFor(QWEN_OMNI_ALI), fps: 99, mediaResolution: "max" });
-    // O attachment guarda o pedido, mas o transporte qwen-omni não manda media_resolution.
-    expect(attachment).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10, mediaResolution: "max" });
+    const attachment = await loadMedia(path, { ...mediaKindsFor(QWEN_OMNI_ALI), fps: 99 });
+    expect(attachment).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10 });
     const parts = buildOpenAIMessages(QWEN_OMNI_ALI, [
       { role: "user", content: "veja", media: [attachment] },
     ])[0]!.content as any[];
@@ -481,10 +337,9 @@ describe("Qwen-Omni no Alibaba Model Studio (transporte qwen-omni)", () => {
       { type: "text", text: "veja" },
       { type: "video_url", video_url: { url: `data:;base64,${b64}` }, fps: 10 },
     ]);
-    expect(Object.keys(parts[1])).not.toContain("media_resolution");
     expect(Object.keys(parts[1]!.video_url)).not.toContain("fps");
 
-    // Sem fps/mediaResolution: só a URL data:;base64.
+    // Sem fps: só a URL data:;base64.
     const plain = await loadMedia(path, mediaKindsFor(QWEN_OMNI_ALI));
     const plainParts = buildOpenAIMessages(QWEN_OMNI_ALI, [
       { role: "user", content: "veja", media: [plain] },
@@ -492,7 +347,7 @@ describe("Qwen-Omni no Alibaba Model Studio (transporte qwen-omni)", () => {
     expect(plainParts[1]).toEqual({ type: "video_url", video_url: { url: `data:;base64,${b64}` } });
   });
 
-  test("read_media aceita áudio e vídeo no Alibaba Omni e o pedido sai no formato qwen-omni", async () => {
+  test("read_media aceita áudio e vídeo no Alibaba Omni e o pedido sai no formato omni", async () => {
     const audioPath = file("ali-voz.mp3", "audio-ali");
     const videoPath = file("ali-clipe.mp4", "video-ali");
     const audioB64 = Buffer.from("audio-ali").toString("base64");
@@ -502,9 +357,9 @@ describe("Qwen-Omni no Alibaba Model Studio (transporte qwen-omni)", () => {
     expect(audio.isError).toBe(false);
     expect(audio.media?.[0]).toMatchObject({ kind: "audio", mime: "audio/mpeg" });
 
-    const video = await runBuiltin("read_media", { path: videoPath, fps: 99, mediaResolution: "max" }, { config: QWEN_OMNI_ALI });
+    const video = await runBuiltin("read_media", { path: videoPath, fps: 99 }, { config: QWEN_OMNI_ALI });
     expect(video.isError).toBe(false);
-    expect(video.media?.[0]).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10, mediaResolution: "max" });
+    expect(video.media?.[0]).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10 });
 
     const parts = buildOpenAIMessages(QWEN_OMNI_ALI, [
       { role: "user", content: "ouça e veja", media: [...audio.media!, ...video.media!] },
@@ -517,86 +372,12 @@ describe("Qwen-Omni no Alibaba Model Studio (transporte qwen-omni)", () => {
   });
 });
 
-describe("Qwen-Omni no SiliconFlow (transporte siliconflow-omni)", () => {
-  test("áudio: audio_url com data URL e MIME (sem format)", async () => {
-    const formats: [string, string][] = [
-      ["mp3", "audio/mpeg"],
-      ["wav", "audio/wav"],
-      ["flac", "audio/flac"],
-      ["m4a", "audio/mp4"],
-      ["ogg", "audio/ogg"],
-    ];
-    for (const [ext, mime] of formats) {
-      const content = `sf-audio-${ext}`;
-      const path = file(`sf-voz.${ext}`, content);
-      const attachment = await loadMedia(path, mediaKindsFor(QWEN_OMNI_SF));
-      const parts = buildOpenAIMessages(QWEN_OMNI_SF, [
-        { role: "user", content: "ouça", media: [attachment] },
-      ])[0]!.content as unknown[];
-      expect(parts).toEqual([
-        { type: "text", text: "ouça" },
-        { type: "audio_url", audio_url: { url: `data:${mime};base64,${Buffer.from(content).toString("base64")}` } },
-      ]);
-      expect(JSON.stringify(parts)).not.toContain("format");
-    }
-  });
-
-  test("vídeo: video_url com data URL/MIME e fps DENTRO de video_url; media_resolution ignorado", async () => {
-    const content = "sf-video";
-    const b64 = Buffer.from(content).toString("base64");
-    const path = file("sf-clipe.mp4", content);
-    const attachment = await loadMedia(path, { ...mediaKindsFor(QWEN_OMNI_SF), fps: 0.05, mediaResolution: "max" });
-    expect(attachment).toMatchObject({ kind: "video", mime: "video/mp4", fps: 0.1, mediaResolution: "max" });
-    const parts = buildOpenAIMessages(QWEN_OMNI_SF, [
-      { role: "user", content: "veja", media: [attachment] },
-    ])[0]!.content as any[];
-    expect(parts).toEqual([
-      { type: "text", text: "veja" },
-      { type: "video_url", video_url: { url: `data:video/mp4;base64,${b64}`, fps: 0.1 } },
-    ]);
-    expect(Object.keys(parts[1])).not.toContain("fps");
-    expect(Object.keys(parts[1])).not.toContain("media_resolution");
-    expect(Object.keys(parts[1]!.video_url)).not.toContain("media_resolution");
-
-    // Sem fps/mediaResolution: URL com MIME e sem chaves extras.
-    const plain = await loadMedia(path, mediaKindsFor(QWEN_OMNI_SF));
-    const plainParts = buildOpenAIMessages(QWEN_OMNI_SF, [
-      { role: "user", content: "veja", media: [plain] },
-    ])[0]!.content as unknown[];
-    expect(plainParts[1]).toEqual({ type: "video_url", video_url: { url: `data:video/mp4;base64,${b64}` } });
-  });
-
-  test("read_media aceita áudio e vídeo no SiliconFlow Omni e o pedido sai no formato siliconflow-omni", async () => {
-    const audioPath = file("sf-voz.wav", "wav-bytes");
-    const videoPath = file("sf-clipe.mp4", "mp4-bytes");
-    const audioB64 = Buffer.from("wav-bytes").toString("base64");
-    const videoB64 = Buffer.from("mp4-bytes").toString("base64");
-
-    const audio = await runBuiltin("read_media", { path: audioPath }, { config: QWEN_OMNI_SF });
-    expect(audio.isError).toBe(false);
-    expect(audio.media?.[0]).toMatchObject({ kind: "audio", mime: "audio/wav" });
-
-    const video = await runBuiltin("read_media", { path: videoPath, fps: 5, mediaResolution: "max" }, { config: QWEN_OMNI_SF });
-    expect(video.isError).toBe(false);
-    expect(video.media?.[0]).toMatchObject({ kind: "video", mime: "video/mp4", fps: 5, mediaResolution: "max" });
-
-    const parts = buildOpenAIMessages(QWEN_OMNI_SF, [
-      { role: "user", content: "ouça e veja", media: [...audio.media!, ...video.media!] },
-    ])[0]!.content as unknown[];
-    expect(parts).toEqual([
-      { type: "text", text: "ouça e veja" },
-      { type: "audio_url", audio_url: { url: `data:audio/wav;base64,${audioB64}` } },
-      { type: "video_url", video_url: { url: `data:video/mp4;base64,${videoB64}`, fps: 5 } },
-    ]);
-  });
-});
-
-describe("vídeo em Qwen não-Omni no Alibaba Model Studio (transporte qwen-video)", () => {
-  test("vídeo: video_url com data:;base64, fps no topo e media_resolution ignorado; imagem com MIME", async () => {
+describe("vídeo em Qwen não-Omni no Alibaba Model Studio (transporte video)", () => {
+  test("vídeo: video_url com data:;base64, fps no topo; imagem com MIME", async () => {
     const b64 = Buffer.from("video-qwen").toString("base64");
     const path = file("qwen-clipe.mp4", "video-qwen");
-    const attachment = await loadMedia(path, { ...mediaKindsFor(QWEN), fps: 99, mediaResolution: "max" });
-    expect(attachment).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10, mediaResolution: "max" });
+    const attachment = await loadMedia(path, { ...mediaKindsFor(QWEN), fps: 99 });
+    expect(attachment).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10 });
 
     const parts = buildOpenAIMessages(QWEN, [
       { role: "user", content: "veja", media: [imageAttachment(), attachment] },
@@ -606,10 +387,9 @@ describe("vídeo em Qwen não-Omni no Alibaba Model Studio (transporte qwen-vide
       { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
       { type: "video_url", video_url: { url: `data:;base64,${b64}` }, fps: 10 },
     ]);
-    expect(Object.keys(parts[2])).not.toContain("media_resolution");
     expect(Object.keys(parts[2]!.video_url)).not.toContain("fps");
 
-    // Sem fps/mediaResolution: só a URL data:;base64.
+    // Sem fps: só a URL data:;base64.
     const plain = await loadMedia(path, mediaKindsFor(QWEN));
     const plainParts = buildOpenAIMessages(QWEN, [
       { role: "user", content: "veja", media: [plain] },
@@ -617,12 +397,12 @@ describe("vídeo em Qwen não-Omni no Alibaba Model Studio (transporte qwen-vide
     expect(plainParts[1]).toEqual({ type: "video_url", video_url: { url: `data:;base64,${b64}` } });
   });
 
-  test("read_media aceita vídeo no Qwen4-Max e o pedido sai no formato qwen-video", async () => {
+  test("read_media aceita vídeo no Qwen4-Max e o pedido sai no formato video", async () => {
     const videoPath = file("qwen-read.mp4", "video-read");
     const b64 = Buffer.from("video-read").toString("base64");
-    const video = await runBuiltin("read_media", { path: videoPath, fps: 99, mediaResolution: "max" }, { config: QWEN });
+    const video = await runBuiltin("read_media", { path: videoPath, fps: 99 }, { config: QWEN });
     expect(video.isError).toBe(false);
-    expect(video.media?.[0]).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10, mediaResolution: "max" });
+    expect(video.media?.[0]).toMatchObject({ kind: "video", mime: "video/mp4", fps: 10 });
     const parts = buildOpenAIMessages(QWEN, [
       { role: "user", content: "veja", media: video.media! },
     ])[0]!.content as unknown[];
@@ -654,123 +434,22 @@ describe("vídeo em Qwen não-Omni no Alibaba Model Studio (transporte qwen-vide
   });
 });
 
-describe("Qwen3-VL no SiliconFlow (transporte siliconflow-video)", () => {
-  test("vídeo: video_url com data URL/MIME e fps dentro de video_url; media_resolution ignorado", async () => {
-    const b64 = Buffer.from("vl-video").toString("base64");
-    const path = file("vl-clipe.mp4", "vl-video");
-    const attachment = await loadMedia(path, { ...mediaKindsFor(QWEN3VL_SF), fps: 0.05, mediaResolution: "max" });
-    expect(attachment).toMatchObject({ kind: "video", mime: "video/mp4", fps: 0.1, mediaResolution: "max" });
-
-    const parts = buildOpenAIMessages(QWEN3VL_SF, [
-      { role: "user", content: "veja", media: [imageAttachment(), attachment] },
-    ])[0]!.content as any[];
-    expect(parts).toEqual([
-      { type: "text", text: "veja" },
-      { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
-      { type: "video_url", video_url: { url: `data:video/mp4;base64,${b64}`, fps: 0.1 } },
-    ]);
-    expect(Object.keys(parts[2])).not.toContain("fps");
-    expect(Object.keys(parts[2])).not.toContain("media_resolution");
-    expect(Object.keys(parts[2]!.video_url)).not.toContain("media_resolution");
-  });
-
-  test("read_media aceita vídeo no Qwen3-VL e recusa áudio com a mensagem de vídeo permitido", async () => {
-    const videoPath = file("vl-read.mp4", "vl-read");
-    const b64 = Buffer.from("vl-read").toString("base64");
-    const video = await runBuiltin("read_media", { path: videoPath, fps: 5 }, { config: QWEN3VL_SF });
-    expect(video.isError).toBe(false);
-    expect(video.media?.[0]).toMatchObject({ kind: "video", mime: "video/mp4", fps: 5 });
-    const parts = buildOpenAIMessages(QWEN3VL_SF, [
-      { role: "user", content: "veja", media: video.media! },
-    ])[0]!.content as unknown[];
-    expect(parts).toEqual([
-      { type: "text", text: "veja" },
-      { type: "video_url", video_url: { url: `data:video/mp4;base64,${b64}`, fps: 5 } },
-    ]);
-
-    const audioPath = file("vl-voz.mp3", "vl-audio");
-    await expect(loadMedia(audioPath, mediaKindsFor(QWEN3VL_SF))).rejects.toThrow(AUDIO_REFUSAL);
-    await expect(loadMedia(audioPath, mediaKindsFor(QWEN3VL_SF))).rejects.toThrow("envie apenas imagens ou vídeo");
-    const audio = await runBuiltin("read_media", { path: audioPath }, { config: QWEN3VL_SF });
-    expect(audio.isError).toBe(true);
-    expect(audio.result).toContain(AUDIO_REFUSAL);
-  });
-});
-
-describe("Xiaomi MiMo hospedado no Alibaba Model Studio (transporte alibaba-mimo)", () => {
-  test("áudio/vídeo usam o formato do gateway (input_audio com format; video_url sem fps/media_resolution)", () => {
-    const messages: ChatMessage[] = [
-      {
-        role: "user",
-        content: "ouça e veja",
-        media: [imageAttachment(), audioAttachment(), videoAttachment({ fps: 2, mediaResolution: "max" })],
-      },
-    ];
-    const parts = buildOpenAIMessages(MIMO_ALI, messages)[0]!.content as any[];
-    expect(parts).toEqual([
-      { type: "text", text: "ouça e veja" },
-      { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
-      { type: "input_audio", input_audio: { data: "data:;base64,SUQz", format: "mp3" } },
-      { type: "video_url", video_url: { url: "data:;base64,AAAA" } },
-    ]);
-    // fps, media_resolution e o data URL com MIME são do MiMo nativo, não do gateway Alibaba.
-    expect(Object.keys(parts[3])).not.toContain("media_resolution");
-    expect(Object.keys(parts[3])).not.toContain("fps");
-    expect(JSON.stringify(parts[3])).not.toContain("data:video/mp4");
-  });
-
-  test("read_media aceita áudio e vídeo no MiMo do Alibaba e o limite é 7 MB (gateway)", async () => {
-    const audioPath = file("ali-mimo-voz.wav", "mimo-audio");
-    const videoPath = file("ali-mimo-clipe.mp4", "mimo-video");
-    const audio = await runBuiltin("read_media", { path: audioPath }, { config: MIMO_ALI });
-    expect(audio.isError).toBe(false);
-    const video = await runBuiltin("read_media", { path: videoPath, fps: 2, mediaResolution: "max" }, { config: MIMO_ALI });
-    expect(video.isError).toBe(false);
-
-    const parts = buildOpenAIMessages(MIMO_ALI, [
-      { role: "user", content: "ouça e veja", media: [...audio.media!, ...video.media!] },
-    ])[0]!.content as unknown[];
-    expect(parts).toEqual([
-      { type: "text", text: "ouça e veja" },
-      { type: "input_audio", input_audio: { data: "data:;base64,bWltby1hdWRpbw==", format: "wav" } },
-      { type: "video_url", video_url: { url: "data:;base64,bWltby12aWRlbw==" } },
-    ]);
-    expect(maxMediaBytesFor(MIMO_ALI)).toBe(MAX_OMNI_MEDIA_BYTES);
-  });
-});
-
-describe("userContent aceita MediaTransport e mantém o booleano compatível", () => {
+describe("userContent segue o transporte", () => {
   const message: ChatMessage = {
     role: "user",
     content: "nota",
-    media: [audioAttachment(), videoAttachment({ fps: 2, mediaResolution: "max" })],
+    media: [audioAttachment(), videoAttachment({ fps: 2 })],
   };
 
-  test("qwen-omni e siliconflow-omni seguem os formatos de cada gateway", () => {
-    expect(userContent(message, "qwen-omni")).toEqual([
+  test("omni manda tudo; image troca áudio e vídeo por notas", () => {
+    expect(userContent(message, "omni")).toEqual([
       { type: "text", text: "nota" },
       { type: "input_audio", input_audio: { data: "data:;base64,SUQz", format: "mp3" } },
       { type: "video_url", video_url: { url: "data:;base64,AAAA" }, fps: 2 },
     ]);
-    expect(userContent(message, "siliconflow-omni")).toEqual([
-      { type: "text", text: "nota" },
-      { type: "audio_url", audio_url: { url: "data:audio/mpeg;base64,SUQz" } },
-      { type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA", fps: 2 } },
-    ]);
-  });
-
-  test("booleanos antigos: true = MiMo; false = somente texto com notas", () => {
-    expect(userContent(message, true)).toEqual(userContent(message, "mimo"));
-    expect(userContent(message, true)).toEqual([
-      { type: "text", text: "nota" },
-      { type: "input_audio", input_audio: { data: "data:audio/mpeg;base64,SUQz" } },
-      { type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA" }, fps: 2, media_resolution: "max" },
-    ]);
-    const none = userContent(message, false);
+    const none = userContent(message, "image");
     expect(typeof none).toBe("string");
-    expect(none).toContain("nota");
     expect(none).toContain("não reenviada");
-    expect(userContent(message, "none")).toBe(none);
   });
 });
 
@@ -828,7 +507,7 @@ describe("áudio e vídeo fora dos modelos que os aceitam", () => {
     // Só áudio/vídeo no histórico: vira texto puro, sem partes multimídia.
     const onlyAudio = userContent(
       { role: "user", content: "ouça", media: [audioAttachment(), videoAttachment()] },
-      false
+      "image"
     );
     expect(typeof onlyAudio).toBe("string");
     expect(onlyAudio).toContain("ouça");
@@ -839,77 +518,26 @@ describe("áudio e vídeo fora dos modelos que os aceitam", () => {
   test("mídia recusada pelo provedor vira nota própria, e arquivo já podado vira nota de reenvio", () => {
     const rejected: MediaAttachment = { kind: "audio", path: "/tmp/gravacao.mp3", mime: "audio/mpeg", rejected: true };
     const { data: _data, ...saved } = videoAttachment();
-    const content = userContent({ role: "user", content: "nota", media: [rejected, saved] }, false) as string;
+    const content = userContent({ role: "user", content: "nota", media: [rejected, saved] }, "image") as string;
     expect(content).toContain(
       "O provedor recusou esta mídia e o modelo não recebeu o conteúdo dela: /tmp/gravacao.mp3"
     );
     expect(content).toContain("Mídia lida antes e não reenviada: /tmp/clipe.mp4");
   });
-
-  test("um modelo MiMo num gateway não-Alibaba não recebe áudio/vídeo (o endpoint decide)", () => {
-    const gateway: AppConfig = { baseURL: SF_HOST, apiKey: "k-sf", model: "mimo-v2.6-pro", reasoning: "high" };
-    expect(mediaKindsFor(gateway)).toEqual({ allowAudio: false, allowVideo: false, allowDocument: false });
-    const content = buildOpenAIMessages(gateway, [{ role: "user", content: "ouça", media: [audioAttachment()] }])[0]!
-      .content;
-    expect(typeof content).toBe("string");
-    expect(content).toContain("não reenviada");
-    expect(JSON.stringify(content)).not.toContain("input_audio");
-  });
-
-  test("Qwen-Omni em endpoint de terceiros usa o transporte qwen-omni; Qwen de texto no Alibaba só aceita vídeo", () => {
-    const otherOmni: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "qwen3.5-omni", reasoning: "high" };
-    expect(mediaTransportFor(otherOmni)).toBe("qwen-omni");
-    expect(mediaKindsFor(otherOmni)).toEqual({ allowAudio: true, allowVideo: true, allowDocument: false });
-    const parts = buildOpenAIMessages(otherOmni, [
-      { role: "user", content: "ouça", media: [audioAttachment()] },
-    ])[0]!.content as any[];
-    expect(parts[1]).toEqual({ type: "input_audio", input_audio: { data: "data:;base64,SUQz", format: "mp3" } });
-
-    expect(mediaKindsFor(QWEN)).toEqual({ allowAudio: false, allowVideo: true, allowDocument: false });
-    expect(mediaKindsFor(SILICONFLOW_QWEN)).toEqual({ allowAudio: false, allowVideo: false, allowDocument: false });
-    expect(mediaKindsFor({ baseURL: QWEN.baseURL, model: "qwen3-omni", reasoning: "high" })).toEqual({
-      allowAudio: true,
-      allowVideo: true,
-      allowDocument: false,
-    });
-    expect(mediaKindsFor({ baseURL: QWEN.baseURL, model: "Qwen/Qwen3.8-Max", reasoning: "high" })).toEqual({
-      allowAudio: false,
-      allowVideo: true,
-      allowDocument: false,
-    });
-  });
 });
 
-describe("limite de 7 MB por arquivo no Qwen-Omni", () => {
-  test("loadMedia respeita maxBytes; o limite de 37 MB continua para MiMo", async () => {
-    const over = file("sete-mb-mais-um.mp3", Buffer.alloc(MAX_OMNI_MEDIA_BYTES + 1));
-    await expect(
-      loadMedia(over, { ...mediaKindsFor(QWEN_OMNI_ALI), maxBytes: MAX_OMNI_MEDIA_BYTES })
-    ).rejects.toThrow("o limite é 7000000");
-    await expect(
-      loadMedia(over, { ...mediaKindsFor(QWEN_OMNI_SF), maxBytes: MAX_OMNI_MEDIA_BYTES })
-    ).rejects.toThrow("o limite é 7000000");
-    const accepted = await loadMedia(over, { ...mediaKindsFor(MIMO), maxBytes: MAX_MEDIA_BYTES });
-    expect(accepted).toMatchObject({ kind: "audio", mime: "audio/mpeg" });
-    const exact = await loadMedia(file("sete-mb.mp3", Buffer.alloc(MAX_OMNI_MEDIA_BYTES)), {
-      ...mediaKindsFor(QWEN_OMNI_ALI),
-      maxBytes: MAX_OMNI_MEDIA_BYTES,
-    });
-    expect(exact).toMatchObject({ kind: "audio", mime: "audio/mpeg" });
-  });
-
-  test("read_media usa o limite do config: Qwen-Omni recusa >7 MB; MiMo aceita >7 MB", async () => {
-    const over = file("limite-omni.mp3", Buffer.alloc(MAX_OMNI_MEDIA_BYTES + 1));
-    for (const config of [QWEN_OMNI_ALI, QWEN_OMNI_SF]) {
-      const res = await runBuiltin("read_media", { path: over }, { config });
+describe("limite de 7 MB por arquivo", () => {
+  test("read_media recusa acima de 7 MB em qualquer modelo e aceita exatamente 7 MB", async () => {
+    const over = file("grande.png", Buffer.alloc(MAX_MEDIA_BYTES + 1));
+    for (const f of ALL_CONFIGS) {
+      const res = await runBuiltin("read_media", { path: over }, { config: f.config });
       expect(res.isError).toBe(true);
-      expect(res.media).toBeUndefined();
       expect(res.result).toContain("o arquivo tem 7000001 bytes; o limite é 7000000");
     }
-    const mimo = await runBuiltin("read_media", { path: over }, { config: MIMO });
-    expect(mimo.isError).toBe(false);
-    expect(mimo.media?.[0]).toMatchObject({ kind: "audio", mime: "audio/mpeg" });
+    const exact = await loadMedia(file("sete-mb.mp3", Buffer.alloc(MAX_MEDIA_BYTES)), mediaKindsFor(QWEN_OMNI_ALI));
+    expect(exact).toMatchObject({ kind: "audio", mime: "audio/mpeg" });
   }, 30_000);
+
 
   test("anexo acima de 7 MB na sessão Qwen-Omni não gasta turno", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "sf-chineses-limite-"));
@@ -923,7 +551,7 @@ describe("limite de 7 MB por arquivo no Qwen-Omni", () => {
       },
     });
     try {
-      const data = Buffer.alloc(MAX_OMNI_MEDIA_BYTES + 1).toString("base64");
+      const data = Buffer.alloc(MAX_MEDIA_BYTES + 1).toString("base64");
       await session.send("ouça", [{ name: "grande.mp3", data }]);
       expect(called).toBe(0);
       const state = session.getState();
@@ -942,21 +570,19 @@ describe("PDF é recusado em todas as famílias", () => {
     for (const f of ALL_CONFIGS) expect(mediaKindsFor(f.config).allowDocument).toBe(false);
   });
 
-  test("loadMedia recusa PDF com mensagem clara (inclusive com allowAudio/allowVideo do MiMo/Omni)", async () => {
+  test("loadMedia recusa PDF com mensagem clara (inclusive com allowAudio/allowVideo)", async () => {
     const path = pdfFile();
     for (const opts of [
       { allowAudio: false, allowVideo: false, allowDocument: false },
       { allowAudio: true, allowVideo: true, allowDocument: false },
       { allowAudio: false, allowVideo: false },
-      mediaKindsFor(MIMO),
       mediaKindsFor(QWEN_OMNI_ALI),
-      mediaKindsFor(QWEN_OMNI_SF),
     ]) {
       await expect(loadMedia(path, opts)).rejects.toThrow(PDF_REFUSAL);
     }
   });
 
-  test("read_media recusa PDF nas quatro famílias, gateways e Qwen-Omni", async () => {
+  test("read_media recusa PDF em todos os modelos", async () => {
     const path = pdfFile();
     for (const f of ALL_CONFIGS) {
       const res = await runBuiltin("read_media", { path }, { config: f.config });
@@ -1025,7 +651,7 @@ describe("mídia na sessão", () => {
         }
       }
     }
-    // Nos modelos só-vídeo (Qwen de texto no Alibaba e Qwen3-VL no SiliconFlow), só o áudio é recusado.
+    // Nos modelos só-vídeo , só o áudio é recusado.
     for (const f of VIDEO_ONLY_CAPABLE) {
       for (const upload of [audio]) {
         const cwd = mkdtempSync(join(tmpdir(), "sf-chineses-audio-"));
@@ -1194,16 +820,6 @@ describe("samplingMessagesToChat: imagem vira mídia e áudio vira aviso ou míd
       { type: "text", text: "ouça" },
       { type: "input_audio", input_audio: { data: "data:;base64,TVAz", format: "mp3" } },
     ]);
-    // SiliconFlow (siliconflow-omni).
-    expect(buildOpenAIMessages(QWEN_OMNI_SF, chat)[0]!.content).toEqual([
-      { type: "text", text: "ouça" },
-      { type: "audio_url", audio_url: { url: "data:audio/mpeg;base64,TVAz" } },
-    ]);
-    // MiMo (data URL sem format).
-    expect(buildOpenAIMessages(MIMO, chat)[0]!.content).toEqual([
-      { type: "text", text: "ouça" },
-      { type: "input_audio", input_audio: { data: "data:audio/mpeg;base64,TVAz" } },
-    ]);
     // Qwen de texto (sem omni): a mídia vira nota de reenvio.
     const qwenText = buildOpenAIMessages(QWEN, chat)[0]!.content;
     expect(typeof qwenText).toBe("string");
@@ -1220,7 +836,7 @@ describe("samplingMessagesToChat: imagem vira mídia e áudio vira aviso ou míd
     expect(chat[0]!.content).toContain('{"type":"resource","uri":"file:///x"}');
   });
 
-  test("imagem do pedido de sampling continua image_url nas quatro famílias", () => {
+  test("imagem do pedido de sampling continua image_url em todas as famílias", () => {
     const chat = samplingMessagesToChat([
       {
         role: "user",

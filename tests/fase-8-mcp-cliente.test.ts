@@ -370,7 +370,7 @@ describe("Fase 8 — cliente MCP: elicitation, sampling, completion e logging", 
 
         const request = provider.requests[0]!;
         expect(request.model).toBe("meu-modelo");
-        expect(request.json.max_tokens).toBe(32768);
+        expect(request.json.max_completion_tokens).toBe(32768);
         const system = request.messages[0] as { role: string; content: string };
         expect(system.role).toBe("system");
         expect(system.content).toBe("seja breve");

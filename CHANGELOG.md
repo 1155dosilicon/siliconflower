@@ -6,7 +6,20 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **Só Alibaba Cloud (mudança incompatível)**: são suportados Qwen Cloud, Token Plan e API do Model Studio (`aliyuncs.com`); SiliconFlow, Xiaomi MiMo e as APIs próprias da DeepSeek e da Zhipu ficam na 0.22.x (`src/reasoning.ts`, `src/llm.ts`, `src/services/media.ts`).
+- **`siliconflower config` em listas**: endereço e modelo são escolhidos numa lista, e só entram endereços `aliyuncs.com` (`src/wizard.ts`).
+- **`/model` mostra os modelos testados**: avisa quando o modelo está fora da lista e recusa os de voz, imagem e vídeo, que não conversam (`src/providers/catalog.ts`).
+- **Anexos de até 7 MB em todos os modelos**: era 37 MB nos que só recebem imagem, acima do limite da Alibaba (`src/services/media.ts`).
+
+### Adicionado
+- **Modelo `auto`**: agora funciona com ferramentas (ele recusa `tool_choice`) e recebe raciocínio, imagem e vídeo (`src/llm.ts`, `src/reasoning.ts`).
+- **Vídeo no `glm-5.4`** (`src/reasoning.ts`).
+
 ### Corrigido
+- **`deepseek-v4-flash-0731` não recebe mais imagem**: ele a ignora sem dar erro e inventa a resposta (`src/reasoning.ts`).
+- **Limite de saída do Qwen3.6**: era 65536 e o modelo aceita 131072 (`src/providers/catalog.ts`).
+- **Endereço da Alibaba que não existe**: "Workspace endpoint is invalid" agora vem com a explicação (`src/llm.ts`, `src/doctor.ts`).
 - **Sem internet ou servidor fora do ar**: o pedido desistia na primeira falha com "Connection error."; agora tenta de novo até 3 vezes e diz o motivo (`src/llm.ts`, `src/providers/errors.ts`).
 - **Falta de saldo não é repetida**: a resposta sai na hora e manda conferir os créditos (`src/providers/errors.ts`).
 - **Erros do provedor em português**: chave inválida, modelo inexistente, limite de uso, queda da conexão e páginas HTML de erro, que apareciam cruas (`src/llm.ts`).

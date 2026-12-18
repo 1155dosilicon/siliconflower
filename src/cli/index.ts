@@ -240,7 +240,7 @@ export async function startCli(
         history,
         initialText: draft,
         styler: s,
-        getStatusBar: () => formatStatusBar(session.getState(), session.config.baseURL, s),
+        getStatusBar: () => formatStatusBar(session.getState(), s),
         redrawHeader: redrawHeaderOnResize,
         onCycleMode: () => session.cycleMode(),
         onCycleReasoning: () => session.cycleReasoning(),

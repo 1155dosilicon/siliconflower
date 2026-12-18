@@ -121,9 +121,9 @@ describe("files attached in the interface", () => {
     expect(turns).toBe(0);
     expect(session.getState().messages.length).toBe(0);
     expect(session.getState().error).toContain("planilha.xlsx");
-    // Audio and video only on Xiaomi MiMo.
+    // Audio only on Qwen-Omni.
     await session.send("ouça", [{ name: "voz.mp3", data: PNG }]);
-    expect(session.getState().error).toContain("MiMo");
+    expect(session.getState().error).toContain("Qwen-Omni");
     await session.send("muitos", Array.from({ length: 5 }, (_, i) => ({ name: `${i}.png`, data: PNG })));
     expect(session.getState().error).toContain("no máximo 4");
     expect(turns).toBe(0);

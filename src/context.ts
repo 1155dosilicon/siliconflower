@@ -4,7 +4,6 @@ import { ensureDir, getGlobalDataDir } from "./fs-util.js";
 import type { ChatMessage, TodoItem } from "./types.js";
 import { log } from "./logger.js";
 import { isToolMediaMessage } from "./services/media.js";
-import { isDeepSeekWideWindow } from "./reasoning.js";
 import { contextWindowFor } from "./providers/catalog.js";
 
 function outputDir(): string {
@@ -54,14 +53,6 @@ const WIDE_CHAR_START = 0x250;
 export const CONTEXT_TOKEN_BUDGET = 90_000;
 export const MIN_CONTEXT_TOKENS = 8_000;
 export const MAX_CONTEXT_TOKENS = 2_000_000;
-/**
- * Default history budget for the 1M-window models (DeepSeek V4, MiMo V2.6, Qwen4/3.8/3.7/3.6/3.5,
- * GLM-5.4/5.3/5.2): 80% of the window leaves room for the output cap and cache prefixes. A 90K
- * request would make the history compact itself constantly, and every compaction changes the
- * prompt prefix the provider cache hits on. An older model (a gateway's `deepseek-chat`/`r1`,
- * GLM-4.6/4.7...) keeps the general 90K default: assuming 1M for it would end in a refused request.
- */
-export const DEEPSEEK_CONTEXT_TOKEN_BUDGET = 800_000;
 /** Room kept for the conversation even when many MCP tools fill most of the context budget. */
 export const MIN_HISTORY_TOKENS = 20_000;
 
@@ -86,12 +77,11 @@ export function needsSemanticCompaction(messages: ChatMessage[], historyBudget: 
 }
 
 /**
- * Default budget when `contextTokens` is absent: 80% of the model's catalog window, so a
- * 1M Qwen4/GLM-5.4/MiMo/DeepSeek V4 no longer compacts at the old fixed 90K. Unknown models
- * (and the older DeepSeek models hosted on gateways, whose window is not the V4 one) keep 90K.
+ * Default budget when `contextTokens` is absent: 80% of the model's catalog window, which leaves
+ * room for the output. A fixed 90K would make a 1M model compact itself constantly, and every
+ * compaction changes the prompt prefix the provider cache hits on. Unknown models keep 90K.
  */
 export function defaultContextBudget(model = ""): number {
-  if (isDeepSeekWideWindow(model)) return DEEPSEEK_CONTEXT_TOKEN_BUDGET;
   const window = contextWindowFor(model);
   if (window) return Math.min(MAX_CONTEXT_TOKENS, Math.max(MIN_CONTEXT_TOKENS, Math.floor(window * 0.8)));
   return CONTEXT_TOKEN_BUDGET;
@@ -207,10 +197,8 @@ const MAX_SHRUNK_ITEMS = 20;
 const MAX_SHRUNK_DEPTH = 3;
 
 export interface CompressOptions {
-  /** Extra protection for the assistant message that precedes tool results (MiMo). */
-  keepToolCallReasoning?: boolean;
-  /** DeepSeek/MiMo/Qwen/GLM: every assistant message keeps its reasoning, tool call or not. */
-  keepAssistantReasoning?: boolean;
+  /** Every assistant message keeps its whole reasoning (the model needs it back). */
+  keepReasoning?: boolean;
   /** Current plan (`todowrite`): it is the one thing the model cannot rebuild from the files. */
   plan?: TodoItem[];
 }
@@ -384,9 +372,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   if (estimateMessagesTokens(messages) <= maxTokens) {
     return messages;
   }
-  const keepsReasoning = (message: ChatMessage) => Boolean(opts.keepToolCallReasoning && message.toolCalls?.length);
-  // DeepSeek accepts a new request only if every assistant message still carries its reasoning.
-  const keepsEveryReasoning = (message: ChatMessage) => Boolean(opts.keepAssistantReasoning && message.role === "assistant");
+  const keepsReasoning = (message: ChatMessage) => Boolean(opts.keepReasoning && message.role === "assistant");
 
   // Preserve message ordering/protocol while progressively reducing oversized content.
   const KEEP_RECENT = 20;
@@ -408,7 +394,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
       return {
         ...msg,
         content: msg.content.slice(0, 1000) + `\n... [Resposta antiga reduzida]`,
-        reasoning: keepsReasoning(msg) || keepsEveryReasoning(msg) ? msg.reasoning : undefined,
+        reasoning: keepsReasoning(msg) ? msg.reasoning : undefined,
       };
     }
     return msg;
@@ -422,7 +408,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // stays complete and unmodified — shortening it would break both the preserved thinking and
   // the cached prefix).
   for (const message of result) {
-    message.reasoning = (keepsEveryReasoning(message) || keepsReasoning(message)) && message.reasoning !== undefined
+    message.reasoning = keepsReasoning(message) && message.reasoning !== undefined
       ? message.reasoning
       : undefined;
   }

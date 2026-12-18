@@ -100,18 +100,18 @@ Exemplo completo do `config.json`:
 
 ```json
 {
-  "baseURL": "https://api.siliconflow.cn/v1",
+  "baseURL": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   "apiKey": "sk-...",
-  "model": "deepseek-ai/DeepSeek-V4-Pro",
+  "model": "qwen4-max",
   "modelProfiles": {
-    "main": "deepseek-ai/DeepSeek-V4-Pro",
-    "subagent": "deepseek-ai/DeepSeek-V4-Flash",
-    "compaction": "deepseek-ai/DeepSeek-V4-Flash"
+    "main": "qwen4-max",
+    "subagent": "qwen3.8-flash",
+    "compaction": "qwen3.8-flash"
   },
   "reasoning": "high",
   "mode": "programação",
   "system": "prompt personalizado (opcional)",
-  "contextTokens": 90000,
+  "contextTokens": 800000,
   "askAfterSteps": 150,
   "askAfterTokens": 8000000,
   "askAfterMinutes": 60,
@@ -138,7 +138,7 @@ Exemplo completo do `config.json`:
     "deny": ["command:rm -rf *", "delete_path"]
   },
   "prices": {
-    "deepseek-ai/DeepSeek-V4-Pro": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" }
+    "qwen4-max": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" }
   }
 }
 ```
@@ -151,27 +151,33 @@ Exemplo completo do `config.json`:
 
 ### Contexto
 
-`contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. Quando ausente, o padrão segue o catálogo de modelos: 80% da janela documentada (DeepSeek V4, MiMo V2.6, Qwen4/3.8/3.7/3.6/3.5 e GLM-5.4/5.3/5.2 têm 1M → 800 mil; Qwen3.5-Omni 262K → ~209 mil; GLM-4.6/4.7 200K → 160 mil; Qwen3/3-max 128K → ~104 mil; Qwen3-Omni 64K → 52 mil) e 90 mil para modelos desconhecidos. Um valor explícito no `config.json` sempre vence.
+`contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. Quando ausente, o padrão segue o catálogo de modelos: 80% da janela documentada (800 mil em todos os modelos da lista testada, que têm 1M, menos o `auto`, com ~104 mil por não dizer qual modelo escolheu) e 90 mil para modelos desconhecidos. Um valor explícito no `config.json` sempre vence.
 
 - Ao atingir ~80% do orçamento efetivo (histórico, descontados prompt e ferramentas), o agente pede ao próprio modelo um resumo estruturado do começo da conversa (objetivo, decisões, arquivos modificados, testes, pendências) e mantém os turnos recentes. Se o provedor falhar nessa hora, a compactação determinística (`compressHistory`) assume. `/compact` força a compactação na hora.
 - Os resultados que o modelo ainda não viu são os últimos a encolher: antes de cortá-los, turnos antigos inteiros são descartados para abrir espaço; se ainda não couberem, cada um mostra o começo e diz como ler o resto. O pedido atual e o par `tool_calls`→`tool` do passo nunca são descartados no meio.
-- O raciocínio preservado (DeepSeek, MiMo, Qwen e GLM) nunca é encurtado. Só no último recurso, se uma única mensagem (com o raciocínio dela) já passar do orçamento, esse raciocínio é descartado; o mesmo vale no fallback determinístico de `/compact`.
+- O raciocínio preservado (Qwen, DeepSeek e GLM) nunca é encurtado. Só no último recurso, se uma única mensagem (com o raciocínio dela) já passar do orçamento, esse raciocínio é descartado; o mesmo vale no fallback determinístico de `/compact`.
 - O plano aberto (`todowrite`) entra na nota de compactação, então continua valendo depois de um histórico descartado.
 - Se o provedor recusar o pedido por tamanho, o histórico é cortado pela metade e o pedido repetido, até três vezes; `429` e `5xx` são repetidos com espera exponencial, respeitando o `Retry-After`.
 
 ### Provedores, catálogo e perfis
 
-- **Endpoint OpenAI-compatible**: é o único protocolo; a chave vai em `Authorization: Bearer`. Use o endereço `/v1` (ou `/compatible-mode/v1`) do provedor chinês: SiliconFlow (`https://api.siliconflow.cn/v1`), Alibaba Model Studio (`https://dashscope.aliyuncs.com/compatible-mode/v1`), Zhipu/Z.AI (`https://open.bigmodel.cn/api/paas/v4` ou `https://api.z.ai/api/paas/v4`), Xiaomi MiMo (`https://api.xiaomimimo.com/v1`) e DeepSeek (`https://api.deepseek.com/v1`). Gateways que oferecem modelos chineses pelo mesmo protocolo também funcionam. O antigo campo `provider` e o `SILICONFLOWER_PROVIDER` não são mais necessários: valores de Anthropic Messages, Google Gemini e OpenAI Responses são descartados.
-- **Catálogo de modelos**: janela de contexto e limite de saída vêm de `src/providers/catalog.ts` (DeepSeek V4, MiMo V2.6, Qwen4, Qwen3.8/3.7/3.6/3.5, Qwen3.5-Omni, Qwen3-Omni, Qwen3/genérico, GLM-5.4/5.3/5.2 e GLM genérico/4.6/4.7). O limite de saída é o teto catalogado (DeepSeek V4 393216; qwen4-max 262144 com thinking ligado e 131072 com thinking desligado; MiMo, Qwen3.8/3.7 e GLM 131072; Qwen3.6/3.5 e Qwen3.5-Omni 65536; Qwen3/3-max e fora do catálogo 32768; Qwen3-Omni 16384). Se o provedor recusar o valor, a requisição é repetida com 16384.
-- **Famílias chinesas**: reconhecidas pelo nome do modelo (funciona em gateway) e, num nome genérico, pelo host do endpoint (DeepSeek, MiMo e Zhipu oficiais; no Alibaba Model Studio, que hospeda várias famílias e aliases como `auto`, só o nome decide). Cada uma recebe o parâmetro que o endpoint aceita:
-  - **DeepSeek** (`deepseek`): `thinking: { type }` na API oficial (ou `enable_thinking` em SiliconFlow/Alibaba; no Alibaba os dois estilos são aceitos); `reasoning_effort` mapeado (low/high/max; `medium` → `high`, `ultra` → `max`); `reasoning_content` de volta em todas as mensagens `assistant` (vazio quando descartado), janela de 1M e saída de 393216 nos modelos V4/Flash. `deepseek-r1` é thinking-only.
-  - **Xiaomi MiMo** (`mimo`): `thinking: { type }` na API oficial (ou `enable_thinking` no Alibaba e no SiliconFlow), `none`/`high`, `reasoning_content` de volta em todo `assistant` (a doc recomenda manter o histórico), `max_completion_tokens` como limite de saída; aceita áudio e vídeo na API oficial e no Alibaba (neste, no formato de mídia do gateway).
-  - **Qwen** (`qwen`): `enable_thinking` em Alibaba/SiliconFlow; `preserve_thinking: true` no Alibaba Model Studio nos modelos que o suportam (Qwen4/3.8/3.7/3.6); `reasoning_effort` mapeado (low/medium/high; `max` em qwen4/qwen3.8; em qwen3.7/3.6/3.5 `max`/`ultra` → `xhigh`; `ultra` → `max` em qwen4/qwen3.8) — não enviado no SiliconFlow; `reasoning_content` integral de cada `assistant` volta no histórico. `qwen3.8-2.4t` e `qwen3.7-max-preview`/`2026-05-17` são thinking-only e não recebem `disabled`. O Qwen-Omni aceita áudio e vídeo; os Qwen de texto/VL aceitam vídeo no Alibaba (Qwen4/3.8/3.7/3.6/3.5 e Qwen3-VL) e o Qwen3-VL aceita vídeo no SiliconFlow; Qwen3.5-Omni não tem deep thinking e Qwen3-Omni-Flash só usa `enable_thinking`.
-  - **GLM** (`glm`): `thinking: { type, clear_thinking: false }` na Zhipu/Z.AI (ou `enable_thinking` + `clear_thinking: false` em Alibaba, aceito em GLM-5.4/5.3/5.2; no SiliconFlow só `enable_thinking`); `reasoning_effort` mapeado (medium → high, ultra → max) só a partir do GLM-5.2 na Zhipu, nos GLM-5.x do Alibaba (glm-5.1: max/ultra → xhigh) e no GLM-5.2 do SiliconFlow; o `reasoning_content` integral volta em cada `assistant` para o pensamento preservado e o cache de prefixo. Só GLM-5.4/5.3/5.3-Flash são thinking-only; **GLM-4.7 pode desligar** o pensamento (turn-level thinking), e GLM-4.6/4.7/5/5.1 não recebem `reasoning_effort`.
-  - **Cache completo**: cada passo reenvia o histórico inteiro (system, ferramentas, mensagens e o `reasoning_content` integral). A compactação só descarta turnos antigos inteiros; nunca encurta o raciocínio preservado dessas famílias, porque alterar o prefixo derrubaria o cache do provedor. Se um gateway recusar `reasoning_content`, `preserve_thinking`/`clear_thinking`, `thinking`/`enable_thinking`, `reasoning_effort` ou `max_tokens`/`max_completion_tokens`, o pedido é repetido sem aquele campo (ou com o outro nome) e o ajuste vale até o fim do turno. No Alibaba Model Studio o limite de saída vai em `max_completion_tokens` por padrão (é o único nome que sempre conta raciocínio + resposta); se o provedor recusar, o pedido é repetido com `max_tokens`.
-  - **Seletor de Pensamento**: níveis que o modelo não distingue não aparecem. MiMo oferece `none`/`high`; GLM-4.7, Qwen no SiliconFlow e modelos sem `reasoning_effort` oferecem `none`/`high`; thinking-only não oferecem `none`; qwen3.5-omni só tem `none`. A barra de status mostra `on (forçado)` quando um modelo thinking-only está com `reasoning` `none`.
+- **Só Alibaba Cloud**: o `baseURL` é um endereço `https` de `aliyuncs.com` terminado em `/compatible-mode/v1`, e a chave vai em `Authorization: Bearer`. O `siliconflower config` oferece os mais comuns e só aceita endereços da Alibaba:
+  - Token Plan: `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`
+  - API do Model Studio, internacional: `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`
+  - API do Model Studio, China: `https://dashscope.aliyuncs.com/compatible-mode/v1`
+  - outra região ou workspace: copie o endereço do painel. "Workspace endpoint is invalid" quer dizer que esse endereço não existe.
+- **Outros provedores não são suportados** desde a 0.23.0 (SiliconFlow, Xiaomi MiMo e as APIs próprias da DeepSeek e da Zhipu/Z.AI). Um `config.json` antigo não é bloqueado nem alterado, mas o pedido sai no formato da Alibaba e pode ser recusado. Para usá-los, fique na 0.22.x.
+- **Modelos testados**: `qwen4-max`, `qwen4-35b-a3b`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.6-flash`, `deepseek-v4.1-flash` (e `-1214`, `-1017`), `deepseek-v4-pro` (e `-0813`), `deepseek-v4-flash-0731`, `glm-5.4`, `glm-5.3`, `glm-5.2` e `auto` (a Alibaba escolhe o modelo).
+- **Modelo fora da lista**: funciona com um aviso; os limites são estimados pelo nome.
+- **Modelos de voz, imagem e vídeo** (`qwen-audio-*`, `qwen-image-*`, `wan*`, `happywan`, `happyhorse-*`) e o `decision-model` não conversam, então não servem como modelo do agente: o `/model` e o `config` recusam. Para gerar mídia, conecte uma ferramenta externa (MCP).
+- **Limite de saída** (`src/providers/catalog.ts`): DeepSeek V4 393216; `qwen4-*` 262144 com raciocínio e 131072 sem; Qwen3.8/3.7/3.6 e GLM 131072; `auto` e modelos desconhecidos 32768. Se o modelo recusar o valor, o pedido é repetido com 16384.
+- **Raciocínio** (`/reasoning`): um nível que o modelo não tem vira o mais próximo.
+  - `none` desliga o raciocínio, menos no `glm-5.4` e no `glm-5.3`, que sempre pensam e não oferecem `none`.
+  - `max` e `ultra` viram `xhigh` em Qwen3.7/3.6; nos outros, `ultra` vira `max`.
+  - Em DeepSeek e GLM, `medium` vira `high`.
+- **Cache**: cada passo reenvia o histórico inteiro com o raciocínio integral, e a compactação descarta turnos antigos inteiros em vez de encurtá-lo, para o cache da Alibaba continuar valendo.
 - **Perfis (`modelProfiles`)**: `main`, `subagent` e `compaction`; os dois últimos herdam `main`, que herda `model`. O resumo de compactação e os subagentes usam o modelo do perfil, então dá para usar um modelo barato para resumir/explorar sem trocar o principal.
-- **`/model`**: sem argumento mostra o modelo atual, os perfis resolvidos e os ids do catálogo; com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
+- **`/model`**: sem argumento mostra o modelo atual, os perfis resolvidos e os modelos testados; com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
 
 ### Permissões e hooks bloqueantes
 
@@ -215,7 +221,7 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 ```json
 {
   "prices": {
-    "deepseek-ai/DeepSeek-V4-Pro": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" },
+    "qwen4-max": { "input": 0.27, "output": 1.1, "cacheHit": 0.07, "currency": "USD" },
     "qwen3.8-max": { "input": 1.5, "output": 4.5, "cacheHit": 0.3 }
   }
 }
@@ -249,27 +255,16 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 
 ### Mídia e anexos
 
-`read_media`, `-a/--attach` e `attachments` do `ask` (servidor MCP) aceitam imagem, áudio e vídeo (até 37 MB por arquivo e 4 anexos por pedido; nos caminhos multimídia de gateway — Qwen-Omni, vídeo dos Qwen e MiMo no Alibaba, Qwen3-VL no SiliconFlow — até 7 MB por arquivo, porque o limite de Base64 do provedor é 10 MB), conforme o que o provedor configurado aceita:
+`read_media`, `-a/--attach` e `attachments` do `ask` (servidor MCP) aceitam até 4 arquivos por pedido, de até 7 MB cada (a Alibaba limita o Base64 a 10 MB), conforme o modelo:
 
-- **Imagem** (JPEG, PNG, GIF, WebP, BMP): todos os provedores, menos nos modelos só de texto (`glm-5.2`, `glm-5.3`, `qwen3.7-max` e `deepseek-v4-pro`), que recusam qualquer mídia com uma mensagem sugerindo um modelo com visão.
-- **PDF** (`.pdf`): não há parte comum no protocolo OpenAI-compatible; recusado com mensagem clara.
-- **Áudio e vídeo**: API Xiaomi MiMo (`input_audio` com data URL e sem `format`; `video_url` com `fps` e `media_resolution`), Qwen-Omni e MiMo hospedado no Alibaba. No Alibaba Model Studio o Qwen-Omni e o MiMo usam `input_audio` com `data:;base64,<b64>` e `format` (`mp3`, `wav`, `flac`, `m4a`, `ogg`); o Qwen-Omni manda `video_url` com `fps` na parte (sem `media_resolution`) e o MiMo manda `video_url` com a URL e sem `fps`/`media_resolution`; no SiliconFlow o Qwen3-Omni usa `audio_url` e `video_url` com `fps` dentro de `video_url`.
-- **Vídeo sem áudio**: os Qwen de texto/VL no Alibaba Model Studio (Qwen4, Qwen3.8, Qwen3.7, Qwen3.6, Qwen3.5 e Qwen3-VL) aceitam `video_url` com `data:;base64,<b64>`, `fps` na parte e sem `media_resolution`; no SiliconFlow só o Qwen3-VL aceita vídeo (`video_url` com data URL/MIME e `fps` dentro de `video_url`). Nesses modelos o áudio é recusado com mensagem própria; nos demais provedores, áudio e vídeo são recusados.
+- **Imagem** (JPEG, PNG, GIF, WebP, BMP): todos, menos os modelos só de texto (`glm-5.2`, `glm-5.3`, `qwen3.7-max`, `deepseek-v4-pro` e `deepseek-v4-flash-0731`). Neles, qualquer mídia é recusada com a sugestão de um modelo com visão.
+- **Vídeo** (MP4, MOV, AVI, WMV): `qwen4-*`, `qwen3.8-*`, `qwen3.7-plus`, `qwen3.6-flash`, `glm-5.4` e `auto`.
+- **Áudio** (MP3, WAV, FLAC, M4A, OGG): só nos modelos Qwen-Omni.
+- **PDF**: não é suportado pela API.
 
 Um pedido que o provedor recuse por causa do arquivo (400/413/415/422) passa por `rejectMedia`, que troca o anexo por uma nota e repete o pedido; as conversas salvas guardam só o caminho.
 
-### Provedores
-
-Qualquer endpoint compatível com a chamada OpenAI Chat Completions funciona, com suporte de primeira linha às quatro famílias chinesas:
-
-- **DeepSeek** (`deepseek`): níveis `low` a `ultra` (`medium` → `high`, `ultra` → `max`), `none` desliga o pensamento de verdade, o `reasoning_content` volta em todas as mensagens `assistant` e o limite de saída sobe para 393216 tokens nos modelos V4/Flash.
-- **Xiaomi MiMo** (`mimo`): o raciocínio vira desligado/ligado (`none`/`high`), enviado como `thinking.type` na API oficial ou `enable_thinking` em gateway; o limite de saída vai em `max_completion_tokens`; o `reasoning_content` é preservado em todo `assistant`; aceita áudio e vídeo na API oficial e no Alibaba.
-- **Qwen** (`qwen`): `enable_thinking`, `preserve_thinking` (Alibaba Model Studio, modelos Qwen4/3.8/3.7/3.6) e `reasoning_effort` (fora do SiliconFlow; em qwen3.7/3.6/3.5 `max`/`ultra` → `xhigh`); o `reasoning_content` integral volta no histórico para o pensamento preservado e o cache de prefixo; Qwen-Omni aceita áudio e vídeo, e os Qwen de texto/VL aceitam vídeo no Alibaba (Qwen4/3.8/3.7/3.6/3.5 e Qwen3-VL) e no SiliconFlow (Qwen3-VL).
-- **GLM** (`glm`): `thinking` (Zhipu/Z.AI) ou `enable_thinking` (Alibaba/SiliconFlow) com `clear_thinking: false` onde suportado; `reasoning_effort` (Zhipu a partir do 5.2; GLM-5.x no Alibaba; GLM-5.2 no SiliconFlow) e `reasoning_content` integral no histórico. GLM-4.7 pode desligar o pensamento; só GLM-5.4/5.3/5.3-Flash são thinking-only.
-
-O modelo é reconhecido pelo nome mesmo em gateways chineses (SiliconFlow, Alibaba Model Studio); o endpoint decide a forma do parâmetro de raciocínio, o nome do limite de saída e o formato de mídia, e o host pode ser trocado sem mudar o modelo. No Alibaba Model Studio, aliases genéricos como `auto`/`decision-model` não são tratados como Qwen e não recebem parâmetro de raciocínio.
-
-Como cada provedor é tratado em detalhe: [ARCHITECTURE.md](ARCHITECTURE.md#provedores-e-raciocínio).
+Como cada modelo é tratado em detalhe: [ARCHITECTURE.md](ARCHITECTURE.md#provedores-e-raciocínio).
 
 ---
 
@@ -362,7 +357,7 @@ O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --l
 - **Alias ou função do shell não funciona em `execute_command` (Linux/Unix):** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc`. Use caminhos completos.
 - **Memória de outro projeto, ou nenhuma:** a memória de projeto só existe dentro de uma pasta com `SILICONFLOWER.md`/`AGENTS.md`. Confira com `siliconflower show` (linha `Project`).
 - **Comando em background parou ao fechar:** sair da CLI (ou terminar o `run`) encerra as tarefas em background da sessão. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`).
-- **Resposta ou arquivo cortado:** o limite de saída segue o catálogo (32768 por padrão; 393216 em DeepSeek V4; 262144 no qwen4-max com thinking e 131072 sem thinking; 131072 em MiMo, Qwen3.8/3.7 e GLM; 65536 em Qwen3.6/3.5 e Qwen3.5-Omni; 16384 em Qwen3-Omni; 16384 se o provedor recusar o valor). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com menos pensamento (`reasoning_effort` `low` ou o parâmetro de pensamento desligado quando o modelo permite); se acontecer de novo, baixe o **Pensamento** ou divida o pedido.
+- **Resposta ou arquivo cortado:** o limite de saída segue o catálogo (32768 por padrão; 393216 em DeepSeek V4; 262144 no qwen4 com raciocínio e 131072 sem; 131072 em Qwen3.8/3.7/3.6 e GLM; 16384 se o modelo recusar o valor). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com menos pensamento (`reasoning_effort` `low` ou o parâmetro de pensamento desligado quando o modelo permite); se acontecer de novo, baixe o **Pensamento** ou divida o pedido.
 - **A conexão caiu no meio da resposta (`ECONNRESET`):** o passo é repetido até duas vezes, e a interface mostra "a conexão caiu; repetindo". Nenhuma ferramenta roda em dobro, porque elas só executam depois que a resposta termina.
 - **O agente não para de chamar ferramentas:** não há limite fixo de passos por mensagem, para tarefas longas irem até o fim. A mesma chamada com o mesmo resultado, ou o mesmo erro de uma ferramenta com argumentos diferentes, leva um aviso ao modelo na 3ª vez, uma instrução para mudar de abordagem na 5ª e para a resposta na 8ª (na CLI, pergunta antes); buscas seguidas sem resultado também são avisadas. Além disso, os [limites por resposta](#limites-por-resposta) fazem a interface perguntar se deve continuar. A qualquer momento, `Esc` ou **Parar** encerram a resposta: o que as ferramentas já fizeram fica no histórico.
 - **`siliconflower: command not found`:** abra um novo terminal e confira se `~/.local/bin` está no `PATH`.

@@ -28,7 +28,7 @@ import {
   type ConversationSummary,
   type ToolActivity,
 } from "./services/conversations.js";
-import { isToolMediaMessage, loadMedia, maxMediaBytesFor, mediaKindsFor, pruneMedia, stripMediaData } from "./services/media.js";
+import { isToolMediaMessage, loadMedia, MAX_MEDIA_BYTES, mediaKindsFor, pruneMedia, stripMediaData } from "./services/media.js";
 import { ensureDir, getWorkspaceDataDir } from "./fs-util.js";
 import {
   buildSummaryMessage,
@@ -47,7 +47,7 @@ import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment,
 import { addMoneyCost, computeMoneyCost, resolveModelPrice, type MoneyCost, type TokenTotals } from "./cost.js";
 import { approvalAdvice, hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, validatePermissionRule, type PermissionDecision, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
 import { resolveHooks, runHook, hookBlockReason, type CompactMode, type TurnEndStatus } from "./core/hooks.js";
-import { familyOf, keepsAssistantReasoning, reasoningLabel, reasoningOptions } from "./reasoning.js";
+import { keepsReasoning, reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { findProject, type ProjectInfo } from "./project.js";
 import { resolveProfileModel, type ModelRole } from "./providers/profiles.js";
 import { SnapshotManager, type SnapshotInfo } from "./services/snapshot.js";
@@ -954,13 +954,11 @@ export class AgentSession {
       };
     }
     const target = Math.max(500, Math.floor(budget * 0.5));
-    // The reasoning the current family preserves (Qwen/GLM/DeepSeek every assistant message,
-    // MiMo the tool-call one) is never shortened: the deterministic fallback drops whole turns
-    // instead, exactly like the compaction inside the turn.
+    // The preserved reasoning is never shortened: whole turns are dropped instead, exactly like
+    // the compaction inside the turn.
     const compressed = compressHistory(this.history, target, {
       plan: this.context.todos.get(),
-      keepToolCallReasoning: familyOf(this.config.baseURL, this.state.model) === "mimo",
-      keepAssistantReasoning: keepsAssistantReasoning(this.config.baseURL, this.state.model),
+      keepReasoning: keepsReasoning(this.state.model),
     });
     const tokensAfter = estimateMessagesTokens(compressed);
     if (tokensAfter >= tokensBefore) {
@@ -1263,13 +1261,13 @@ export class AgentSession {
   /** Levels not offered by the current provider are ignored. */
   setReasoning(level: ReasoningLevel): void {
     if (this.state.streaming || this.sending || level === this.state.reasoning) return;
-    if (!reasoningOptions(this.config.baseURL, this.state.model).includes(level)) return;
+    if (!reasoningOptions(this.state.model).includes(level)) return;
     this.patch({ reasoning: level });
-    this.flashStatus(`pensamento: ${reasoningLabel(level, this.config.baseURL, this.state.model)}`);
+    this.flashStatus(`pensamento: ${reasoningLabel(level, this.state.model)}`);
   }
 
   cycleReasoning(): void {
-    const levels = reasoningOptions(this.config.baseURL, this.state.model);
+    const levels = reasoningOptions(this.state.model);
     const idx = levels.indexOf(this.state.reasoning);
     this.setReasoning(levels[(idx + 1) % levels.length]);
   }
@@ -1411,18 +1409,16 @@ export class AgentSession {
     const dir = join(getWorkspaceDataDir(this.cwd), "uploads");
     await ensureDir(dir);
     const media: MediaAttachment[] = [];
-    // Use the live model (`/model` may have switched it): the media transport and the size
-    // limit depend on the endpoint/model actually receiving the turn.
+    // Use the live model (`/model` may have switched it): it decides which media it takes.
     const mediaConfig = this.runtimeConfig();
-    const maxBytes = maxMediaBytesFor(mediaConfig);
     for (const [index, upload] of uploads.entries()) {
       const name = upload.name.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "").slice(-80) || "arquivo";
       const bytes = Buffer.from(upload.data, "base64");
-      if (bytes.length > maxBytes) throw new Error(`${upload.name} tem ${bytes.length} bytes; o limite é ${maxBytes}`);
+      if (bytes.length > MAX_MEDIA_BYTES) throw new Error(`${upload.name} tem ${bytes.length} bytes; o limite é ${MAX_MEDIA_BYTES}`);
       const path = join(dir, `${Date.now().toString(36)}-${index}-${name}`);
       await writeFile(path, bytes);
       try {
-        media.push(await loadMedia(path, { ...mediaKindsFor(mediaConfig), maxBytes }));
+        media.push(await loadMedia(path, mediaKindsFor(mediaConfig)));
       } catch (e) {
         throw new Error(`${upload.name}: ${e instanceof Error ? e.message : String(e)}`);
       }

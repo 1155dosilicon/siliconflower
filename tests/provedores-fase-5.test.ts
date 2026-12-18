@@ -26,8 +26,7 @@ describe("catálogo de modelos chineses e perfis", () => {
     expect(modelSpec("deepseek-ai/DeepSeek-V4-Pro")?.id).toBe("deepseek-v4");
     expect(contextWindowFor("deepseek-v4.1-flash")).toBe(1_000_000);
     expect(maxOutputFor("deepseek-v4.1-flash")).toBe(393_216);
-    expect(contextWindowFor("mimo-v2.6-pro")).toBe(1_000_000);
-    expect(maxOutputFor("mimo-v2.6-flash")).toBe(131_072);
+    expect(maxOutputFor("qwen3.6-flash")).toBe(131_072);
     expect(contextWindowFor("qwen4-max")).toBe(1_000_000);
     expect(maxOutputFor("Qwen/Qwen3.8-Max")).toBe(131_072);
     expect(contextWindowFor("glm-5.4")).toBe(1_000_000);
@@ -37,16 +36,16 @@ describe("catálogo de modelos chineses e perfis", () => {
     expect(contextBudget(undefined, "qwen4-max")).toBe(800_000);
     expect(contextBudget(undefined, "glm-5.4")).toBe(800_000);
     expect(contextBudget(undefined, "modelo-que-nao-existe")).toBe(90_000);
-    expect(outputBudget("https://api.deepseek.com/v1")).toBe(393_216);
-    expect(outputBudget("https://api.siliconflow.cn/v1", "Qwen/Qwen3-Max")).toBe(32_768);
-    expect(outputBudget("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(393_216);
+    expect(outputBudget()).toBe(32_768);
+    expect(outputBudget("Qwen/Qwen3-Max")).toBe(32_768);
+    expect(outputBudget("deepseek-ai/DeepSeek-V4-Pro")).toBe(393_216);
     // An explicit value in config.json always wins.
     expect(contextBudget(50_000, "qwen4-max")).toBe(50_000);
   });
 
   test("normalize keeps modelProfiles and permissions; drops removed provider protocols", () => {
     const norm = normalize({
-      baseURL: "https://api.siliconflow.cn/v1",
+      baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
       apiKey: "k",
       model: "Qwen/Qwen3-Max",
       provider: "openai-chat",
@@ -72,7 +71,7 @@ describe("catálogo de modelos chineses e perfis", () => {
 
   test("/model switches the main model in real time and shows the profiles", async () => {
     const config: AppConfig = {
-      baseURL: "https://api.siliconflow.cn/v1",
+      baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
       apiKey: "k",
       model: "m-base",
       reasoning: "high",
@@ -89,6 +88,11 @@ describe("catálogo de modelos chineses e perfis", () => {
     expect(output.join("")).toContain("qwen4-max");
     expect(output.join("")).toContain("glm-5.4");
     expect(await handleSlashCommand("/model outro-modelo", ctx)).toBe("handled");
+    expect(session.getState().model).toBe("outro-modelo");
+    expect(output.join("")).toContain("não está na lista de modelos testados");
+    // A model that does not chat is refused, and the current one stays.
+    expect(await handleSlashCommand("/model wan3.0-video", ctx)).toBe("handled");
+    expect(output.join("")).toContain("não conversa");
     expect(session.getState().model).toBe("outro-modelo");
     // A model switched by /model also feeds the roles without an explicit profile.
     expect(session.modelFor("compaction")).toBe("outro-modelo");

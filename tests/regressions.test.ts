@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { hasRootProcess, runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
-import { buildOpenAIMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
+import { buildOpenAIMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
@@ -170,7 +170,7 @@ describe("a response cut off at the output limit", () => {
 
   test("a model with a smaller output cap falls back once and keeps the lower limit", async () => {
     const tooLarge = () =>
-      new Response(`{"error":{"message":"max_tokens is too large: 32768. This model's maximum for this value is 16384."}}`, {
+      new Response(`{"error":{"message":"max_completion_tokens is too large: 32768. This model's maximum for this value is 16384."}}`, {
         status: 400,
         headers: { "Content-Type": "application/json" },
       });
@@ -182,7 +182,7 @@ describe("a response cut off at the output limit", () => {
       ]),
       sse([chunk({ content: "pronto" }, "stop")]),
     ]);
-    const limits = (requests as unknown as { max_tokens: number }[]).map((r) => r.max_tokens);
+    const limits = (requests as unknown as { max_completion_tokens: number }[]).map((r) => r.max_completion_tokens);
     expect(limits).toEqual([32768, 16384, 16384]);
     expect(events.find((e) => e.type === "done")!.content).toContain("pronto");
   });
@@ -193,55 +193,6 @@ describe("a response cut off at the output limit", () => {
     expect((await runBuiltin("write_file", { content: "x" })).isError).toBe(true);
     expect((await runBuiltin("write_file", { path })).isError).toBe(true);
     expect(await readFile(path, "utf8")).toBe("original");
-  });
-});
-
-describe("a provider that refuses a valid request without explaining", () => {
-  const config: AppConfig = { baseURL: "", apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
-  const chunk = `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "m", choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
-
-  async function run(responses: (() => Response)[]) {
-    let calls = 0;
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch: () => (responses[calls++] ?? responses.at(-1)!)(),
-    });
-    const events: { type: string; content?: string; message?: string }[] = [];
-    try {
-      const stream = streamChat({
-        config: { ...config, baseURL: `http://127.0.0.1:${server.port}/v1` },
-        messages: [{ role: "user", content: "oi" }],
-        tools: [],
-        reasoning: "none",
-        executeTool: async () => ({ result: "", isError: false }),
-      });
-      for await (const event of stream) events.push(event);
-    } finally {
-      server.stop(true);
-    }
-    return { calls, events };
-  }
-  const refuse = (message: string) => () => Response.json({ error: { message } }, { status: 400 });
-  const ok = () => new Response(chunk, { headers: { "Content-Type": "text/event-stream" } });
-
-  test("repeats the request once, and the conversation never sees the error", async () => {
-    const { calls, events } = await run([refuse("Request failed"), ok]);
-    expect(calls).toBe(2);
-    expect(events.some((e) => e.type === "error")).toBe(false);
-    expect(events.find((e) => e.type === "done")?.content).toBe("ok");
-  });
-
-  test("does not insist if it happens again", async () => {
-    const { calls, events } = await run([refuse("Request failed")]);
-    expect(calls).toBe(2);
-    expect(events.find((e) => e.type === "error")?.message).toContain("Request failed");
-  });
-
-  test("a 400 that explains itself is a real error, shown at once", async () => {
-    const { calls, events } = await run([refuse("model not found")]);
-    expect(calls).toBe(1);
-    expect(events.find((e) => e.type === "error")?.message).toContain("model not found");
   });
 });
 
@@ -468,7 +419,7 @@ describe("cancelling a stream", () => {
 });
 
 describe("llm adapter", () => {
-  const config: AppConfig = { baseURL: "https://api.siliconflow.cn/v1", apiKey: "k", model: "m", reasoning: "none" };
+  const config: AppConfig = { baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", apiKey: "k", model: "m", reasoning: "none" };
 
   test("skips tool results whose assistant tool call was compacted away", () => {
     const messages: ChatMessage[] = [
@@ -2031,7 +1982,7 @@ describe("siliconflower run killed from outside", () => {
 });
 
 import { compressHistory, contextBudget } from "../src/context.js";
-import { familyOf, isDeepSeekEndpoint, isDeepSeekModel, reasoningOptions, thinkingFieldsFor } from "../src/reasoning.js";
+import { modelFamily, reasoningOptions, thinkingFieldsFor } from "../src/reasoning.js";
 import { outputBudget } from "../src/llm.js";
 
 /*
@@ -2042,16 +1993,12 @@ import { outputBudget } from "../src/llm.js";
 describe("DeepSeek support", () => {
   const config = (baseURL: string, model = "deepseek-chat"): AppConfig => ({ baseURL, apiKey: "k", model, reasoning: "high", mcpServers: {} });
 
-  test("the provider family is told apart by endpoint and by model", () => {
-    expect(isDeepSeekEndpoint("https://api.deepseek.com/v1")).toBe(true);
-    expect(isDeepSeekEndpoint("https://api.deepseek.ai")).toBe(true);
-    expect(isDeepSeekEndpoint("https://api.deepseek.com.evil.test/v1")).toBe(false);
-    expect(isDeepSeekModel("deepseek-v4.1-flash")).toBe(true);
-    expect(familyOf("https://api.deepseek.com/v1", "deepseek-chat")).toBe("deepseek");
-    // A gateway that hosts DeepSeek: the model is recognized by name.
-    expect(familyOf("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe("deepseek");
-    expect(familyOf("https://xiaomimimo.com/v1", "mimo-7b")).toBe("mimo");
-    expect(familyOf("https://exemplo.test/v1", "modelo-generico")).toBe("generic");
+  test("the model family is told apart by name", () => {
+    expect(modelFamily("deepseek-v4.1-flash")).toBe("deepseek");
+    expect(modelFamily("qwen4-max")).toBe("qwen");
+    expect(modelFamily("auto")).toBe("qwen");
+    expect(modelFamily("glm-5.4")).toBe("glm");
+    expect(modelFamily("modelo-generico")).toBe("generic");
   });
 
   test("every assistant message keeps its reasoning, tool call or not", () => {
@@ -2062,33 +2009,33 @@ describe("DeepSeek support", () => {
       { role: "assistant", content: "pronto", reasoning: "resumo final" },
       { role: "user", content: "obrigado" },
     ];
-    const kept = compressHistory(history, 10, { keepAssistantReasoning: true });
+    const kept = compressHistory(history, 10, { keepReasoning: true });
     expect(kept.filter((m) => m.role === "assistant").every((m) => Boolean(m.reasoning))).toBe(true);    // Without the flag nothing is kept, which is what every other provider expects.
     const dropped = compressHistory(history, 10, {});
     expect(dropped.some((m) => m.reasoning !== undefined)).toBe(false);
   });
 
   test("DeepSeek gets reasoning_content on every assistant message, even when empty", () => {
-    const messages = buildOpenAIMessages(config("https://api.deepseek.com/v1"), [
+    const messages = buildOpenAIMessages(config("https://exemplo.test/v1"), [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá" },
     ]);
     const assistant = messages.find((m) => m.role === "assistant") as { reasoning_content?: string };
     expect(assistant.reasoning_content).toBe("");
     // A gateway that hosts one of theirs is recognized by the model name, and gets the same field.
-    const gateway = buildOpenAIMessages(config("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro"), [
+    const gateway = buildOpenAIMessages(config("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "deepseek-ai/DeepSeek-V4-Pro"), [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá" },
     ]);
     expect((gateway.find((m) => m.role === "assistant") as { reasoning_content?: string }).reasoning_content).toBe("");
     // Any other model: no field at all, since some reject unknown ones.
-    const other = buildOpenAIMessages(config("https://api.siliconflow.cn/v1", "modelo-generico"), [
+    const other = buildOpenAIMessages(config("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "modelo-generico"), [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá" },
     ]);
     expect("reasoning_content" in (other.find((m) => m.role === "assistant") as object)).toBe(false);
     // A gateway that refused the field: the next request is built without it.
-    const refused = buildOpenAIMessages(config("https://api.deepseek.com/v1"), [
+    const refused = buildOpenAIMessages(config("https://exemplo.test/v1"), [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá" },
     ], { echoReasoning: false });
@@ -2096,11 +2043,9 @@ describe("DeepSeek support", () => {
   });
 
   test("thinking is said out loud: off is off, and a dropped step disables it", () => {
-    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "high")).toEqual({ thinking: { type: "enabled" } });
-    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "none")).toEqual({ thinking: { type: "disabled" } });
-    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "high", { lowered: true })).toEqual({
-      thinking: { type: "disabled" },
-    });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high")).toEqual({ enable_thinking: true });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "none")).toEqual({ enable_thinking: false });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high", { lowered: true })).toEqual({ enable_thinking: false });
   });
 
   test("the window and the output limit follow a DeepSeek model", () => {
@@ -2118,28 +2063,26 @@ describe("DeepSeek support", () => {
     expect(contextBudget(undefined, "deepseek-r1")).toBe(90_000);
     // An explicit value in config.json always wins.
     expect(contextBudget(120_000, "deepseek-chat")).toBe(120_000);
-    expect(outputBudget("https://api.deepseek.com/v1")).toBe(393_216);
-    // The gateway hosting their model gets the same ceiling; a model of another family does not.
-    expect(outputBudget("https://api.siliconflow.cn/v1")).toBe(32_768);
-    expect(outputBudget("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(393_216);
-    expect(outputBudget("https://api.siliconflow.cn/v1", "qwen3-max")).toBe(32_768);
+    expect(outputBudget()).toBe(32_768);
+    expect(outputBudget("deepseek-ai/DeepSeek-V4-Pro")).toBe(393_216);
+    expect(outputBudget("qwen3-max")).toBe(32_768);
   });
 
-  test("reasoning levels: DeepSeek takes them all, MiMo only on/off", () => {
-    expect(reasoningOptions("https://api.deepseek.com/v1")).toContain("max");
-    expect(reasoningOptions("https://xiaomimimo.com/v1")).toEqual(["none", "high"]);
+  test("reasoning levels: DeepSeek takes them all, GLM-4.7 only on/off", () => {
+    expect(reasoningOptions("deepseek-v4.1-flash")).toContain("max");
+    expect(reasoningOptions("glm-4.7")).toEqual(["none", "high"]);
   });
 
-  test("a gateway that rejects thinking is retried without it, not failed", async () => {
-    const seen: { thinking?: unknown }[] = [];
+  test("a model that rejects thinking is retried without it, not failed", async () => {
+    const seen: { enable_thinking?: unknown }[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(req) {
-        const body = (await req.json()) as { thinking?: unknown };
+        const body = (await req.json()) as { enable_thinking?: unknown };
         seen.push(body);
-        if (body.thinking) {
-          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: thinking" } }), {
+        if (body.enable_thinking) {
+          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: enable_thinking" } }), {
             status: 400,
             headers: { "Content-Type": "application/json" },
           });
@@ -2161,8 +2104,8 @@ describe("DeepSeek support", () => {
         events.push(ev);
       }
       expect(seen.length).toEqual(2);
-      expect(seen[0]?.thinking).toBeDefined();
-      expect(seen[1]?.thinking).toBeUndefined();
+      expect(seen[0]?.enable_thinking).toBeDefined();
+      expect(seen[1]?.enable_thinking).toBeUndefined();
       expect(doneOf(events).content).toBe("ok");
     } finally {
       server.stop(true);
@@ -2170,17 +2113,17 @@ describe("DeepSeek support", () => {
   });
 
   test("the thinking adjustment is remembered by the following steps", async () => {
-    // Every step used to send `thinking` again, get a 400 and retry: one wasted request per step.
-    const bodies: { thinking?: unknown }[] = [];
+    // Every step used to send `enable_thinking` again, get a 400 and retry: one wasted request per step.
+    const bodies: { enable_thinking?: unknown }[] = [];
     let accepted = 0;
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(req) {
-        const body = (await req.json()) as { thinking?: unknown };
+        const body = (await req.json()) as { enable_thinking?: unknown };
         bodies.push(body);
-        if (body.thinking) {
-          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: thinking" } }), {
+        if (body.enable_thinking) {
+          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: enable_thinking" } }), {
             status: 400,
             headers: { "Content-Type": "application/json" },
           });
@@ -2205,53 +2148,10 @@ describe("DeepSeek support", () => {
       })) {
         events.push(ev);
       }
-      // 1 refused + 1 with the tool call + 1 final: step 2 did not try `thinking` again.
+      // 1 refused + 1 with the tool call + 1 final: step 2 did not try `enable_thinking` again.
       expect(bodies).toHaveLength(3);
-      expect(bodies.filter((b) => b.thinking !== undefined)).toHaveLength(1);
+      expect(bodies.filter((b) => b.enable_thinking !== undefined)).toHaveLength(1);
       expect(doneOf(events).content).toBe("fim");
-    } finally {
-      server.stop(true);
-    }
-  });
-
-  test("a gateway that rejects reasoning_content is retried without the field", async () => {
-    const bodies: { messages?: { role?: string }[] }[] = [];
-    let refused = false;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(req) {
-        const body = (await req.json()) as (typeof bodies)[number];
-        bodies.push(body);
-        const hasReasoning = (body.messages ?? []).some((m) => m.role === "assistant" && "reasoning_content" in m);
-        if (hasReasoning && !refused) {
-          refused = true;
-          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_content" } }), {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return new Response(sseChunk({ content: "ok" }, "stop") + "data: [DONE]\n\n", {
-          headers: { "Content-Type": "text/event-stream" },
-        });
-      },
-    });
-    try {
-      const events: StreamEvent[] = [];
-      for await (const ev of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "deepseek-v4.1-flash", reasoning: "high", mcpServers: {} },
-        messages: [{ role: "user", content: "oi" }, { role: "assistant", content: "olá" }],
-        tools: [],
-        reasoning: "high",
-        executeTool: async () => ({ result: "", isError: false }),
-      })) {
-        events.push(ev);
-      }
-      const assistantOf = (b: (typeof bodies)[number]) => (b.messages ?? [])[1] as { reasoning_content?: unknown };
-      expect(bodies).toHaveLength(2);
-      expect("reasoning_content" in assistantOf(bodies[0]!)).toBe(true);
-      expect("reasoning_content" in assistantOf(bodies[1]!)).toBe(false);
-      expect(doneOf(events).content).toBe("ok");
     } finally {
       server.stop(true);
     }
@@ -2272,18 +2172,17 @@ describe("DeepSeek support", () => {
 });
 
 describe("the reasoning of a tool-call turn", () => {
-  // The DeepSeek support took the MiMo rule with it by accident: the assistant message of a
-  // tool-call step stopped storing its reasoning, which MiMo requires back on the next request.
-  test("MiMo and DeepSeek keep it; the other providers do not", () => {
+  // The assistant message of a tool-call step once stopped storing its reasoning, which the
+  // models need back on the next request.
+  test("the known families keep it; an unknown model does not", () => {
     const cfg = (baseURL: string, model: string): AppConfig => ({ baseURL, apiKey: "k", model, reasoning: "high", mcpServers: {} });
-    expect(keepsToolCallReasoning("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro")).toBe(true);
-    expect(keepsToolCallReasoning("https://api.deepseek.com/v1", "deepseek-flash")).toBe(true);
-    // A gateway that hosts DeepSeek follows the same rule, by model name.
-    expect(keepsToolCallReasoning("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe(true);
-    expect(keepsToolCallReasoning("https://exemplo.test/v1", "modelo-generico")).toBe(false);
-    // A message that already carries the reasoning is sent back to MiMo and the others are not.
+    expect(keepsReasoning("qwen4-max")).toBe(true);
+    expect(keepsReasoning("deepseek-v4.1-flash")).toBe(true);
+    expect(keepsReasoning("deepseek-ai/DeepSeek-V4-Pro")).toBe(true);
+    expect(keepsReasoning("modelo-generico")).toBe(false);
+    // A message that already carries the reasoning is sent back only to those families.
     const assistant: ChatMessage = { role: "assistant", content: "", reasoning: "pensei" };
-    expect("reasoning_content" in (buildOpenAIMessages(cfg("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro"), [assistant])[0] as object)).toBe(true);
+    expect("reasoning_content" in (buildOpenAIMessages(cfg("https://exemplo.test/v1", "qwen4-max"), [assistant])[0] as object)).toBe(true);
     expect("reasoning_content" in (buildOpenAIMessages(cfg("https://exemplo.test/v1", "modelo-generico"), [assistant])[0] as object)).toBe(false);
   });
 });
@@ -3140,11 +3039,11 @@ describe("modelos perdidos (teste com modelos reais)", () => {
   const baseURL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
 
   test("modelo só de texto recusa imagem com orientação, e os que enxergam seguem aceitando", async () => {
-    for (const model of ["glm-5.2", "zai-org/GLM-5.3", "qwen3.7-max", "deepseek-v4-pro", "deepseek-v4-pro-0813"]) {
+    for (const model of ["glm-5.2", "zai-org/GLM-5.3", "qwen3.7-max", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731"]) {
       expect(isTextOnlyModel(model)).toBe(true);
       expect(mediaTransportFor({ baseURL, model })).toBe("text-only");
     }
-    for (const model of ["glm-5.4", "glm-5.2v", "qwen3.7-plus", "qwen4-max", "deepseek-v4.1-flash-1214", "mimo-v2.6-pro"]) {
+    for (const model of ["glm-5.4", "glm-5.2v", "qwen3.7-plus", "qwen4-max", "deepseek-v4.1-flash-1214", "auto"]) {
       expect(isTextOnlyModel(model)).toBe(false);
       expect(mediaKindsFor({ baseURL, model }).allowImage).not.toBe(false);
     }
@@ -3164,7 +3063,7 @@ describe("modelos perdidos (teste com modelos reais)", () => {
     expect(typeof sent).toBe("string");
     expect(sent).toContain("/a/foto.png");
     expect(sent).not.toContain("Use read_media de novo");
-    expect(Array.isArray(userContent(message, "none"))).toBe(true);
+    expect(Array.isArray(userContent(message, "image"))).toBe(true);
   });
 
   async function turn(scripts: FakeScript[]) {

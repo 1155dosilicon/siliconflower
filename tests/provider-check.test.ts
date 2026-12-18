@@ -23,22 +23,22 @@ describe("provider check", () => {
     const check = await checkProvider(target("deepseek-v4.1-flash"), provider.fetchImpl);
     expect(check.ok).toBe(true);
     expect(check.message).toBe("Conexão ok: o modelo deepseek-v4.1-flash respondeu.");
-    expect(provider.bodies[0]?.thinking).toEqual({ type: "enabled" });
+    expect(provider.bodies[0]?.enable_thinking).toBe(true);
     expect(provider.bodies[0]?.reasoning_effort).toBe("high");
-    expect(provider.bodies[0]?.max_tokens).toBe(16);
+    expect(provider.bodies[0]?.max_completion_tokens).toBe(16);
   });
 
-  test("a gateway that refuses them still reports the connection and says the agent drops them", async () => {
-    const provider = scripted([refusal("Unsupported parameter: thinking"), ok()]);
+  test("a model that refuses them still reports the connection and says the agent drops them", async () => {
+    const provider = scripted([refusal("Unsupported parameter: enable_thinking"), ok()]);
     const check = await checkProvider(target("deepseek-v4.1-flash"), provider.fetchImpl);
     expect(check.ok).toBe(true);
     expect(provider.bodies).toHaveLength(2);
-    expect(provider.bodies[1]?.thinking).toBeUndefined();
+    expect(provider.bodies[1]?.enable_thinking).toBeUndefined();
     expect(provider.bodies[1]?.reasoning_effort).toBeUndefined();
     expect(check.message).toContain("recusa");
   });
 
-  test("a Qwen model gets its own thinking parameter, not DeepSeek's thinking object", async () => {
+  test("a Qwen model gets enable_thinking, never the thinking object", async () => {
     const provider = scripted([ok()]);
     await checkProvider(target("qwen3-max"), provider.fetchImpl);
     expect(provider.bodies[0]?.thinking).toBeUndefined();

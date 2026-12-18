@@ -3,7 +3,7 @@ import { buildOpenAIMessages, buildOpenAITools, enrichError } from "../src/llm.j
 import type { AppConfig, ChatMessage, McpTool } from "../src/types.js";
 
 const testConfig: AppConfig = {
-  baseURL: "https://api.siliconflow.cn/v1",
+  baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   apiKey: "test-key",
   // A generic model name: this file checks the generic OpenAI message structure. The
   // `reasoning_content` that the Chinese families add has its own tests.
@@ -86,9 +86,15 @@ describe("OpenAI LLM adapter", () => {
 
   test("enriches errors with HTTP status and helpful hints", () => {
     const err404 = { status: 404, message: "Not Found" };
-    expect(enrichError(err404, testConfig)).toContain("confira o baseURL e o nome do modelo");
+    expect(enrichError(err404, testConfig)).toContain("confira o nome do modelo e o baseURL");
 
     const err401 = { status: 401, message: "Unauthorized" };
     expect(enrichError(err401, testConfig)).toContain("a chave de API é inválida");
+
+    const workspace = { status: 400, message: "Workspace endpoint is invalid." };
+    expect(enrichError(workspace, testConfig)).toContain("este endereço não existe na Alibaba");
+
+    const notChat = { status: 400, message: "url error, please check url" };
+    expect(enrichError(notChat, { ...testConfig, model: "wan2.7-image" })).toContain("não conversa");
   });
 });

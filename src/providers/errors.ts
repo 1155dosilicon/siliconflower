@@ -29,11 +29,16 @@ function errorText(err: unknown): string {
   return `${e?.error?.message ?? ""} ${e?.error?.code ?? ""} ${own} ${msg}`;
 }
 
+/** Alibaba's answer (HTTP 400) when the host of the base URL belongs to no workspace. */
+export function isInvalidWorkspace(message: string): boolean {
+  return /workspace endpoint is invalid/i.test(message);
+}
+
 /** The provider's limit on the request size, not a media or parameter rejection. */
 export function isContextOverflow(err: unknown): boolean {
   const text = errorText(err);
   if (/context_length|context length|maximum context|context window|prompt is too long|too many tokens|reduce the length|input is too long|exceeds the (model'?s )?(maximum )?context/i.test(text)) return true;
-  // Some gateways report a context overflow as "The input token count (X) exceeds the maximum
+  // Some models report a context overflow as "The input token count (X) exceeds the maximum
   // number of tokens allowed (Y)." That wording can also show up in a refused output ceiling,
   // so it only counts as a context overflow when it is not an output-limit rejection.
   if (!/input token count|exceeds the maximum number of tokens/i.test(text)) return false;
@@ -61,7 +66,7 @@ export function isOutputLimitRejection(err: unknown): boolean {
 }
 
 /**
- * A parameter the provider does not accept (or a value it refuses). Some gateways report it as
+ * A parameter the provider does not accept (or a value it refuses). Some models report it as
  * a 422; anything else (a 401, a 5xx) is never treated as a parameter problem.
  */
 const UNSUPPORTED_PARAMETER =
@@ -88,29 +93,6 @@ export function isPreserveThinkingRejection(err: unknown): boolean {
 /** `reasoning_effort` (or a generic `reasoning` parameter) refused by the endpoint. */
 export function isReasoningEffortRejection(err: unknown): boolean {
   return isParameterRejection(err, /reasoning[._ -]?effort|\breasoning\b/i);
-}
-
-/** `reasoning_content` refused by a gateway. */
-export function isReasoningContentRejection(err: unknown): boolean {
-  return isParameterRejection(err, /reasoning_content/i);
-}
-
-/** `max_tokens` refused as a parameter name (the gateway wants `max_completion_tokens`). */
-export function isMaxTokensParameterRejection(err: unknown): boolean {
-  if (isOutputLimitRejection(err) || isTransientFailure(err)) return false;
-  const status = statusOf(err);
-  if (status !== undefined && status !== 400 && status !== 422) return false;
-  const text = errorText(err);
-  if (!/max_tokens/i.test(text)) return false;
-  // Some gateways only say "use max_completion_tokens instead of max_tokens", without an
-  // "unsupported/invalid" keyword: the replacement name itself is the signal.
-  return isParameterRejection(err, /max_tokens/i) || /max_completion_tokens/i.test(text);
-}
-
-/** `max_completion_tokens` refused as a parameter name (the gateway wants `max_tokens`). */
-export function isMaxCompletionTokensParameterRejection(err: unknown): boolean {
-  if (isOutputLimitRejection(err) || isTransientFailure(err)) return false;
-  return isParameterRejection(err, /max_completion_tokens/i);
 }
 
 /** A connection lost while the response was coming; HTTP errors come with a status and are not this. */
@@ -150,7 +132,7 @@ export function connectFailureReason(err: unknown): string | undefined {
   return undefined;
 }
 
-/** A gateway's error page as one line of text; undefined when the message is not HTML. */
+/** A proxy's error page as one line of text; undefined when the message is not HTML. */
 export function htmlErrorSummary(message: string): string | undefined {
   if (!/<(?:!doctype|html|head|body)\b/i.test(message)) return undefined;
   const heading = /<(title|h1)[^>]*>([\s\S]*?)<\/\1>/i.exec(message)?.[2]?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();

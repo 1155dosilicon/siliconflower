@@ -1,7 +1,7 @@
 {
   "name": "siliconflower",
   "version": "0.22.2",
-  "description": "AI coding agent CLI for Linux x86_64 with MCP, reasoning control, skills, and OpenAI-compatible backends.",
+  "description": "AI coding agent CLI for Linux x86_64 with MCP, reasoning control and skills, for Alibaba Cloud Model Studio (Qwen, DeepSeek, GLM).",
   "cpu": [
     "x64"
   ],
@@ -24,12 +24,11 @@
     "agent",
     "cli",
     "mcp",
-    "openai-compatible",
-    "siliconflow",
+    "alibaba-cloud",
+    "model-studio",
     "deepseek",
     "qwen",
     "glm",
-    "mimo",
     "reasoning",
     "tools",
     "bun"

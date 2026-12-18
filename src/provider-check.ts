@@ -1,5 +1,6 @@
 import { connectFailureReason } from "./providers/errors.js";
-import { familyOf } from "./reasoning.js";
+import { isChatModel, modelNotice } from "./providers/catalog.js";
+import { modelFamily } from "./reasoning.js";
 import { adjustOneShotParams, initialOneShotParams, oneShotNote } from "./providers/one-shot.js";
 import type { ProviderId } from "./types.js";
 
@@ -32,17 +33,17 @@ function scrub(text: string, apiKey: string): string {
  * Sends the smallest possible request, to tell a typo (address, key, model) from a real answer.
  * Used by `siliconflower doctor` and by `siliconflower config` to test the connection.
  *
- * The Chinese families get the same thinking parameters a real turn sends (`thinking` or
- * `enable_thinking`, plus `reasoning_effort`): a gateway can accept the key and the model and
- * still refuse one of them, which would only show up on the user's first message. If it refuses
- * them, the request is repeated without them so the check still tells credentials from
- * parameters, and the message says what the agent will do.
+ * Known models get the same reasoning parameters a real turn sends. If the model refuses them, the
+ * request is repeated without them so the check still tells credentials from parameters, and the
+ * message says what the agent will do.
  */
 export async function checkProvider(
   target: ProviderTarget,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = CHECK_TIMEOUT_MS
 ): Promise<ProviderCheck> {
+  const notice = modelNotice(target.model);
+  if (!isChatModel(target.model)) return { ok: false, message: notice!, status: 400 };
   const url = `${target.baseURL.replace(/\/+$/, "")}/chat/completions`;
   const headers = { Authorization: `Bearer ${target.apiKey}` };
   const post = (body: unknown) => fetchImpl(url, {
@@ -56,9 +57,8 @@ export async function checkProvider(
     return { ok: response.ok, status: response.status, body: await response.text() };
   };
   try {
-    const family = familyOf(target.baseURL, target.model);
+    const family = modelFamily(target.model);
     const state = initialOneShotParams({
-      baseURL: target.baseURL,
       model: target.model,
       reasoning: "high",
       maxTokens: CHECK_MAX_TOKENS,
@@ -72,13 +72,11 @@ export async function checkProvider(
         ...p,
       });
     let result = await send(state.params);
-    for (let attempt = 0; !result.ok && attempt < 7; attempt++) {
-      // Drop only the optional parameters a gateway refuses: the key and the model are still checked.
-      if (!adjustOneShotParams(state, { status: result.status, message: result.body })) break;
+    if (!result.ok && adjustOneShotParams(state, { status: result.status, message: result.body })) {
       result = await send(state.params);
     }
     const note = oneShotNote(state);
-    if (result.ok) return { ok: true, message: `Conexão ok: o modelo ${target.model} respondeu.${note}` };
+    if (result.ok) return { ok: true, message: `Conexão ok: o modelo ${target.model} respondeu.${note}${notice ? ` ${notice}` : ""}` };
     let detail = result.body;
     try {
       const parsed = JSON.parse(result.body);

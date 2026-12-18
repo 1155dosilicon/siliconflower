@@ -159,9 +159,10 @@ describe("subagent service", () => {
   });
 
   test("resolves role-appropriate reasoning instead of forcing none", () => {
-    expect(resolveSubagentReasoning("coder", "https://api.deepseek.com/v1", "high")).toBe("high");
-    expect(resolveSubagentReasoning("research", "https://api.deepseek.com/v1", "high")).toBe("low");
-    expect(resolveSubagentReasoning("research", "https://api.xiaomimimo.com/v1", "high")).toBe("high");
-    expect(resolveSubagentReasoning("coder", "https://api.deepseek.com/v1", "none")).toBe("none");
+    expect(resolveSubagentReasoning("coder", "high")).toBe("high");
+    expect(resolveSubagentReasoning("research", "high")).toBe("low");
+    // Um modelo sem o nível "low" mantém o herdado.
+    expect(resolveSubagentReasoning("research", "high", "glm-4.7")).toBe("high");
+    expect(resolveSubagentReasoning("coder", "none")).toBe("none");
   });
 });

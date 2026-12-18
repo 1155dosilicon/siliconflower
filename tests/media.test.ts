@@ -18,7 +18,7 @@ function file(name: string, content: string | Uint8Array = "conteudo"): string {
   return path;
 }
 
-const MIMO: AppConfig = { baseURL: "https://api.xiaomimimo.com/v1", apiKey: "k", model: "mimo-v2.6-pro", reasoning: "none" };
+const OMNI: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "qwen3.5-omni", reasoning: "none" };
 const OTHER: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "m", reasoning: "none" };
 
 function sse(chunks: unknown[]): Response {
@@ -48,30 +48,28 @@ describe("read_media", () => {
     expect(res.result).not.toContain(res.media![0]!.data!); // Base64 must not reach the tool message
   });
 
-  test("audio and video only on Xiaomi MiMo", async () => {
+  test("audio and video only on the models that take them", async () => {
     for (const name of ["a.mp3", "b.mp4"]) {
       const refused = await runBuiltin("read_media", { path: file(name) }, { config: OTHER });
       expect(refused.isError).toBe(true);
       expect(refused.media).toBeUndefined();
-      expect((await runBuiltin("read_media", { path: file(name) }, { config: MIMO })).isError).toBe(false);
+      expect((await runBuiltin("read_media", { path: file(name) }, { config: OMNI })).isError).toBe(false);
     }
   });
 
   test("limits fps to the range of the API and ignores invalid options", async () => {
     const path = file("c.mp4");
-    const read = async (args: Record<string, unknown>) => (await runBuiltin("read_media", { path, ...args }, { config: MIMO })).media![0]!;
+    const read = async (args: Record<string, unknown>) => (await runBuiltin("read_media", { path, ...args }, { config: OMNI })).media![0]!;
     expect((await read({ fps: 99 })).fps).toBe(10);
     expect((await read({ fps: 0 })).fps).toBe(0.1);
-    expect((await read({ fps: "x", mediaResolution: "enorme" })).fps).toBeUndefined();
-    expect((await read({ mediaResolution: "enorme" })).mediaResolution).toBeUndefined();
-    expect((await read({ mediaResolution: "max" })).mediaResolution).toBe("max");
+    expect((await read({ fps: "x" })).fps).toBeUndefined();
   });
 
   test("refuses what cannot be sent", async () => {
     const big = join(dir, "grande.png");
     writeFileSync(big, new Uint8Array(MAX_MEDIA_BYTES + 1));
     for (const path of [file("nota.txt"), file("vazio.png", ""), big, join(dir, "nao-existe.png"), process.platform === "win32" ? "C:\\Windows\\System32\\x.png" : "/etc/x.png"]) {
-      const res = await runBuiltin("read_media", { path }, { config: MIMO });
+      const res = await runBuiltin("read_media", { path }, { config: OMNI });
       expect(res.isError).toBe(true);
       expect(res.media).toBeUndefined();
     }
@@ -87,23 +85,23 @@ describe("media in requests", () => {
     ...extra,
   });
 
-  test("uses the content parts documented by MiMo", () => {
+  test("uses the content parts documented by Alibaba", () => {
     const messages: ChatMessage[] = [{
       role: "user",
       content: "nota",
-      media: [attachment("image"), attachment("audio"), attachment("video", { fps: 1, mediaResolution: "max" })],
+      media: [attachment("image"), attachment("audio"), attachment("video", { fps: 1 })],
     }];
-    expect(buildOpenAIMessages(MIMO, messages)[0]!.content).toEqual([
+    expect(buildOpenAIMessages(OMNI, messages)[0]!.content).toEqual([
       { type: "text", text: "nota" },
       { type: "image_url", image_url: { url: "data:image/x;base64,QUJD" } },
-      { type: "input_audio", input_audio: { data: "data:audio/x;base64,QUJD" } },
-      { type: "video_url", video_url: { url: "data:video/x;base64,QUJD" }, fps: 1, media_resolution: "max" },
+      { type: "input_audio", input_audio: { data: "data:;base64,QUJD", format: "x" } },
+      { type: "video_url", video_url: { url: "data:;base64,QUJD" }, fps: 1 },
     ] as any);
   });
 
   test("a file without data becomes a note, and so does audio on other providers", () => {
     const { data: _data, ...saved } = attachment("image");
-    const content = buildOpenAIMessages(MIMO, [{ role: "user", content: "nota", media: [saved] }])[0]!.content;
+    const content = buildOpenAIMessages(OMNI, [{ role: "user", content: "nota", media: [saved] }])[0]!.content;
     expect(content).toContain("read_media de novo");
     expect(typeof content).toBe("string");
     expect(buildOpenAIMessages(OTHER, [{ role: "user", content: "nota", media: [attachment("audio")] }])[0]!.content).toContain("não reenviada");

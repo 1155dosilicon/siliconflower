@@ -17,13 +17,13 @@ function pdfFile(name = "doc.pdf"): string {
   return path;
 }
 
-const CHAT: AppConfig = { baseURL: "https://api.siliconflow.cn/v1", apiKey: "k", model: "Qwen/Qwen3-Max", reasoning: "none" };
-const MIMO: AppConfig = { baseURL: "https://api.xiaomimimo.com/v1", apiKey: "k", model: "mimo-v2.6-pro", reasoning: "none" };
+const CHAT: AppConfig = { baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", apiKey: "k", model: "Qwen/Qwen3-Max", reasoning: "none" };
+const OMNI: AppConfig = { ...CHAT, model: "qwen3.5-omni" };
 
 describe("Fase 8 — mídia no caminho OpenAI-compatible", () => {
   test("mediaKindsFor aceita imagens em todos e áudio/vídeo só onde o modelo aceita; PDF não tem parte comum", () => {
     expect(mediaKindsFor(CHAT)).toEqual({ allowAudio: false, allowVideo: false, allowDocument: false });
-    expect(mediaKindsFor(MIMO)).toEqual({ allowAudio: true, allowVideo: true, allowDocument: false });
+    expect(mediaKindsFor(OMNI)).toEqual({ allowAudio: true, allowVideo: true, allowDocument: false });
     // A removed native endpoint is treated as the same OpenAI-compatible protocol.
     const old = { baseURL: "https://api.anthropic.com", apiKey: "k", model: "claude-sonnet-4", reasoning: "none" } as AppConfig;
     expect(mediaKindsFor(old)).toEqual({ allowAudio: false, allowVideo: false, allowDocument: false });
@@ -39,25 +39,25 @@ describe("Fase 8 — mídia no caminho OpenAI-compatible", () => {
       data: PDF_BYTES.toString("base64"),
     });
     await expect(loadMedia(path, { allowAudio: false, allowVideo: false })).rejects.toThrow(
-      "PDF não é suportado por esta API OpenAI-compatible"
+      "PDF não é suportado pela API da Alibaba"
     );
     const audio = join(dir, "a.mp3");
     writeFileSync(audio, "conteudo");
     await expect(loadMedia(audio, { allowAudio: false, allowVideo: false, allowDocument: true })).rejects.toThrow(
-      "áudio só está disponível nos modelos Xiaomi MiMo e Qwen-Omni"
+      "áudio só está disponível nos modelos Qwen-Omni"
     );
   });
 
-  test("read_media aceita imagem em todos e áudio/vídeo só no MiMo; PDF é recusado", async () => {
+  test("read_media aceita imagem em todos e áudio/vídeo só no Qwen-Omni; PDF é recusado", async () => {
     const image = join(dir, "read.png");
     writeFileSync(image, "png");
     expect((await runBuiltin("read_media", { path: image }, { config: CHAT })).isError).toBe(false);
-    expect((await runBuiltin("read_media", { path: image }, { config: MIMO })).isError).toBe(false);
+    expect((await runBuiltin("read_media", { path: image }, { config: OMNI })).isError).toBe(false);
 
     const audio = join(dir, "b.wav");
     writeFileSync(audio, "x");
     expect((await runBuiltin("read_media", { path: audio }, { config: CHAT })).isError).toBe(true);
-    expect((await runBuiltin("read_media", { path: audio }, { config: MIMO })).isError).toBe(false);
+    expect((await runBuiltin("read_media", { path: audio }, { config: OMNI })).isError).toBe(false);
 
     const path = pdfFile("read.pdf");
     const refused = await runBuiltin("read_media", { path }, { config: CHAT });
