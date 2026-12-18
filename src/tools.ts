@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { resolve, isAbsolute, dirname, basename, parse, relative } from "node:path";
 import { homedir } from "node:os";
 import { ensureDir, isPathBlocked } from "./fs-util.js";
-import { elevationAdvice, pkexecFailureNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
+import { elevationAdvice, pkexecFailureNote, pkexecStoppedNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
 import { runShell, describeFailure } from "./shell.js";
 import { search } from "./glob-util.js";
 import { GREP_MAX_MATCHES, searchContent } from "./grep.js";
@@ -32,7 +32,7 @@ import { processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
 import { getShellLabel } from "./platform.js";
 import { resolveMcpToolName, toolNotFoundMessage, type McpManager } from "./mcp.js";
-import { isReadOnlyMcpTool } from "./tool-policy.js";
+import { isElevationAllowed, isReadOnlyMcpTool } from "./tool-policy.js";
 import type { AppConfig, McpTool, Mode, ReasoningLevel, TodoItem, ToolResult } from "./types.js";
 import { log } from "./logger.js";
 
@@ -1362,9 +1362,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const cmd = String(a.command ?? "").trim();
       if (!cmd) return { result: "Nenhum comando fornecido.", isError: true };
-      // An allow rule that names sudo is how a user with passwordless sudo opts back in.
-      const sudoAllowed = process.getuid?.() === 0 || ctx?.config?.permissions?.allow?.some((rule) => /\b(?:sudo|doas|su)\b/.test(rule));
-      if (usesTerminalElevation(cmd) && !sudoAllowed) return { result: elevationAdvice(), isError: true };
+      // An allow rule that names sudo is how a user with passwordless sudo opts back in, only
+      // for the commands the rule covers.
+      const sudoAllowed = () => process.getuid?.() === 0 || isElevationAllowed(ctx?.config?.permissions?.allow, cmd);
+      if (usesTerminalElevation(cmd) && !sudoAllowed()) return { result: elevationAdvice(), isError: true };
       const baseCwd = cwdOf(ctx);
       const workDir = a.cwd ? toAbs(String(a.cwd), baseCwd) : baseCwd;
       if (await isPathBlockedSafe(workDir)) return { result: `Acesso bloqueado: ${workDir}`, isError: true };
@@ -1410,11 +1411,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       let errMsg = `Erro ao executar comando (${failure})`;
       if (outStr) errMsg += `\n--- STDOUT ---\n${outStr}`;
       if (errStr) errMsg += `\n--- STDERR ---\n${errStr}`;
-      const note = pkexecFailureNote(cmd, res.exitCode);
+      const note = pkexecStoppedNote(cmd, res) ?? pkexecFailureNote(cmd, res.exitCode);
       if (note) errMsg += `\n${note}`;
-      else if (usesPkexec(cmd) && (res.timedOut || res.aborted)) {
-        errMsg += "\nO comando pode continuar rodando como administrador: só o root consegue encerrá-lo. Confira antes de repetir.";
-      }
       return { result: await processToolOutput(errMsg), isError: true };
     },
   },

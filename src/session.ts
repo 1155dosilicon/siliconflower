@@ -1,4 +1,3 @@
-import { APPROVAL_ADVICE } from "./command-risk.js";
 import { buildOpenAITools, streamChat, summarizeHistory } from "./llm.js";
 import {
   McpManager,
@@ -46,7 +45,7 @@ import type { LimitHit } from "./turn-limits.js";
 import { log } from "./logger.js";
 import type { AppConfig, ChatMessage, McpServerConfig, McpTool, MediaAttachment, ModelPrice, PermissionRules, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
 import { addMoneyCost, computeMoneyCost, resolveModelPrice, type MoneyCost, type TokenTotals } from "./cost.js";
-import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, validatePermissionRule, type PermissionDecision, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
+import { approvalAdvice, hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission, permissionRequestKey, rememberedPermissionRule, validatePermissionRule, type PermissionDecision, type PermissionEvaluation, type PermissionRequest } from "./tool-policy.js";
 import { resolveHooks, runHook, hookBlockReason, type CompactMode, type TurnEndStatus } from "./core/hooks.js";
 import { familyOf, keepsAssistantReasoning, reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { findProject, type ProjectInfo } from "./project.js";
@@ -103,6 +102,8 @@ export interface SessionBackgroundTask {
 }
 
 export const MAX_UPLOADS = 4;
+const CRASHED_TURN_NOTE =
+  "[turno interrompido: o programa foi encerrado antes do fim. As últimas ferramentas podem ter rodado sem registro aqui: confira os arquivos antes de continuar.]";
 const EMPTY_RESPONSE_NOTE = "[O modelo encerrou a resposta sem escrever nada. Envie a mensagem de novo ou reformule o pedido.]";
 
 export interface SessionQuestion {
@@ -287,7 +288,8 @@ export class AgentSession {
   private unsubscribeSettled: (() => void) | undefined;
   /** Per-turn file snapshots (Git tree objects) for /undo and /diff. */
   private readonly snapshots: SnapshotManager;
-  private turnSnapshots: { before: SnapshotInfo }[] = [];
+  /** `recovered`: from a turn cut by a crash, so files may have changed outside the session since. */
+  private turnSnapshots: { before: SnapshotInfo; recovered?: boolean }[] = [];
   /** Messages sent while a turn is running, injected at the next step (steering). */
   private steering: string[] = [];
   /** Token and money totals for /cost and `run --json`. */
@@ -296,7 +298,7 @@ export class AgentSession {
   private readonly wakeupListeners = new Set<(text: string) => void>();
   private pendingWakeups: string[] = [];
   /** Stamp (`rev`) this session last saw in each conversation file: see ConversationStore.save. */
-  private readonly stamps = new Map<string, string>();
+  private readonly stamps = new Map<string, Set<string>>();
   private started = false;
   private sending = false;
   private closed = false;
@@ -405,8 +407,9 @@ export class AgentSession {
       const body = await this.store.load(id);
       const stamp = await this.store.stamp(id);
       if (this.state.streaming || this.closed) return false; // a turn started meanwhile
-      if (stamp) this.stamps.set(id, stamp);
+      if (stamp) this.stamps.set(id, new Set([stamp]));
       this.showConversation(id, body);
+      if (body.undo) this.turnSnapshots = [{ before: body.undo, recovered: true }];
       return true;
     } catch (e) {
       await log("error", `Conversa ${id} não abriu: ${String(e)}`);
@@ -485,8 +488,14 @@ export class AgentSession {
   }
 
   /** Only complete turns reach this point: see commitTurn. A failure must not end the turn. */
-  private async saveConversation(): Promise<void> {
-    if (!this.store || !this.history.length) return;
+  private async saveConversation(running?: { turn: ChatMessage[]; text: string; undo?: SnapshotInfo }): Promise<void> {
+    // A turn still running is saved as if it had been cut right there: if the program dies, that
+    // is what reopening finds. The save at the end of the turn replaces it.
+    const history = running ? [...this.history, ...running.turn, { role: "assistant" as const, content: CRASHED_TURN_NOTE }] : this.history;
+    const messages = running
+      ? [...this.state.messages, { role: "assistant" as const, content: [running.text.trim(), CRASHED_TURN_NOTE].filter(Boolean).join("\n\n") }]
+      : this.state.messages;
+    if (!this.store || !history.length) return;
     // Before writing: the page may open another conversation meanwhile, and an id set after
     // the write would make that conversation save its next turn over this one.
     let id = this.state.conversationId;
@@ -499,21 +508,26 @@ export class AgentSession {
     const title = this.state.conversations.find((c) => c.id === id)?.title ?? conversationTitle(first);
     const updatedAt = new Date().toISOString();
     const rev = newRevision();
+    // Filled before writing: the next save may be queued before this one ends.
+    const known = this.stamps.get(id);
+    const expected = known ?? new Set<string>();
+    expected.add(rev);
+    this.stamps.set(id, expected);
     try {
       const savedAs = await this.store.save(
-        { id, title, updatedAt, messageCount: this.state.messages.length, rev },
-        { history: stripMediaData(this.history), messages: this.state.messages, activities: this.activities, todos: this.state.todos },
-        this.stamps.get(id)
+        { id, title, updatedAt, messageCount: messages.length, rev },
+        { history: stripMediaData(history), messages, activities: this.activities, todos: this.state.todos, ...(running?.undo ? { undo: running.undo } : {}) },
+        known
       );
-      this.stamps.set(savedAs, rev);
       if (savedAs !== id) {
+        this.stamps.set(savedAs, expected);
         // Another window wrote this conversation meanwhile: ours went on as a copy.
         this.stamps.delete(id);
         if (this.state.conversationId === id) {
           this.patch({ conversationId: savedAs, error: "Outra janela alterou esta conversa. Para não apagar o que ela gravou, esta janela continua numa cópia." });
         }
       }
-      await this.refreshConversations();
+      if (!running) await this.refreshConversations();
     } catch (e) {
       await log("error", `Conversa não foi salva: ${String(e)}`);
       this.patch({ error: "Não consegui salvar esta conversa no disco." });
@@ -1333,6 +1347,15 @@ export class AgentSession {
     }
     const entry = this.turnSnapshots.pop();
     if (!entry) return { ok: false, detail: "Nenhum turno para desfazer nesta sessão." };
+    if (entry.recovered) {
+      // The turn was cut by a crash: whatever the user changed since then would go away too.
+      this.turnSnapshots.push({ before: entry.before });
+      const files = await this.snapshots.changedPaths(entry.before).catch(() => undefined);
+      if (!files) return { ok: false, detail: "O turno foi interrompido por uma queda e o ponto de restauração dele não está mais disponível." };
+      const list = files.length ? `${files.slice(0, 20).join(", ")}${files.length > 20 ? ` e mais ${files.length - 20}` : ""}` : "nenhum arquivo";
+      const when = new Date(entry.before.capturedAt).toLocaleString("pt-BR");
+      return { ok: false, detail: `Este turno foi interrompido por uma queda. Desfazer volta os arquivos ao estado de ${when}, inclusive o que você mudou depois: ${list}. Repita /undo para confirmar.` };
+    }
     let restored: string[];
     let deleted: string[];
     try {
@@ -1478,6 +1501,7 @@ export class AgentSession {
         void log("warn", `Snapshot do turno não capturado: ${String(e)}`);
         return undefined;
       });
+    let undo: SnapshotInfo | undefined;
     let snapshotRecorded = false;
     // This conversation's undo points: opening another one replaces the list, and a snapshot that
     // arrives after that must not become an undo point of the other conversation.
@@ -1487,6 +1511,7 @@ export class AgentSession {
       snapshotRecorded = true;
       const beforeSnapshot = await snapshotPromise;
       if (beforeSnapshot && !this.closed) undoPoints.push({ before: beforeSnapshot });
+      undo = beforeSnapshot;
     };
     // Text since the last finished step: what came before is already in `steps`.
     let stepText = "";
@@ -1510,7 +1535,12 @@ export class AgentSession {
       commitTurn([...steps, { role: "assistant", content: partial ? `${partial}\n\n${note}` : note }]);
     };
 
+    const saveProgress = () => this.saveConversation({ turn: [userMsg, ...steps], text: accText, ...(undo ? { undo } : {}) });
+    // Every tool of the first step waits for the same save, so the undo point is on disk first.
+    let toolsReady: Promise<void> | undefined;
+
     try {
+      void saveProgress();
       this.memoryPrompt = await buildMemorySystemPrompt(this.cwd);
       this.agents = await loadAgents(this.cwd);
       // The marker file may have been created mid-session (e.g. by the agent itself).
@@ -1535,7 +1565,7 @@ export class AgentSession {
         // Read at turn start: the plan is what survives a compaction, so it must be current.
         plan: this.context.todos.get(),
         executeTool: async (name, args) => {
-          await recordSnapshot();
+          await (toolsReady ??= recordSnapshot().then(saveProgress));
           return this.executeTool(name, args);
         },
         takeSteering: () => this.takeSteering(),
@@ -1574,6 +1604,7 @@ export class AgentSession {
             break;
           case "step":
             steps.push(...ev.messages);
+            void saveProgress();
             stepText = "";
             stepThinking = "";
             this.patch({ turnSteps: steps.filter((m) => m.role === "assistant").length });
@@ -1887,7 +1918,7 @@ export class AgentSession {
     }
     if (!this.interactive) {
       return {
-        result: `[PERMISSÃO NECESSÁRIA] Execução de ${name} precisa de aprovação, mas não há terminal interativo. ${APPROVAL_ADVICE}`,
+        result: `[PERMISSÃO NECESSÁRIA] Execução de ${name} precisa de aprovação, mas não há terminal interativo. ${approvalAdvice(request)}`,
         isError: true,
       };
     }

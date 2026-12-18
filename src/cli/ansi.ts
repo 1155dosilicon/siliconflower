@@ -71,24 +71,25 @@ export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     "
   const rendered: string[] = [];
   let oldNo = 0;
   let newNo = 0;
-  let inHunk = false;
-  let seenHunk = false;
+  // Lines left in the current hunk: they tell content from the headers of the next file.
+  let oldLeft = 0;
+  let newLeft = 0;
   const gutter = (oldNum: string, newNum: string) => `${oldNum.padStart(4)} ${newNum.padStart(4)} │ `;
   for (const line of lines) {
-    // `---`/`+++` are file headers only before the first hunk. Inside a hunk they can be
+    const inHunk = oldLeft > 0 || newLeft > 0;
+    // `---`/`+++` are file headers only outside a hunk. Inside a hunk they can be
     // content lines (a removal whose text starts with `--`, an addition starting with `++`).
-    if (!seenHunk && (line.startsWith("+++") || line.startsWith("---"))) {
-      inHunk = false;
+    if (!inHunk && (line.startsWith("+++") || line.startsWith("---"))) {
       rendered.push(`${indent}${styler.bold(styler.gray(line))}`);
       continue;
     }
     if (line.startsWith("@@")) {
-      seenHunk = true;
-      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (match) {
         oldNo = Number(match[1]);
-        newNo = Number(match[2]);
-        inHunk = true;
+        oldLeft = Number(match[2] ?? 1);
+        newNo = Number(match[3]);
+        newLeft = Number(match[4] ?? 1);
       }
       rendered.push(`${indent}${styler.cyan(line)}`);
       continue;
@@ -99,10 +100,14 @@ export function formatUnifiedDiff(diff: string, styler: Styler, indent = "     "
     }
     const sign = line[0];
     if (sign === "+") {
+      newLeft--;
       rendered.push(`${indent}${styler.green(gutter("", String(newNo++)) + line)}`);
     } else if (sign === "-") {
+      oldLeft--;
       rendered.push(`${indent}${styler.red(gutter(String(oldNo++), "") + line)}`);
     } else if (sign === " ") {
+      oldLeft--;
+      newLeft--;
       rendered.push(`${indent}${styler.gray(gutter(String(oldNo++), String(newNo++)) + line)}`);
     } else {
       // Truncation note or other non-diff text.

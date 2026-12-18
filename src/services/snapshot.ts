@@ -189,6 +189,15 @@ export class SnapshotManager {
     return { restored, deleted };
   }
 
+  /** Paths that differ between the snapshot and the working tree. */
+  async changedPaths(snapshot: SnapshotInfo): Promise<string[]> {
+    const current = await this.capture();
+    if (!current || current.repoRoot !== snapshot.repoRoot) throw new Error("o snapshot é de outro repositório");
+    const diff = await runGit(["diff", "--name-status", "--no-renames", "-z", snapshot.tree, current.tree], { cwd: snapshot.repoRoot });
+    if (diff.code !== 0) throw new Error(`git diff falhou: ${diff.stderr.trim()}`);
+    return parseNameStatus(diff.stdout).map((entry) => entry.path);
+  }
+
   /** Unified diff (no colors) between two tree objects. */
   async diffTrees(fromTree: string, toTree: string): Promise<string> {
     const root = await this.repoRoot();

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { tempSiblingPath } from "../fs-util.js";
 import type { ChatMessage, TodoItem } from "../types.js";
+import type { SnapshotInfo } from "./snapshot.js";
 
 /** Conversation ids: the store and the MCP server validate with the same rule. */
 export const VALID_ID = /^[a-z0-9-]{1,64}$/;
@@ -46,6 +47,18 @@ export interface ConversationBody {
   messages: StoredMessage[];
   activities: ToolActivity[];
   todos: TodoItem[];
+  /**
+   * Files before a turn still running when it was saved. Only a crash leaves it in the file: the
+   * save at the end of the turn drops it.
+   */
+  undo?: SnapshotInfo;
+}
+
+function validSnapshot(value: any): SnapshotInfo | undefined {
+  // The hash goes to the git command line.
+  if (typeof value?.tree !== "string" || !/^[0-9a-f]{40,64}$/.test(value.tree)) return undefined;
+  if (typeof value.repoRoot !== "string" || typeof value.capturedAt !== "number") return undefined;
+  return { tree: value.tree, repoRoot: value.repoRoot, capturedAt: value.capturedAt };
 }
 
 export function newRevision(): string {
@@ -114,6 +127,8 @@ function isSummary(value: any): value is ConversationSummary {
  */
 export class ConversationStore {
   private queue: Promise<unknown> = Promise.resolve();
+  /** Where a conflict sent the saves of a session: the ones already queued must follow to the same copy. */
+  private readonly copies = new WeakMap<ReadonlySet<string>, string>();
 
   constructor(private readonly dir: string) {}
 
@@ -174,7 +189,9 @@ export class ConversationStore {
     if (!Array.isArray(body?.history) || !Array.isArray(body?.messages)) {
       throw new Error("arquivo de conversa em formato inválido");
     }
+    const undo = validSnapshot(body.undo);
     return {
+      ...(undo ? { undo } : {}),
       history: completeHistory(body.history),
       messages: body.messages.filter((m: any) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string"),
       activities: Array.isArray(body.activities) ? body.activities : [],
@@ -197,20 +214,25 @@ export class ConversationStore {
   }
 
   /**
-   * Saves the conversation and returns the id it was saved under. `expected` is the
-   * stamp (see `stamp`) this session last saw in the file: when the file has another one, a second
+   * Saves the conversation and returns the id it was saved under. `expected` holds
+   * the stamps (see `stamp`) this session saw or wrote: when the file has another one, a second
    * window (browser and app on the same project) wrote it meanwhile, and saving over it
    * would lose that window's turns. The conversation is then saved as a copy, under a new id.
    * The check runs inside the queue, so a delete or a save already queued comes first.
    */
-  async save(summary: ConversationSummary, body: ConversationBody, expected?: string): Promise<string> {
+  async save(summary: ConversationSummary, body: ConversationBody, expected?: string | ReadonlySet<string>): Promise<string> {
     this.file(summary.id); // validates the id before anything is queued
     let id = summary.id;
     await this.enqueue(async () => {
       await mkdir(this.dir, { recursive: true });
       if (expected !== undefined) {
+        if (typeof expected !== "string") id = this.copies.get(expected) ?? id;
         const header = await this.readHeader(`${id}.jsonl`);
-        if (header && stampOf(header) !== expected) id = newConversationId();
+        const known = header && (typeof expected === "string" ? stampOf(header) === expected : expected.has(stampOf(header)));
+        if (header && !known) {
+          id = newConversationId();
+          if (typeof expected !== "string") this.copies.set(expected, id);
+        }
       }
       const target = this.file(id);
       const temp = tempSiblingPath(target);

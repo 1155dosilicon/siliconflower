@@ -1,9 +1,8 @@
-import { APPROVAL_ADVICE } from "../command-risk.js";
 import { streamChat } from "../llm.js";
 import { buildSubagentPrompt } from "../modes.js";
 import { builtinToolsAsMcp, runBuiltin, isBuiltin, BUILTIN_TOOLS } from "../tools.js";
 import { SKILL_TOOL, loadSkills, readSkillContent } from "../skills.js";
-import { hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission } from "../tool-policy.js";
+import { approvalAdvice, hasReadOnlyUse, isToolAllowedInMode, evaluateToolPermission } from "../tool-policy.js";
 import { resolveHooks, runHook, hookBlockReason } from "../core/hooks.js";
 import { reasoningOptions } from "../reasoning.js";
 import { loadAgents, mergePermissionRules, type AgentDef } from "../agents.js";
@@ -514,7 +513,7 @@ async function runSubagentExecution(
                 result:
                   permission.decision === "deny"
                     ? `[PERMISSÃO NEGADA] ${name} bloqueada${permission.rule ? ` pela regra "${permission.rule}"` : ""}.`
-                    : `[PERMISSÃO NECESSÁRIA] ${name} precisa de aprovação; um subagente não tem terminal. ${APPROVAL_ADVICE}`,
+                    : `[PERMISSÃO NECESSÁRIA] ${name} precisa de aprovação; um subagente não tem terminal. ${approvalAdvice({ toolName: name, args })}`,
                 isError: true,
               };
             }
@@ -558,7 +557,7 @@ async function runSubagentExecution(
                 result:
                   mcpPermission.decision === "deny"
                     ? `[PERMISSÃO NEGADA] ${mcpTool.name} bloqueada${mcpPermission.rule ? ` pela regra "${mcpPermission.rule}"` : ""}.`
-                    : `[PERMISSÃO NECESSÁRIA] ${mcpTool.name} precisa de aprovação; um subagente não tem terminal. ${APPROVAL_ADVICE}`,
+                    : `[PERMISSÃO NECESSÁRIA] ${mcpTool.name} precisa de aprovação; um subagente não tem terminal. ${approvalAdvice({ toolName: mcpTool.name, args, mcpTool })}`,
                 isError: true,
               };
             }

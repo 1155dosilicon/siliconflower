@@ -77,6 +77,8 @@ export interface ShellResult {
   exitCode: number | null;
   timedOut: boolean;
   aborted: boolean;
+  /** Stopped, but a process of the command runs as another user (root, through pkexec) and stays. */
+  rootLeft: boolean;
   error?: string;
 }
 
@@ -86,6 +88,17 @@ export interface ShellResult {
  */
 export function unixShellArgs(command: string): string[] {
   return ["-c", command];
+}
+
+/** Whether the process group still exists but belongs to another user, who alone can end it. */
+function groupIsOutOfReach(pid: number | undefined): boolean {
+  if (!pid) return false;
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 /**
@@ -165,6 +178,7 @@ export function startShell(
         exitCode,
         timedOut,
         aborted,
+        rootLeft: (timedOut || aborted) && groupIsOutOfReach(child.pid),
         error,
       });
     };

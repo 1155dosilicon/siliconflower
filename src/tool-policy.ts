@@ -1,7 +1,8 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import type { McpTool, Mode, PermissionRules } from "./types.js";
 import { globToRegex } from "./glob-util.js";
-import { commandRisk } from "./command-risk.js";
+import { commandRisk, usesTerminalElevation } from "./command-risk.js";
+import { splitCommand } from "./command-split.js";
 
 const PLAN_READ_ONLY_TOOLS = new Set([
   "read_file",
@@ -229,24 +230,76 @@ function requestRisk(req: PermissionRequest): string | undefined {
  * - `mcp:<servidor>/<ferramenta>` (either side may be `*` or omitted);
  * - `command:<glob>` / `shell:<glob>` against `execute_command` (prefix `=` for exact text);
  * - `path:<glob>` against file arguments (relative to cwd; absolute when starting with `/`).
+ * A chained command is checked piece by piece (see evaluateChainedCommand).
  */
 export function evaluateToolPermission(rules: PermissionRules | undefined, req: PermissionRequest): PermissionEvaluation {
+  if (req.toolName === "execute_command" && !req.mcpTool) return evaluateChainedCommand(rules, req);
   for (const [decision, list] of [
     ["deny", rules?.deny],
     ["allow", rules?.allow],
     ["ask", rules?.ask],
   ] as const) {
     for (const rule of list ?? []) {
-      let matched = false;
-      try {
-        matched = ruleMatches(rule, req);
-      } catch {
-        // A broken rule (e.g. a hand-edited invalid glob) is inert instead of failing the tool.
-        matched = false;
-      }
-      if (matched) return { decision, rule, defaulted: false };
+      if (ruleMatchesSafe(rule, req)) return { decision, rule, defaulted: false };
     }
   }
+  return defaultEvaluation(req);
+}
+
+function ruleMatchesSafe(rule: string, req: PermissionRequest): boolean {
+  try {
+    return ruleMatches(rule, req);
+  } catch {
+    // A broken rule (e.g. a hand-edited invalid glob) is inert instead of failing the tool.
+    return false;
+  }
+}
+
+/** A `command:` rule whose `*` covers only part of the text, so it must not cover a second command. */
+function isPartialCommandRule(rule: string): boolean {
+  const prefixed = splitRulePrefix(rule);
+  if (prefixed?.prefix !== "command:" && prefixed?.prefix !== "shell:") return false;
+  return !prefixed.rest.startsWith("=") && !/^\*+$/.test(prefixed.rest);
+}
+
+/**
+ * Permission of a shell command, which may chain several (`a; b`, `a && b`, `$(b)`): `deny` and
+ * `ask` apply when any piece matches; `allow` with a wildcard only when every piece is allowed.
+ */
+function evaluateChainedCommand(rules: PermissionRules | undefined, req: PermissionRequest): PermissionEvaluation {
+  const { parts, opaque } = splitCommand(String(req.args.command ?? ""));
+  const pieces = parts.map((command) => ({ ...req, args: { ...req.args, command } }));
+  const find = (list: string[] | undefined, targets: PermissionRequest[]) =>
+    list?.find((rule) => targets.some((target) => ruleMatchesSafe(rule, target)));
+
+  const denied = find(rules?.deny, [req, ...pieces]);
+  if (denied !== undefined) return { decision: "deny", rule: denied, defaulted: false };
+
+  const allow = rules?.allow ?? [];
+  const whole = find(allow.filter((rule) => !isPartialCommandRule(rule)), [req]);
+  if (whole !== undefined) return { decision: "allow", rule: whole, defaulted: false };
+  const allowedBy = pieces.map((piece) => (opaque ? undefined : find(allow, [piece])));
+  if (allowedBy.length > 0 && allowedBy.every((rule) => rule !== undefined)) {
+    return { decision: "allow", rule: allowedBy[0]!, defaulted: false };
+  }
+
+  const asked = find(rules?.ask, [req, ...pieces.filter((_, index) => allowedBy[index] === undefined)]);
+  if (asked !== undefined) return { decision: "ask", rule: asked, defaulted: false };
+  return defaultEvaluation(req);
+}
+
+/** Whether every `sudo`/`su`/`doas` of the command is released by an `allow` rule that names it. */
+export function isElevationAllowed(allow: string[] | undefined, command: string): boolean {
+  const rules = (allow ?? []).filter((rule) => /^(?:command|shell):.*\b(?:sudo|doas|su)\b/i.test(rule));
+  const matches = (text: string, list: string[]) =>
+    list.some((rule) => ruleMatchesSafe(rule, { toolName: "execute_command", args: { command: text } }));
+  if (matches(command, rules.filter((rule) => !isPartialCommandRule(rule)))) return true;
+  const { parts, opaque } = splitCommand(command);
+  const elevated = parts.filter(usesTerminalElevation);
+  return !opaque && elevated.length > 0 && elevated.every((part) => matches(part, rules));
+}
+
+function defaultEvaluation(req: PermissionRequest): PermissionEvaluation {
   const reason = requestRisk(req);
   return { decision: defaultPermission(req), ...(reason ? { reason } : {}), defaulted: true };
 }
@@ -310,4 +363,13 @@ export function validatePermissionRule(raw: string): string | undefined {
 export function rememberedPermissionRule(req: PermissionRequest): string {
   if (req.toolName === "execute_command") return `command:=${String(req.args.command ?? "").trim()}`;
   return req.toolName;
+}
+
+/** Ends a refusal for lack of approval: without it, models went looking for a way around the rule. */
+export function approvalAdvice(req: PermissionRequest): string {
+  const rule = rememberedPermissionRule(req);
+  // A long or multi-line command does not fit in a rule typed by the user.
+  const shown = validatePermissionRule(rule) ? "command:=<comando exato>" : rule;
+  const scope = req.toolName === "execute_command" ? "só esse comando" : "essa ferramenta";
+  return `Pare aqui e não tente contornar (outro comando equivalente, editar a configuração): diga ao usuário o que precisa ser aprovado. Ele pode repetir o pedido na CLI interativa ou liberar ${scope} com /permissions allow ${shown}.`;
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test, afterAll, afterEach } from "bun:test";
 import { writeFile, readFile, rm, readdir, mkdir } from "node:fs/promises";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { runShell, withoutSecrets } from "../src/shell.js";
@@ -3292,6 +3293,65 @@ describe("administrador e instalações", () => {
     expect(pkexecFailureNote("ls", 126)).toBeUndefined();
   });
 
+  test("allow com * não libera um segundo comando encadeado", () => {
+    const rules = { allow: ["command:pkexec apt*", "command:git *"], ask: ["command:git push*"] };
+    const decide = (command: string) => evaluateToolPermission(rules, { toolName: "execute_command", args: { command } }).decision;
+    for (const command of [
+      "pkexec apt update; pkexec id",
+      "pkexec apt update && pkexec id",
+      "pkexec apt update || pkexec id",
+      "pkexec apt update | pkexec id",
+      "pkexec apt update & pkexec id",
+      "pkexec apt update\npkexec id",
+      "pkexec apt update $(pkexec id)",
+      'pkexec apt update "$(pkexec id)"',
+      "pkexec apt update `pkexec id`",
+      "pkexec apt update <(pkexec id)",
+      "pkexec apt update # '\npkexec id # '",
+      "pkexec apt update $'\\'' ; pkexec id # '",
+      "pkexec apt update <<E\n'\nE\npkexec id #'",
+      "(pkexec apt update); pkexec id",
+    ]) {
+      expect([command, decide(command)]).toEqual([command, "ask"]);
+    }
+    for (const command of [
+      "pkexec apt update",
+      "pkexec apt update && pkexec apt install -y jq",
+      "pkexec apt update 2>&1",
+      "pkexec apt update &> saida.txt",
+      "pkexec apt install 'a;b' \"c && d\" e\\;f",
+      "git status && pkexec apt update",
+      "git log --format='%h | %s'",
+    ]) {
+      expect([command, decide(command)]).toEqual([command, "allow"]);
+    }
+    const exact = "pkexec apt update; pkexec id";
+    expect(evaluateToolPermission({ allow: [`command:=${exact}`] }, { toolName: "execute_command", args: { command: exact } }).decision).toBe("allow");
+    expect(evaluateToolPermission({ allow: ["command:*"] }, { toolName: "execute_command", args: { command: exact } }).decision).toBe("allow");
+  });
+
+  test("deny e ask valem para cada comando encadeado", () => {
+    const decide = (rules: { deny?: string[]; ask?: string[] }, command: string) =>
+      evaluateToolPermission(rules, { toolName: "execute_command", args: { command } }).decision;
+    for (const command of ["rm x", "echo a; rm x", "echo a && rm x", "echo $(rm x)", "(rm x)", "if true; then rm x; fi", "cd a\nrm x"]) {
+      expect([command, decide({ deny: ["command:rm*"] }, command)]).toEqual([command, "deny"]);
+      expect([command, decide({ ask: ["command:rm*"] }, command)]).toEqual([command, "ask"]);
+    }
+    expect(decide({ deny: ["command:rm*"] }, "echo 'a; rm x'")).toBe("allow");
+  });
+
+  test("regra que cita sudo só libera o comando da regra", async () => {
+    if (process.getuid?.() === 0) return; // root needs no elevation
+    const refused = async (allow: string[], command: string) =>
+      (await runBuiltin("execute_command", { command }, { cwd: tmpdir(), config: { permissions: { allow } } as unknown as AppConfig })).result.includes("não funcionam aqui");
+    // `--version` runs without a password and changes nothing.
+    expect(await refused(["command:sudo --version*"], "sudo --version")).toBe(false);
+    expect(await refused(["command:sudo *"], "sudo --version && sudo --version")).toBe(false);
+    expect(await refused(["command:sudo apt*"], "sudo --version")).toBe(true);
+    expect(await refused(["command:sudo --version*"], "sudo --version; su --version")).toBe(true);
+    expect(await refused(["command:echo sudo"], "sudo --version")).toBe(true);
+  });
+
   test("o config.json padrão fica bloqueado mesmo com outra pasta de dados", () => {
     expect(isPathBlocked(join(homedir(), ".siliconflower", "config.json"))).toBe(true);
     expect(isPathBlocked(join(tmpdir(), "projeto", "config.json"))).toBe(false);
@@ -3303,5 +3363,156 @@ describe("administrador e instalações", () => {
     expect(res.timedOut).toBe(true);
     expect(res.stdout).toContain("antes");
     expect(Date.now() - started).toBeLessThan(5000);
+  });
+});
+
+describe("turno cortado por uma queda", () => {
+  const repo = (name: string): string => {
+    const dir = join(tmp, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "base.txt"), "base\n");
+    for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]]) spawnSync("git", args, { cwd: dir });
+    return dir;
+  };
+  const until = async (check: () => boolean) => {
+    for (let i = 0; i < 400 && !check(); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(check()).toBe(true);
+  };
+
+  test("a mensagem, os passos prontos e o /undo sobrevivem", async () => {
+    const cwd = repo("queda");
+    const fake = await startFakeProvider([
+      { kind: "text", text: "primeira" },
+      { kind: "tool_calls", calls: [{ name: "write_file", arguments: { path: join(cwd, "novo.txt"), content: "novo\n" } }] },
+      { kind: "text", text: "lento ".repeat(200), chunks: 200, chunkDelayMs: 100 },
+    ]);
+    const config = { baseURL: fake.baseURL, apiKey: "k", model: "fake", reasoning: "none", mcpServers: {} } as unknown as AppConfig;
+    const store = join(tmp, "queda-conversas");
+    const crashed = new AgentSession(config, {}, { cwd, store: new ConversationStore(store) });
+    try {
+      await crashed.send("um");
+      const turn = crashed.send("dois");
+      await until(() => crashed.getState().liveText.includes("lento"));
+
+      // What another process finds on disk if this one dies now.
+      const reopened = new AgentSession(config, {}, { cwd, store: new ConversationStore(store) });
+      await reopened.loadConversations({ resumeLatest: true });
+      const shown = reopened.getState().messages.map((m) => m.content);
+      expect(shown.slice(0, 3)).toEqual(["um", "primeira", "dois"]);
+      expect(shown.at(-1)).toContain("turno interrompido");
+
+      const first = await reopened.undoLastTurn();
+      expect(first.ok).toBe(false);
+      expect(first.detail).toContain("novo.txt");
+      expect(existsSync(join(cwd, "novo.txt"))).toBe(true);
+
+      fake.enqueue({ kind: "text", text: "sigo" });
+      await reopened.send("continua");
+      const sent = JSON.stringify(fake.requests.at(-1)!.messages);
+      expect(sent).toContain("dois");
+      expect(sent).toContain("write_file");
+      expect(await reopened.undoLastTurn()).toMatchObject({ ok: true });
+      expect(await reopened.undoLastTurn()).toMatchObject({ ok: true, deleted: ["novo.txt"] });
+      expect(existsSync(join(cwd, "novo.txt"))).toBe(false);
+
+      crashed.cancel();
+      await turn;
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  test("o turno que termina não deixa rascunho nem vira cópia", async () => {
+    const cwd = repo("sem-queda");
+    const calls = Array.from({ length: 6 }, (_, i): FakeScript => ({ kind: "tool_calls", calls: [{ name: "write_file", arguments: { path: join(cwd, `${i}.txt`), content: "x" } }] }));
+    const fake = await startFakeProvider([...calls, { kind: "text", text: "fim" }]);
+    const config = { baseURL: fake.baseURL, apiKey: "k", model: "fake", reasoning: "none", mcpServers: {} } as unknown as AppConfig;
+    const store = new ConversationStore(join(tmp, "sem-queda-conversas"));
+    try {
+      const session = new AgentSession(config, {}, { cwd, store });
+      await session.send("faça");
+      await session.send("de novo");
+      const { items } = await store.list();
+      expect(items).toHaveLength(1);
+      const body = await store.load(items[0]!.id);
+      expect(body.undo).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain("turno interrompido");
+      expect(body.messages.map((m) => m.content)).toEqual(["faça", "fim", "de novo", "ok"]);
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+});
+
+describe("conflito entre janelas com rascunhos", () => {
+  test("o rascunho e o fim do turno vão para a mesma cópia", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "sf-conflito-"));
+    const fake = await startFakeProvider();
+    const config = { baseURL: fake.baseURL, apiKey: "k", model: "fake", reasoning: "none", mcpServers: {} } as unknown as AppConfig;
+    const dir = join(cwd, "conversas");
+    try {
+      const a = new AgentSession(config, {}, { cwd, store: new ConversationStore(dir) });
+      await a.send("início");
+      const id = a.getState().conversationId!;
+      const b = new AgentSession(config, {}, { cwd, store: new ConversationStore(dir) });
+      await b.resumeConversation(id);
+      await b.send("da janela B");
+      await a.send("da janela A");
+      await a.send("A de novo");
+      const { items } = await new ConversationStore(dir).list();
+      expect(items).toHaveLength(2);
+      const texts = async (key: string) => (await new ConversationStore(dir).load(key)).messages.map((m) => m.content);
+      expect(await texts(id)).toEqual(["início", "ok", "da janela B", "ok"]);
+      expect(await texts(a.getState().conversationId!)).toEqual(["início", "ok", "da janela A", "ok", "A de novo", "ok"]);
+    } finally {
+      await fake.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("recusas e diff", () => {
+  test("a recusa sugere uma regra que libera mesmo a ferramenta", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "sf-recusa-"));
+    const fake = await startFakeProvider([{ kind: "tool_calls", calls: [{ name: "delete_path", arguments: { path: join(cwd, "a"), confirm: true } }] }]);
+    const config = { baseURL: fake.baseURL, apiKey: "k", model: "fake", reasoning: "none", mcpServers: {} } as unknown as AppConfig;
+    try {
+      const session = new AgentSession(config, {}, { cwd, interactive: false });
+      await session.send("apague");
+      const refusal = JSON.stringify(fake.requests.at(-1)!.messages);
+      const rule = /\/permissions allow (\S+)\./.exec(refusal)?.[1] ?? "";
+      const request = { toolName: "delete_path", args: { path: "a" }, destructive: true };
+      expect(evaluateToolPermission({ allow: [rule] }, request).decision).toBe("allow");
+    } finally {
+      await fake.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("pkexec encerrado sem autorização não diz que segue como administrador", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "sf-pkexec-"));
+    writeFileSync(join(bin, "pkexec"), "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 300);
+      const res = await runBuiltin("execute_command", { command: "pkexec true" }, { cwd: bin, signal: controller.signal });
+      expect(res.isError).toBe(true);
+      expect(res.result).not.toContain("continuar rodando");
+      expect(res.result).not.toContain("continua rodando");
+    } finally {
+      process.env.PATH = path;
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test("o diff de vários arquivos não numera os cabeçalhos", () => {
+    const file = (name: string) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1,2 +1,2 @@\n um\n--- velho\n+++ novo`;
+    const out = formatUnifiedDiff(`${file("a")}\n${file("b")}`, createStyler(false), "").split("\n");
+    expect(out).toContain("--- a/b");
+    expect(out).toContain("+++ b/b");
+    // Content that looks like a header is still content.
+    expect(out.filter((line) => line.includes("│ --- velho"))).toHaveLength(2);
   });
 });

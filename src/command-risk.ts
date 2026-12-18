@@ -40,10 +40,6 @@ export function commandRisk(command: string): string | undefined {
   return undefined;
 }
 
-/** Ends a refusal for lack of approval: without it, models went looking for a way around the rule. */
-export const APPROVAL_ADVICE =
-  "Pare aqui e não tente contornar (outro comando equivalente, editar a configuração): diga ao usuário o que precisa ser aprovado. Ele pode repetir o pedido na CLI interativa ou liberar só esse comando com /permissions allow command:=<comando exato>.";
-
 /** Answer to a refused `sudo`, so the next call gets it right. */
 export function elevationAdvice(env: NodeJS.ProcessEnv = process.env): string {
   if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
@@ -58,4 +54,12 @@ export function pkexecFailureNote(command: string, exitCode: number | null): str
   if (exitCode === 126) return "O usuário fechou a janela da senha: não repita o comando sem falar com ele.";
   if (exitCode === 127) return "O pkexec não obteve autorização (o usuário fechou a janela da senha, errou a senha ou não há agente gráfico) ou o comando não existe. Não repita o comando sem falar com ele.";
   return undefined;
+}
+
+/** What is left of a `pkexec` command that was stopped: root processes cannot be killed by the user. */
+export function pkexecStoppedNote(command: string, res: { timedOut: boolean; aborted: boolean; rootLeft: boolean }): string | undefined {
+  if (!usesPkexec(command) || !(res.timedOut || res.aborted)) return undefined;
+  if (res.rootLeft) return "O comando continua rodando como administrador: só o root consegue encerrá-lo. Confira antes de repetir.";
+  if (res.aborted) return undefined;
+  return "Nada ficou rodando como administrador: provavelmente a senha não foi digitada a tempo. Não repita o comando sem falar com o usuário.";
 }
