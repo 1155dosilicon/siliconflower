@@ -6,7 +6,7 @@ import { formatTokenCount } from "../context.js";
 import { tailLogs } from "../logger.js";
 import { MODES, type Mode } from "../modes.js";
 import { reasoningLabel, reasoningOptions } from "../reasoning.js";
-import { catalogSummary } from "../providers/catalog.js";
+import { CHAT_MODELS, isChatModel, modelNotice } from "../providers/catalog.js";
 import type { AgentSession } from "../session.js";
 import { loadSkills } from "../skills.js";
 import { REASONING_LEVELS, type ReasoningLevel } from "../types.js";
@@ -302,13 +302,19 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
             write(`  ${s.cyan(role.padEnd(11))} ${model}${profiles[role] ? s.gray(" (perfil)") : s.gray(" (herda o principal)")}\n`);
           }
         }
-        write(`${s.gray("Catálogo: ")}${catalogSummary().map((m) => m.id).join(", ")}\n`);
+        write(`${s.gray("Modelos testados: ")}${CHAT_MODELS.join(", ")}\n`);
         write(s.gray("Use /model <id> para trocar o modelo principal."));
         write("\n");
         return "handled";
       }
+      const notice = modelNotice(arg);
+      if (!isChatModel(arg)) {
+        write(s.red(`${notice}\n`));
+        return "handled";
+      }
       if (session.setModel(arg)) {
         write(s.green(`Modelo atual: ${session.getState().model}\n`));
+        if (notice) write(s.yellow(`${notice}\n`));
       } else {
         write(s.red("Não foi possível trocar o modelo agora (turno em andamento ou id vazio).\n"));
       }
@@ -621,7 +627,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
 
     case "/reasoning": {
       const activeModel = session.getState().model;
-      const available = reasoningOptions(session.config.baseURL, activeModel);
+      const available = reasoningOptions(activeModel);
       if (!arg) {
         session.cycleReasoning();
       } else {
@@ -633,7 +639,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         session.setReasoning(level);
       }
       const cur = session.getState().reasoning;
-      write(s.gray(`Raciocínio atual: ${reasoningLabel(cur, session.config.baseURL, activeModel)} (${cur})\n`));
+      write(s.gray(`Raciocínio atual: ${reasoningLabel(cur, activeModel)} (${cur})\n`));
       return "handled";
     }
 

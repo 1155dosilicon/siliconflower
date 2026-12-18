@@ -32,7 +32,7 @@ describe("M11 — preço por modelo separado no catálogo", () => {
     expect(modelSpec("Qwen/Qwen3.7-Plus")?.id).toBe("qwen3.7");
     expect(modelSpec("glm-5.4")?.id).toBe("glm-5.4");
     expect(modelSpec("GLM-4.6")?.id).toBe("glm");
-    expect(modelSpec("mimo-v2.6-pro")?.id).toBe("mimo-v2.6");
+    expect(modelSpec("mimo-v2.6-pro")).toBeUndefined();
     expect(contextWindowFor("glm-5.4")).toBe(1_000_000);
     expect(contextWindowFor("glm-4.6")).toBe(200_000);
     // Removed vendors are no longer in the catalog.
@@ -91,7 +91,7 @@ describe("M14 — provider-check usa sempre Chat Completions OpenAI-compatible",
     expect(check.ok).toBe(true);
     expect(calls[0]?.url).toBe("https://api.anthropic.com/v1/chat/completions");
     expect(calls[0]?.headers.Authorization).toBe("Bearer k-123456789");
-    expect(calls[0]?.body.max_tokens).toBe(16);
+    expect(calls[0]?.body.max_completion_tokens).toBe(16);
     expect(Array.isArray(calls[0]?.body.messages)).toBe(true);
   });
 
@@ -116,7 +116,7 @@ describe("M14 — provider-check usa sempre Chat Completions OpenAI-compatible",
       ),
     ]);
     const check = await checkProvider(
-      { baseURL: "https://api.siliconflow.cn/v1", apiKey: "k-123456789", model: "deepseek-ai/DeepSeek-V4-Pro" },
+      { baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", apiKey: "k-123456789", model: "deepseek-ai/DeepSeek-V4-Pro" },
       fetchImpl
     );
     expect(check.ok).toBe(false);

@@ -10,6 +10,7 @@ import { getDefaultShell } from "./platform.js";
 import { findProject } from "./project.js";
 import { resolveProfileModel } from "./providers/profiles.js";
 import { checkProvider } from "./provider-check.js";
+import { isInvalidWorkspace } from "./providers/errors.js";
 import { ConversationStore } from "./services/conversations.js";
 import { describeFailure, runShell } from "./shell.js";
 import { loadSkills, skillsDir } from "./skills.js";
@@ -173,7 +174,7 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
         ...check,
         status: "fail",
         detail: `${where}; o endereço base "${config.baseURL}" não é uma URL http(s)`,
-        hint: "Use o endereço da API do provedor, que normalmente termina em /v1 (por exemplo, https://api.siliconflow.cn/v1).",
+        hint: "Use o endereço da Alibaba, que termina em /compatible-mode/v1 (ex.: https://dashscope-intl.aliyuncs.com/compatible-mode/v1).",
       },
       config,
       usable: false,
@@ -184,9 +185,11 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
   return { check: { ...check, status: "ok", detail: `${where}; modelo ${model} em ${host}`, items }, config, usable: true };
 }
 
+const WORKSPACE_HINT = "Este endereço não existe na Alibaba: confira o endereço base no painel e rode `siliconflower config`.";
+
 function providerHint(status: number | undefined): string {
   if (status === 401 || status === 403) return "Confira a chave de API (`siliconflower config`) e a variável SILICONFLOWER_API_KEY, se estiver definida.";
-  if (status === 404) return "Confira o endereço base (normalmente termina em /v1) e o nome exato do modelo.";
+  if (status === 404) return "Confira o endereço base (termina em /compatible-mode/v1) e o nome exato do modelo.";
   if (status === 429) return "O provedor recusou por limite de uso ou falta de saldo: confira a sua conta nele.";
   if (status !== undefined && status >= 500) return "O problema está no provedor: tente de novo mais tarde.";
   if (status === undefined) return "Confira a internet, o proxy e o endereço base.";
@@ -199,7 +202,7 @@ async function checkProviderAccess(config: AppConfig | null, usable: boolean, of
   if (offline) return { ...check, status: "skip", detail: "não testado (--offline)" };
   const result = await checkProvider({ ...config, model: resolveProfileModel(config, "main") }, fetchImpl);
   if (result.ok) return { ...check, status: "ok", detail: result.message };
-  return { ...check, status: "fail", detail: result.message, hint: providerHint(result.status) };
+  return { ...check, status: "fail", detail: result.message, hint: isInvalidWorkspace(result.message) ? WORKSPACE_HINT : providerHint(result.status) };
 }
 
 /**

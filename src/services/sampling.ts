@@ -61,8 +61,8 @@ const AUDIO_EXT: Record<string, string> = {
 
 /**
  * Converts the sampling messages into the internal history: text stays text, images become
- * media, and audio becomes media only when the configured endpoint accepts audio (MiMo or
- * Qwen-Omni); otherwise the model gets a note saying it was omitted.
+ * media, and audio becomes media only when the configured model accepts audio
+ * (Qwen-Omni); otherwise the model gets a note saying it was omitted.
  */
 export function samplingMessagesToChat(messages: SamplingMessage[], allowAudio = false): ChatMessage[] {
   const out: ChatMessage[] = [];
@@ -118,7 +118,7 @@ export function resolveSamplingModel(config: AppConfig, preferences?: SamplingRe
 export function samplingOutputLimit(config: AppConfig, maxTokens: unknown, model: string = config.model): number {
   // Sampling turns thinking off, so the lower no-thinking ceiling applies to models such as
   // qwen4-max; the requested maxTokens is small in practice, this only keeps it honest.
-  const budget = outputBudget(config.baseURL, model, false);
+  const budget = outputBudget(model, false);
   const asked = Number(maxTokens);
   const wanted = Number.isFinite(asked) && asked > 0 ? Math.floor(asked) : DEFAULT_SAMPLING_MAX_TOKENS;
   return Math.max(1, Math.min(wanted, budget));
@@ -142,11 +142,8 @@ export async function sampleViaProvider(
 
   try {
     const client = new OpenAI({ baseURL: callConfig.baseURL, apiKey: callConfig.apiKey, maxRetries: 0 });
-    // A sampling request does not need reasoning; the Chinese families get the same disable
-    // parameter a real turn sends (a forced-thinking model simply omits it). A gateway that
-    // refuses the parameter or the token name is retried with the adjustment.
+    // A sampling request does not need reasoning (a model that only thinks is left as it is).
     const state = initialOneShotParams({
-      baseURL: callConfig.baseURL,
       model,
       reasoning: "none",
       maxTokens: outputLimit,
@@ -163,8 +160,8 @@ export async function sampleViaProvider(
         { signal }
       )
     );
-    if (state.adjustments.length) {
-      await log("warn", `Sampling MCP: provedor recusou parâmetro; ajustado (${state.adjustments.join(", ")})`);
+    if (state.reasoningDropped) {
+      await log("warn", "Sampling MCP: o modelo recusou os parâmetros de raciocínio; repetido sem eles");
     }
     const text = res.choices?.[0]?.message?.content?.trim() ?? undefined;
     if (!text) {

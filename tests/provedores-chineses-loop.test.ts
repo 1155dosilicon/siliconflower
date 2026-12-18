@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compressHistory, estimateMessagesTokens } from "../src/context.js";
 import { streamChat } from "../src/llm.js";
-import { keepsAssistantReasoning, keepsToolCallReasoning } from "../src/reasoning.js";
+import { keepsReasoning } from "../src/reasoning.js";
 import { AgentSession } from "../src/session.js";
 import { ConversationStore, type ConversationBody } from "../src/services/conversations.js";
 import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.js";
@@ -14,7 +14,7 @@ import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.
  * - o histórico inteiro (system, tools, mensagens, reasoning_content integral) é reenviado a
  *   cada passo do loop, para o cache de prefixo do provedor continuar acertando;
  * - compressão determinística e semântica nunca encurtam o raciocínio preservado: DeepSeek,
- *   Qwen, GLM e MiMo mantêm o reasoning_content de todo assistant;
+ *   Qwen e GLM mantêm o reasoning_content de todo assistant;
  * - conversa salva (inclusive já compactada) retomada em outra sessão reenvia o reasoning
  *   integral do histórico retomado e mantém o prefixo estável.
  */
@@ -32,9 +32,9 @@ afterAll(() => {
 });
 
 interface ModelCase {
-  family: "deepseek" | "qwen" | "glm" | "mimo";
+  family: "deepseek" | "qwen" | "glm";
   model: string;
-  /** Contrato de keepsAssistantReasoning: as quatro famílias preservam todo assistant (MiMo incluso). */
+  /** As três famílias preservam o raciocínio de todo assistant. */
   keepsAllReasoning: boolean;
 }
 
@@ -42,7 +42,6 @@ const CASES: ModelCase[] = [
   { family: "deepseek", model: "deepseek-v4.1-flash", keepsAllReasoning: true },
   { family: "qwen", model: "qwen4-max", keepsAllReasoning: true },
   { family: "glm", model: "glm-5.4", keepsAllReasoning: true },
-  { family: "mimo", model: "mimo-v2.6-pro", keepsAllReasoning: true },
 ];
 
 function appConfig(baseURL: string, model: string, extra: Partial<AppConfig> = {}): AppConfig {
@@ -207,8 +206,7 @@ describe("loop de ferramentas com 3+ passos", () => {
   for (const testCase of CASES) {
     test(`${testCase.family}: 3 chamadas + resposta final reenviam o prefixo completo e o reasoning_content integral`, async () => {
       // O contrato é o das funções de reasoning.ts, não uma suposição do teste.
-      expect(keepsToolCallReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(true);
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
 
       const steps = [
         { reasoning: `RACIOCINIO-LOOP-C1-${testCase.family}: ` + "a".repeat(200), id: "call-c1", path: "c1.txt" },
@@ -251,22 +249,12 @@ describe("loop de ferramentas com 3+ passos", () => {
           expect(body.tools).toEqual(bodies[0]!.tools);
           expect(JSON.stringify(body.tools)).toContain('"name":"read_file"');
           // Parâmetro de pensamento/effort de cada família, mantido em todos os passos.
-          if (testCase.family === "qwen") {
-            expect(body.enable_thinking).toBe(true);
-            expect(body.thinking).toBeUndefined();
-          } else {
-            expect(body.thinking).toEqual({ type: "enabled" });
-            expect(body.enable_thinking).toBeUndefined();
-          }
-          if (testCase.family === "mimo") expect(body.reasoning_effort).toBeUndefined();
-          else expect(body.reasoning_effort).toBe("high");
-          // Nome do parâmetro de limite de saída: MiMo só documenta max_completion_tokens; as
-          // demais famílias usam max_tokens. O mesmo nome e valor em todos os passos.
-          const tokenParam = testCase.family === "mimo" ? "max_completion_tokens" : "max_tokens";
-          const otherTokenParam = testCase.family === "mimo" ? "max_tokens" : "max_completion_tokens";
-          expect(body[tokenParam]).toBeGreaterThan(0);
-          expect(body[tokenParam]).toBe(bodies[0]![tokenParam]);
-          expect(body[otherTokenParam]).toBeUndefined();
+          expect(body.enable_thinking).toBe(true);
+          expect(body.thinking).toBeUndefined();
+          expect(body.reasoning_effort).toBe("high");
+          expect(body.max_completion_tokens).toBeGreaterThan(0);
+          expect(body.max_completion_tokens).toBe(bodies[0]!.max_completion_tokens);
+          expect(body.max_tokens).toBeUndefined();
         }
 
         // Prefixo exato: cada requisição é a anterior + assistant(tool_call) + resultado tool.
@@ -334,7 +322,7 @@ describe("loop de ferramentas com 3+ passos", () => {
         const doneAssistants = (done.messages ?? []).filter((m) => m.role === "assistant");
         expect(doneAssistants.length).toBe(4);
         expect(doneAssistants.slice(0, 3).map((m) => m.reasoning)).toEqual(steps.map((step) => step.reasoning));
-        // As quatro famílias preservam também o reasoning do assistant final sem tool call.
+        // As três famílias preservam também o reasoning do assistant final sem tool call.
         expect(doneAssistants[3]!.reasoning).toBe(finalReasoning);
       } finally {
         provider.stop();
@@ -383,7 +371,7 @@ describe("loop de ferramentas com 3+ passos", () => {
         }
 
         // O passo de tool call não trouxe reasoning; a mensagem ainda vai completa com o campo
-        // vazio (as quatro famílias exigem reasoning_content no assistant que precede o tool).
+        // vazio (as três famílias exigem reasoning_content no assistant que precede o tool).
         const toolCallAssistant = second.messages[first.messages.length]!;
         expect(toolCallAssistant.role).toBe("assistant");
         expect(toolCallAssistant.tool_calls?.[0]?.id).toBe("call-sem-raciocinio");
@@ -455,8 +443,8 @@ function assertKeptReasoningIntact(messages: ChatMessage[]): void {
     const expected = expectedDirectReasoning(assistant);
     expect(expected).toBeDefined();
     if (assistant.toolCalls?.length) toolCallAssistants++;
-    // DeepSeek/Qwen/GLM/MiMo: todo assistant mantido conserva o reasoning integral, com ou sem
-    // tool call (keepAssistantReasoning nas quatro famílias).
+    // DeepSeek/Qwen/GLM: todo assistant mantido conserva o reasoning integral, com ou sem
+    // tool call (keepReasoning nas três famílias).
     expect(assistant.reasoning).toBe(expected!);
   }
   expect(toolCallAssistants).toBeGreaterThan(0);
@@ -465,11 +453,11 @@ function assertKeptReasoningIntact(messages: ChatMessage[]): void {
 describe("compressHistory preserva o raciocínio integral", () => {
   for (const testCase of CASES) {
     test(`${testCase.family}: turnos antigos são descartados sem tool órfão e o reasoning mantido fica byte a byte idêntico`, () => {
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const history = directHistory(8);
-      // As quatro famílias (MiMo incluso) usam keepAssistantReasoning; o keepToolCallReasoning
+      // As três famílias usam keepReasoning; o keepReasoning
       // continua true (e cobre a mensagem de tool call mesmo que o flag de todo assistant mude).
-      const out = compressHistory(history, 1800, { keepAssistantReasoning: true });
+      const out = compressHistory(history, 1800, { keepReasoning: true });
 
       // O orçamento foi estourado e o começo foi descartado com a nota que avisa o modelo.
       expect(out.length).toBeLessThan(history.length);
@@ -505,7 +493,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
     });
   }
 
-  test("resposta antiga longa tem o conteúdo encurtado sem tocar no reasoning (quatro famílias)", () => {
+  test("resposta antiga longa tem o conteúdo encurtado sem tocar no reasoning (três famílias)", () => {
     const OLD_CALL_REASONING = "RACIOCINIO-ANTIGO-CHAMADA: " + "r".repeat(400);
     const OLD_FINAL_REASONING = "RACIOCINIO-ANTIGO-FINAL: " + "f".repeat(100);
     const history: ChatMessage[] = [
@@ -552,7 +540,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
     }
 
     for (const testCase of CASES) {
-      const out = compressHistory(history, 1600, { keepAssistantReasoning: true });
+      const out = compressHistory(history, 1600, { keepReasoning: true });
       expect(estimateMessagesTokens(out)).toBeLessThanOrEqual(1600);
       expectCompleteChatHistory(out);
       // O turno antigo continuou no histórico (não foi descartado), mas com o conteúdo reduzido.
@@ -564,7 +552,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
       expect(oldFinal.role).toBe("assistant");
       expect(oldFinal.content.length).toBeLessThan(2000);
       expect(oldFinal.content).toContain("Resposta antiga reduzida");
-      // O reasoning fica integral em todas as famílias, no tool call e no assistant final (MiMo incluso).
+      // O reasoning fica integral em todas as famílias, no tool call e no assistant final.
       expect(oldCall.reasoning).toBe(OLD_CALL_REASONING);
       expect(oldFinal.reasoning).toBe(OLD_FINAL_REASONING);
 
@@ -635,7 +623,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
 
   for (const testCase of CASES) {
     test(`${testCase.family}: compactação determinística dentro do streamChat não encurta reasoning nem gera tool órfão`, async () => {
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const streamBodies: WireBody[] = [];
       const summaryBodies: WireBody[] = [];
       const provider = startFakeProvider((body) => {
@@ -685,7 +673,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
         expect(JSON.stringify(first)).toContain(loopFinalReasoning(LOOPS));
 
         // Em toda requisição, nenhum reasoning encurtado: o texto é o original completo,
-        // inclusive no assistant final sem tool call (MiMo preserva todo assistant).
+        // inclusive no assistant final sem tool call.
         for (const request of [first, second]) {
           for (const message of request.messages) {
             if (message.role !== "assistant") continue;
@@ -732,8 +720,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
 
   for (const testCase of CASES) {
     test(`${testCase.family}: fallback determinístico do /compact preserva o reasoning e mantém o histórico válido`, async () => {
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
-      expect(keepsToolCallReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(true);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const convDir = tempDir("sf-loop-conv-");
       const cwd = tempDir("sf-loop-cwd-");
       // Resultados de ferramenta grandes (~2,4K tokens cada) para o histórico passar do alvo
@@ -803,8 +790,8 @@ describe("compressHistory preserva o raciocínio integral", () => {
         expect(provider.bodies.every((body) => body.stream === true)).toBe(true);
 
         // O fallback determinístico respeita as flags de preservação do modelo: o reasoning de
-        // todo assistant fica integral nas quatro famílias (MiMo incluso, com
-        // keepAssistantReasoning = true).
+        // todo assistant fica integral nas três famílias (com
+        // keepReasoning = true).
         const afterCompact = readSavedConversation(convDir, id);
         const history = afterCompact.body.history;
         expect(history.map((message) => message.role)).toEqual([
@@ -849,8 +836,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
 describe("reasoning gigante do passo atual acima do orçamento", () => {
   for (const testCase of CASES) {
     test(`${testCase.family}: descarta o reasoning que sozinho estoura, mas preserva o pedido atual e o resultado pequeno`, async () => {
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
-      expect(keepsToolCallReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(true);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const HUGE_REASONING = `RACIOCINIO-GIGANTE-${testCase.family}: ` + "g".repeat(80_000);
       const SMALL_RESULT = "conteudo pequeno do arquivo";
 
@@ -877,9 +863,9 @@ describe("reasoning gigante do passo atual acima do orçamento", () => {
         },
         { role: "tool", toolCallId: "call-gigante", toolName: "read_file", content: SMALL_RESULT },
       ];
-      // Mesmo com todo assistant preservado (keepAssistantReasoning nas quatro famílias), o
+      // Mesmo com todo assistant preservado (keepReasoning nas três famílias), o
       // último recurso descarta o reasoning quando uma única mensagem sozinha estoura o orçamento.
-      const out = compressHistory(history, 20_000, { keepAssistantReasoning: true });
+      const out = compressHistory(history, 20_000, { keepReasoning: true });
       expect(estimateMessagesTokens(out)).toBeLessThanOrEqual(20_000);
       expectCompleteChatHistory(out);
       expect(out.map((message) => message.role)).toEqual(["user", "user", "assistant", "tool"]);
@@ -972,8 +958,7 @@ function prepareProject(): string {
 describe("retomada de conversa salva", () => {
   for (const testCase of CASES) {
     test(`${testCase.family}: retomar a conversa reenvia o reasoning_content integral e mantém o prefixo`, async () => {
-      expect(keepsToolCallReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(true);
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const convDir = tempDir("sf-loop-conv-");
       const cwd = prepareProject();
       const r1 = "raciocinio-retomada-call-1: " + "a".repeat(300);
@@ -1062,7 +1047,7 @@ describe("retomada de conversa salva", () => {
         expect(resumed.messages[0]).toEqual(firstEver.messages[0]);
         expect(resumed.tools).toEqual(firstEver.tools);
         expect(resumed.messages.length).toBe(lastOfFirstTurn.messages.length + 2);
-        // O assistant final do 1º turno entra com o reasoning integral (MiMo incluso), seguido do
+        // O assistant final do 1º turno entra com o reasoning integral, seguido do
         // novo pedido do usuário.
         const replayedFinal = resumed.messages[lastOfFirstTurn.messages.length]!;
         expect(replayedFinal.role).toBe("assistant");
@@ -1130,7 +1115,7 @@ describe("retomada de conversa salva", () => {
 
   for (const testCase of CASES) {
     test(`${testCase.family}: conversa compactada semanticamente antes de salvar/retomar preserva o reasoning recente e o prefixo`, async () => {
-      expect(keepsAssistantReasoning("http://127.0.0.1:1/v1", testCase.model)).toBe(testCase.keepsAllReasoning);
+      expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const convDir = tempDir("sf-loop-conv-");
       const cwd = prepareProject();
       // Reasoning antigo, grande e com marcadores próprios: não pode aparecer nem truncado no

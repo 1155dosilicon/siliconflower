@@ -1,7 +1,8 @@
 import { select, input, password, editor, confirm } from "@inquirer/prompts";
-import { saveConfig, defaultPreset, loadConfig, loadStoredConfig, isValid, configFile, configDir } from "./config.js";
+import { ALIBABA_ENDPOINTS, saveConfig, loadConfig, loadStoredConfig, isValid, configFile, configDir } from "./config.js";
 import type { AppConfig, McpServerConfig, ReasoningLevel } from "./types.js";
-import { familyOf, reasoningOptions } from "./reasoning.js";
+import { CHAT_MODELS, isChatModel, modelNotice } from "./providers/catalog.js";
+import { isAlibabaEndpoint, reasoningOptions } from "./reasoning.js";
 
 const LABELS: Record<ReasoningLevel, string> = {
   none: "None (no reasoning)",
@@ -12,26 +13,34 @@ const LABELS: Record<ReasoningLevel, string> = {
   ultra: "Ultra (deepest and slowest; falls back to high if the provider refuses it)",
 };
 
-function validateUrl(url: string): boolean {
-  try {
-    const u = new URL(url);
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
+const OTHER = "";
+
+export function validateBaseURL(url: string): true | string {
+  return isAlibabaEndpoint(url.trim()) || "Use um endereço https da Alibaba Cloud (aliyuncs.com), terminado em /compatible-mode/v1.";
+}
+
+export function validateModel(model: string): true | string {
+  if (!model.trim()) return "Informe o modelo.";
+  return isChatModel(model) || modelNotice(model)!;
 }
 
 export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
   console.clear();
   console.log("\n\x1b[35m✦ Setup Wizard\x1b[0m\n");
 
-  const preset = defaultPreset();
-
-  const baseURL = await input({
-    message: "API base URL:",
-    default: existing?.baseURL || preset.baseURL,
-    validate: (v) => validateUrl(v) || "URL inválida. Use https://...",
+  const currentURL = existing?.baseURL && validateBaseURL(existing.baseURL) === true ? existing.baseURL.trim() : undefined;
+  let baseURL = await select<string>({
+    message: "Endereço da Alibaba Cloud:",
+    default: currentURL ?? ALIBABA_ENDPOINTS[0]!.url,
+    choices: [
+      ...(currentURL && !ALIBABA_ENDPOINTS.some((e) => e.url === currentURL) ? [{ name: `Atual: ${currentURL}`, value: currentURL }] : []),
+      ...ALIBABA_ENDPOINTS.map((e) => ({ name: `${e.name} - ${e.url}`, value: e.url })),
+      { name: "Outro endereço aliyuncs.com (outra região ou workspace)", value: OTHER },
+    ],
   });
+  if (baseURL === OTHER) {
+    baseURL = await input({ message: "Endereço (baseURL):", validate: validateBaseURL });
+  }
 
   let apiKey = "";
   if (existing?.apiKey) {
@@ -48,14 +57,25 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
     apiKey = await password({ message: "API key:", mask: "*" });
   }
 
-  const model = await input({
-    message: "Model ID:",
-    default: existing?.model || "",
-    validate: (v) => (v.trim() ? true : "Provide a model ID"),
+  // The model of a config from another provider is not offered: it does not exist here.
+  const currentModel = currentURL && existing?.model && validateModel(existing.model) === true ? existing.model.trim() : undefined;
+  let model = await select<string>({
+    message: "Modelo:",
+    default: currentModel ?? CHAT_MODELS[0]!,
+    pageSize: 12,
+    choices: [
+      ...(currentModel && !CHAT_MODELS.includes(currentModel) ? [{ name: `${currentModel} (atual)`, value: currentModel }] : []),
+      ...CHAT_MODELS.map((m) => ({ name: m, value: m })),
+      { name: "Outro modelo", value: OTHER },
+    ],
   });
+  if (model === OTHER) {
+    model = await input({ message: "Nome do modelo:", validate: validateModel });
+    const notice = modelNotice(model);
+    if (notice) console.log(notice);
+  }
 
-  const availableReasoning = reasoningOptions(baseURL, model);
-  const mimo = familyOf(baseURL, model) === "mimo";
+  const availableReasoning = reasoningOptions(model);
   const defaultReasoning = existing?.reasoning && availableReasoning.includes(existing.reasoning)
     ? existing.reasoning
     : availableReasoning.includes("high") ? "high" : availableReasoning[0];
@@ -63,9 +83,7 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
     message: "Default reasoning level:",
     default: defaultReasoning,
     choices: availableReasoning.map((l) => ({
-      name: mimo
-        ? (l === "none" ? "off - thinking disabled" : "on - thinking enabled")
-        : `${l} - ${LABELS[l]}`,
+      name: `${l} - ${LABELS[l]}`,
       value: l,
     })),
   })) as ReasoningLevel;

@@ -20,15 +20,12 @@ export function configFile(): string {
   return CONFIG_FILE;
 }
 
-const DEFAULT_PRESET: { label: string; baseURL: string; example: string } = {
-  label: "OpenAI-compatible (SiliconFlow China, Alibaba DashScope, ...)",
-  baseURL: "https://api.siliconflow.cn/v1",
-  example: "deepseek-ai/DeepSeek-V4-Pro, Qwen/Qwen3-Max or glm-5.4",
-};
-
-export function defaultPreset() {
-  return DEFAULT_PRESET;
-}
+/** Addresses offered by the setup wizard (the Token Plan and the API of each region). */
+export const ALIBABA_ENDPOINTS: { name: string; url: string }[] = [
+  { name: "Token Plan (Singapura)", url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1" },
+  { name: "API Model Studio internacional (Singapura)", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
+  { name: "API Model Studio China (Pequim)", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+];
 
 export async function configExists(): Promise<boolean> {
   try {

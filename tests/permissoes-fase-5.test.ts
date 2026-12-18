@@ -22,7 +22,7 @@ afterAll(() => {
 });
 
 const BASE: AppConfig = {
-  baseURL: "https://api.siliconflow.cn/v1",
+  baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   apiKey: "k",
   model: "m",
   reasoning: "high",

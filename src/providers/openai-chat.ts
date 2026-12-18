@@ -1,15 +1,12 @@
 import type OpenAI from "openai";
 import type { AppConfig, ChatMessage, McpTool } from "../types.js";
-import { familyOf, usesReasoningContent } from "../reasoning.js";
+import { modelFamily, keepsReasoning } from "../reasoning.js";
 import { mediaTransportFor, userContent } from "../services/media.js";
 
 export interface BuildMessagesOptions {
   /**
-   * Send `reasoning_content` back. On by default for the Chinese families (DeepSeek, MiMo, Qwen,
-   * GLM), including a model hosted by a gateway where only the model name identifies it. Qwen and
-   * GLM need the complete `reasoning_content` of earlier assistant messages for preserved thinking
-   * and for their prompt-prefix cache; a gateway that refuses the field gets the request again
-   * without it (see `streamOpenAI`).
+   * Send `reasoning_content` back (default: the known families). The models need the complete
+   * reasoning of earlier assistant messages for preserved thinking and for the prompt cache.
    */
   echoReasoning?: boolean;
 }
@@ -19,13 +16,11 @@ export function buildOpenAIMessages(
   messages: ChatMessage[],
   opts: BuildMessagesOptions = {}
 ): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
-  const family = familyOf(config.baseURL, config.model);
-  const echoReasoning = opts.echoReasoning ?? usesReasoningContent(config.baseURL, config.model);
+  const family = modelFamily(config.model);
+  const echoReasoning = opts.echoReasoning ?? keepsReasoning(config.model);
   const mediaTransport = mediaTransportFor(config);
-  // The complete, unmodified reasoning of every assistant message is sent back. DeepSeek always
-  // gets the field (empty when the thinking was dropped); the other families get it when the
-  // message has reasoning. This is what makes Qwen/GLM preserved thinking and the prompt cache
-  // see the same prefix on every step.
+  // DeepSeek always gets the field (empty when the thinking was dropped); the other families get
+  // it when the message has reasoning.
   const reasoningField = (reasoning: string | undefined) =>
     family === "deepseek"
       ? { reasoning_content: reasoning ?? "" }

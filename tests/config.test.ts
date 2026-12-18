@@ -1,15 +1,26 @@
 import { describe, expect, test } from "bun:test";
-import { isValid, defaultPreset, normalize } from "../src/config.js";
+import { ALIBABA_ENDPOINTS, isValid, normalize } from "../src/config.js";
 import type { AppConfig } from "../src/types.js";
+import { validateBaseURL, validateModel } from "../src/wizard.js";
 
 describe("config", () => {
-  test("defaultPreset points at an OpenAI-compatible endpoint", () => {
-    expect(defaultPreset().baseURL).toContain("api.siliconflow.cn");
+  test("o assistente só oferece e só aceita endereços https da Alibaba Cloud", () => {
+    for (const { url } of ALIBABA_ENDPOINTS) expect(validateBaseURL(url)).toBe(true);
+    expect(validateBaseURL("https://meu-workspace.us-east-1.maas.aliyuncs.com/compatible-mode/v1")).toBe(true);
+    for (const url of ["https://api.siliconflow.cn/v1", "https://api.deepseek.com/v1", "https://aliyuncs.com.evil.test/v1", "https://fakealiyuncs.com/v1", "http://dashscope.aliyuncs.com/compatible-mode/v1", "texto"]) {
+      expect(validateBaseURL(url)).toContain("aliyuncs.com");
+    }
+  });
+
+  test("o assistente aceita modelo novo e recusa o que não conversa", () => {
+    expect(validateModel("qwen5-max")).toBe(true);
+    expect(validateModel(" ")).toBe("Informe o modelo.");
+    expect(validateModel("wan3.0-video")).toContain("não conversa");
   });
 
   test("isValid validates configuration completeness", () => {
     const valid: AppConfig = {
-      baseURL: "https://api.siliconflow.cn/v1",
+      baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
       apiKey: "sk-123",
       model: "Qwen/Qwen3-Max",
       reasoning: "high",

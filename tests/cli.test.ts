@@ -23,7 +23,7 @@ afterAll(() => {
 });
 
 const CONFIG: AppConfig = {
-  baseURL: "https://api.siliconflow.cn/v1",
+  baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   apiKey: "sk-test",
   model: "deepseek-ai/DeepSeek-V4-Pro",
   reasoning: "high",
@@ -69,7 +69,6 @@ describe("cli ansi helpers", () => {
         apiTokens: 5900,
         estimatedTokens: 100,
       },
-      "https://api.siliconflow.cn/v1",
       plain
     );
     expect(bar).toContain("Model: Qwen/Qwen3-Max");
@@ -93,7 +92,6 @@ describe("cli ansi helpers", () => {
         apiTokens: 1000,
         estimatedTokens: 100,
       },
-      "https://api.siliconflow.cn/v1",
       plain
     );
     expect(withMcp).toContain("MCP: 2/3");

@@ -3,9 +3,8 @@ export type Mode = "programação" | "sistema" | "plano";
 import type { TokenWeights } from "./turn-limits.js";
 
 /**
- * Wire protocol used to talk to the provider. Siliconflower only speaks the OpenAI-compatible
- * Chat Completions protocol: every supported provider (DeepSeek, Xiaomi MiMo, Qwen/Alibaba,
- * GLM/Zhipu, SiliconFlow and other Chinese gateways) exposes it.
+ * Wire protocol used to talk to the provider. Siliconflower only speaks Chat
+ * Completions, on Alibaba Model Studio.
  */
 export type ProviderId = "openai-chat";
 export const PROVIDER_IDS: ProviderId[] = ["openai-chat"];
@@ -134,7 +133,6 @@ export interface MediaAttachment {
   data?: string;
   /** Video only. */
   fps?: number;
-  mediaResolution?: "default" | "max";
   /** The provider refused this file: tells the model it never received the content. */
   rejected?: boolean;
 }

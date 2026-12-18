@@ -23,7 +23,7 @@ import {
 import type { LspManager } from "./services/lsp.js";
 import { generateRepoMap, findSymbolInRepo } from "./services/repomap.js";
 import { saveMemory, recallMemories, forgetMemory } from "./services/memory.js";
-import { BLIND_ADVICE, loadMedia, maxMediaBytesFor, mediaKindsFor } from "./services/media.js";
+import { BLIND_ADVICE, loadMedia, mediaKindsFor } from "./services/media.js";
 
 import { enterWorktree, exitWorktree, listWorktrees } from "./services/worktree.js";
 import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile, hookBlockReason } from "./core/hooks.js";
@@ -258,14 +258,13 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "read_media",
     description:
-      "Envia um arquivo local de imagem, áudio ou vídeo para você ver ou ouvir, como um print de erro ou uma gravação. Imagem: JPEG, PNG, GIF, WebP, BMP. Áudio: MP3, WAV, FLAC, M4A, OGG. Vídeo: MP4, MOV, AVI, WMV. Até 37 MB (até 7 MB por arquivo no Qwen-Omni, nos vídeos do Alibaba/SiliconFlow e no MiMo hospedado no Alibaba). Áudio funciona no Xiaomi MiMo e no Qwen-Omni; vídeo também funciona nos modelos Qwen com vídeo (Qwen4/Qwen3.5+ no Alibaba) e no Qwen3-VL no SiliconFlow. PDF não é suportado nesta API compatível com OpenAI. Para arquivos de texto, use read_file.",
+      "Envia um arquivo local de imagem, áudio ou vídeo para você ver ou ouvir, como um print de erro ou uma gravação. Imagem: JPEG, PNG, GIF, WebP, BMP. Áudio: MP3, WAV, FLAC, M4A, OGG. Vídeo: MP4, MOV, AVI, WMV. Até 7 MB por arquivo. Imagem funciona nos modelos com visão; vídeo, nos Qwen (Qwen4/Qwen3.5+, menos o qwen3.7-max) e no GLM-5.4; áudio, só no Qwen-Omni. PDF não é suportado. Para arquivos de texto, use read_file.",
     concurrencySafe: true,
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "Caminho do arquivo" },
         fps: { type: "number", description: "Vídeo: quadros analisados por segundo, de 0.1 a 10 (padrão do provedor: 2)" },
-        mediaResolution: { type: "string", enum: ["default", "max"], description: "Vídeo (Xiaomi MiMo): resolução da análise" },
       },
       required: ["path"],
     },
@@ -278,9 +277,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       try {
         const attachment = await loadMedia(path, {
           ...mediaOptions,
-          ...(ctx?.config ? { maxBytes: maxMediaBytesFor(ctx.config) } : {}),
           fps: a.fps,
-          mediaResolution: a.mediaResolution,
         });
         await log("info", `read_media: ${path} (${attachment.mime})`);
         return { result: `Arquivo anexado para o modelo: ${path} (${attachment.mime}).`, isError: false, media: [attachment] };

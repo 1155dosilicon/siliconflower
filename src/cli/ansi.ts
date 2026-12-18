@@ -228,7 +228,6 @@ export function formatStatusBar(
     | "agent"
     | "bypassPermissions"
   >,
-  baseURL: string,
   styler = createStyler()
 ): string {
   const tokens = formatTokenCount(state.apiTokens || state.estimatedTokens);
@@ -244,7 +243,7 @@ export function formatStatusBar(
           : `${styler.red("MCP:")} 0/${mcpTotal}`;
   const parts = [
     `${styler.green("Model:")} ${state.model}`,
-    `${styler.magenta("Reasoning:")} ${reasoningLabel(state.reasoning, baseURL, state.model)}`,
+    `${styler.magenta("Reasoning:")} ${reasoningLabel(state.reasoning, state.model)}`,
     `${styler.blue("Mode:")} ${modeLabel(state.mode)}`,
     ...(state.bypassPermissions ? [styler.bold(styler.yellow("Bypass: ON"))] : []),
     ...(state.agent ? [`${styler.brightMagenta("Agent:")} ${state.agent}`] : []),

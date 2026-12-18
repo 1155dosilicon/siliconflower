@@ -1,11 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildOpenAIMessages } from "../src/providers/openai-chat.js";
-import {
-  familyOf,
-  reasoningEffortFor,
-  thinkingFieldsFor,
-  thinkingStyle,
-} from "../src/reasoning.js";
+import { CHAT_MODELS, isChatModel, modelNotice, modelSpec } from "../src/providers/catalog.js";
+import { modelFamily, reasoningEffortFor, thinkingFieldsFor } from "../src/reasoning.js";
 import { compressHistory } from "../src/context.js";
 import { streamChat } from "../src/llm.js";
 import type { AppConfig, ChatMessage, StreamEvent } from "../src/types.js";
@@ -30,81 +26,42 @@ const chunk = (delta: unknown, finish_reason: string | null = null) => ({
   choices: [{ index: 0, delta, finish_reason }],
 });
 
-describe("primeira linha aos modelos chineses", () => {
-  test("famílias são reconhecidas pelo nome do modelo em qualquer gateway", () => {
-    expect(familyOf("https://api.deepseek.com/v1", "deepseek-v4.1-flash")).toBe("deepseek");
-    expect(familyOf("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro")).toBe("deepseek");
-    expect(familyOf("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro")).toBe("mimo");
-    expect(familyOf("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max")).toBe("qwen");
-    expect(familyOf("https://api.siliconflow.cn/v1", "Qwen/Qwen3.8-Max")).toBe("qwen");
-    expect(familyOf("https://open.bigmodel.cn/api/paas/v4", "glm-5.4")).toBe("glm");
-    expect(familyOf("https://api.siliconflow.cn/v1", "Pro/zai-org/GLM-5.4")).toBe("glm");
-    expect(familyOf("https://exemplo.test/v1", "modelo-generico")).toBe("generic");
-    // An endpoint identifies the family too when the model name is generic.
-    expect(familyOf("https://api.deepseek.com/v1", "modelo")).toBe("deepseek");
-    expect(familyOf("https://api.xiaomimimo.com/v1", "modelo")).toBe("mimo");
-    expect(familyOf("https://api.z.ai/api/paas/v4", "modelo")).toBe("glm");
-    // Alibaba Model Studio hosts several families (and generic aliases like `auto`): the name
-    // decides, so an unknown name stays generic and gets no family-specific parameter.
-    expect(familyOf("https://dashscope.aliyuncs.com/compatible-mode/v1", "modelo")).toBe("generic");
-    expect(familyOf("https://api.siliconflow.cn/v1", "modelo")).toBe("generic");
+describe("famílias de modelos da Alibaba", () => {
+  test("a família vem do nome do modelo; um nome desconhecido fica genérico", () => {
+    const families = { qwen: ["qwen4-max", "qwen3.6-flash", "auto"], deepseek: ["deepseek-v4.1-flash", "deepseek-v4-pro"], glm: ["glm-5.4"], generic: ["modelo", "autor"] };
+    for (const [family, models] of Object.entries(families)) for (const model of models) expect(modelFamily(model)).toBe(family as never);
   });
 
-  test("cada endpoint recebe o parâmetro de thinking que aceita", () => {
-    expect(thinkingStyle("https://api.deepseek.com/v1", "deepseek-v4.1-flash")).toBe("object");
-    expect(thinkingStyle("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro")).toBe("object");
-    expect(thinkingStyle("https://open.bigmodel.cn/api/paas/v4", "glm-5.4")).toBe("object");
-    expect(thinkingStyle("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max")).toBe("boolean");
-    expect(thinkingStyle("https://api.siliconflow.cn/v1", "Qwen/Qwen3.8-Max")).toBe("boolean");
+  test("todo modelo testado conversa e tem limites no catálogo; os de mídia não conversam", () => {
+    for (const model of CHAT_MODELS) {
+      expect(isChatModel(model)).toBe(true);
+      expect(modelNotice(model)).toBeUndefined();
+      expect(modelSpec(model)).toBeDefined();
+    }
+    for (const model of ["qwen-audio-3.0-asr-flash", "qwen-audio-3.0-realtime-plus", "qwen-audio-3.0-tts-plus", "qwen-image-3.0-pro", "happywan", "wan2.7-image", "wan2.7-image-pro", "wan3.0-video", "happyhorse-1.1-r2v", "happyhorse-1.1-t2v", "happyhorse-1.1-i2v", "decision-model"]) {
+      expect(isChatModel(model)).toBe(false);
+    }
+    expect(isChatModel("qwen5-max")).toBe(true);
+    expect(modelNotice("qwen5-max")).toContain("não está na lista");
+  });
 
-    // Official DeepSeek / MiMo / Zhipu APIs use the object form.
-    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "high")).toEqual({ thinking: { type: "enabled" } });
-    expect(thinkingFieldsFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "none")).toEqual({ thinking: { type: "disabled" } });
-    expect(thinkingFieldsFor("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro", "high")).toEqual({ thinking: { type: "enabled" } });
-    expect(thinkingFieldsFor("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro", "none")).toEqual({ thinking: { type: "disabled" } });
-    expect(thinkingFieldsFor("https://open.bigmodel.cn/api/paas/v4", "glm-5.4", "high")).toEqual({
-      thinking: { type: "enabled", clear_thinking: false },
-    });
-    // GLM-5.4 only thinks: a disable is a 400, so the field is simply left out.
-    expect(thinkingFieldsFor("https://open.bigmodel.cn/api/paas/v4", "glm-5.4", "none")).toEqual({});
-
-    // Alibaba Model Studio and SiliconFlow use enable_thinking.
-    expect(thinkingFieldsFor("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max", "high")).toEqual({
-      enable_thinking: true,
-      preserve_thinking: true,
-    });
-    expect(thinkingFieldsFor("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max", "none")).toEqual({
+  test("cada família recebe os campos de raciocínio dela", () => {
+    expect(thinkingFieldsFor("modelo", "high")).toEqual({});
+    expect(thinkingFieldsFor("auto", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high")).toEqual({ enable_thinking: true });
+    expect(thinkingFieldsFor("qwen4-max", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
+    expect(thinkingFieldsFor("qwen4-max", "none")).toEqual({
       enable_thinking: false,
     });
-    expect(thinkingFieldsFor("https://dashscope.aliyuncs.com/compatible-mode/v1", "glm-5.4", "high")).toEqual({
+    expect(thinkingFieldsFor("glm-5.4", "high")).toEqual({
       enable_thinking: true,
       clear_thinking: false,
-    });
-    expect(thinkingFieldsFor("https://api.siliconflow.cn/v1", "Qwen/Qwen3.8-Max", "high")).toEqual({
-      enable_thinking: true,
-    });
-    expect(thinkingFieldsFor("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro", "high")).toEqual({
-      enable_thinking: true,
     });
   });
 
   test("reasoning_effort é mapeado para os níveis que cada família aceita", () => {
-    expect(reasoningEffortFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "ultra")).toBe("max");
-    expect(reasoningEffortFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "medium")).toBe("high");
-    expect(reasoningEffortFor("https://api.deepseek.com/v1", "deepseek-v4.1-flash", "high")).toBe("high");
-    expect(reasoningEffortFor("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro", "high")).toBeUndefined();
-    expect(reasoningEffortFor("https://open.bigmodel.cn/api/paas/v4", "glm-5.4", "ultra")).toBe("max");
-    expect(reasoningEffortFor("https://open.bigmodel.cn/api/paas/v4", "glm-5.4", "medium")).toBe("high");
-    // GLM-4.6/4.7 (and 5.0/5.1 on Zhipu) do not take reasoning_effort; SiliconFlow has no
-    // reasoning_effort at all for Qwen and only high/max for DeepSeek-V4 and GLM-5.2.
-    expect(reasoningEffortFor("https://open.bigmodel.cn/api/paas/v4", "glm-4.7", "high")).toBeUndefined();
-    expect(reasoningEffortFor("https://open.bigmodel.cn/api/paas/v4", "glm-5.1", "high")).toBeUndefined();
-    expect(reasoningEffortFor("https://api.siliconflow.cn/v1", "Qwen/Qwen3.8-Max", "high")).toBeUndefined();
-    expect(reasoningEffortFor("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro", "low")).toBe("high");
-    expect(reasoningEffortFor("https://api.siliconflow.cn/v1", "Pro/zai-org/GLM-5.2", "ultra")).toBe("max");
-    expect(reasoningEffortFor("https://api.siliconflow.cn/v1", "Pro/zai-org/GLM-5.4", "high")).toBeUndefined();
-    expect(reasoningEffortFor("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max", "ultra")).toBe("max");
-    expect(reasoningEffortFor("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max", "none")).toBeUndefined();
+    expect(reasoningEffortFor("qwen4-max", "ultra")).toBe("max");
+    expect(reasoningEffortFor("qwen4-max", "none")).toBeUndefined();
   });
 
   test("o histórico completo volta com o reasoning_content integral das mensagens", () => {
@@ -120,23 +77,15 @@ describe("primeira linha aos modelos chineses", () => {
       { role: "assistant", content: "pronto", reasoning: "pensei no fim" },
       { role: "user", content: "obrigado" },
     ];
-    for (const [baseURL, model] of [
-      ["https://api.siliconflow.cn/v1", "Qwen/Qwen3.8-Max"],
-      ["https://api.siliconflow.cn/v1", "Pro/zai-org/GLM-5.4"],
-      ["https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Pro"],
-      ["https://api.xiaomimimo.com/v1", "mimo-v2.6-pro"],
-    ] as const) {
-      const out = buildOpenAIMessages(config(baseURL, model, { system: "sistema" }), messages);
+    for (const model of ["qwen4-max", "glm-5.4", "deepseek-v4-pro", "auto"]) {
+      const out = buildOpenAIMessages(config("https://exemplo.test/v1", model, { system: "sistema" }), messages);
       expect(out.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "assistant", "user"]);
       const assistants = out.filter((m) => m.role === "assistant") as { reasoning_content?: string }[];
       expect(assistants.map((m) => m.reasoning_content)).toEqual(["pensei antes da ferramenta", "pensei no fim"]);
     }
-    // A generic endpoint never gets the field (some reject unknown ones).
+    // An unknown model never gets the field (some reject unknown ones).
     const generic = buildOpenAIMessages(config("https://exemplo.test/v1", "modelo-generico"), messages);
     expect(generic.some((m) => "reasoning_content" in (m as object))).toBe(false);
-    // A gateway that refused the field gets the request without it.
-    const refused = buildOpenAIMessages(config("https://api.siliconflow.cn/v1", "Qwen/Qwen3.8-Max"), messages, { echoReasoning: false });
-    expect(refused.some((m) => "reasoning_content" in (m as object))).toBe(false);
   });
 
   test("a compactação não encurta o reasoning preservado (DeepSeek/Qwen/GLM)", () => {
@@ -146,11 +95,11 @@ describe("primeira linha aos modelos chineses", () => {
       { role: "assistant", content: "ok", reasoning },
     ];
     for (const model of ["deepseek-v4.1-flash", "qwen4-max", "glm-5.4"]) {
-      const out = compressHistory(messages, 2000, { keepAssistantReasoning: true });
+      const out = compressHistory(messages, 2000, { keepReasoning: true });
       const assistant = out.find((m) => m.role === "assistant");
       expect(assistant?.reasoning).toBe(reasoning);
     }
-    // MiMo keeps it on the tool-call message too, without shortening.
+    // The tool-call message keeps it too, without shortening.
     const toolCall: ChatMessage[] = [
       { role: "user", content: "x".repeat(10_000) },
       {
@@ -161,8 +110,38 @@ describe("primeira linha aos modelos chineses", () => {
       },
       { role: "tool", toolCallId: "c1", content: "ok" },
     ];
-    const mimo = compressHistory(toolCall, 2000, { keepToolCallReasoning: true });
-    expect(mimo.find((m) => m.role === "assistant")?.reasoning).toBe(reasoning);
+    const kept = compressHistory(toolCall, 2000, { keepReasoning: true });
+    expect(kept.find((m) => m.role === "assistant")?.reasoning).toBe(reasoning);
+  });
+
+  test("o pedido com ferramentas não leva tool_choice, que o modelo auto recusa", async () => {
+    const bodies: any[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        bodies.push(await req.json());
+        if ("tool_choice" in bodies.at(-1)) {
+          return Response.json({ error: { message: "[auto] auto does not support parameter(s): tool_choice" } }, { status: 400 });
+        }
+        return sse([chunk({ content: "ok" }, "stop")]);
+      },
+    });
+    try {
+      const events: StreamEvent[] = [];
+      for await (const ev of streamChat({
+        config: config(`http://127.0.0.1:${server.port}/v1`, "auto"),
+        messages: [{ role: "user", content: "oi" }],
+        tools: [{ name: "read_file", description: "lê", inputSchema: { type: "object", properties: {} } }] as never,
+        reasoning: "high",
+        executeTool: async () => ({ result: "", isError: false }),
+      })) events.push(ev);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].tools).toHaveLength(1);
+      expect(events.find((e) => e.type === "done")?.content).toBe("ok");
+    } finally {
+      server.stop(true);
+    }
   });
 
   test("o loop de ferramentas reenvia o histórico completo com o reasoning do passo anterior", async () => {
@@ -211,56 +190,6 @@ describe("primeira linha aos modelos chineses", () => {
       // The same tools and system prompt are re-sent, so the provider cache sees the same prefix.
       expect(second.tools).toEqual(bodies[0].tools);
       expect(second.enable_thinking).toBe(true);
-      expect((events.find((e) => e.type === "done") as { content: string }).content).toContain("fim");
-    } finally {
-      server.stop(true);
-    }
-  });
-
-  test("um gateway que recusa reasoning_content continua funcionando sem o campo", async () => {
-    const bodies: any[] = [];
-    let requests = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(req) {
-        const body = await req.json();
-        bodies.push(body);
-        const hasReasoning = (body.messages ?? []).some(
-          (m: { role?: string }) => m.role === "assistant" && "reasoning_content" in m
-        );
-        if (hasReasoning) {
-          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_content" } }), {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        requests++;
-        if (requests === 1) {
-          return sse([
-            chunk({ reasoning_content: "pensei" }),
-            chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] }, "tool_calls"),
-          ]);
-        }
-        return sse([chunk({ content: "fim" }, "stop")]);
-      },
-    });
-    try {
-      const events: StreamEvent[] = [];
-      for await (const ev of streamChat({
-        config: config(`http://127.0.0.1:${server.port}/v1`, "glm-5.4", { system: "sistema" }),
-        messages: [{ role: "user", content: "oi" }],
-        tools: [{ server: "builtin", name: "read_file", description: "Read", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
-        reasoning: "high",
-        executeTool: async () => ({ result: "conteudo", isError: false }),
-      })) {
-        events.push(ev);
-      }
-      // Request 1 (tool call), request 2 refused for carrying the assistant's reasoning_content,
-      // request 3 without it.
-      expect(bodies.length).toBe(3);
-      expect(bodies[1].messages[2].reasoning_content).toBe("pensei");
-      expect("reasoning_content" in bodies[2].messages[2]).toBe(false);
       expect((events.find((e) => e.type === "done") as { content: string }).content).toContain("fim");
     } finally {
       server.stop(true);
