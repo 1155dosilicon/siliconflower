@@ -45,15 +45,6 @@ describe("tela dentro do binário", () => {
     await extractScreen(Buffer.from("certo"), dir);
     expect([readFileSync(path, "utf8"), readFileSync(other, "utf8")]).toEqual(["certo", "não mexa"]);
   });
-
-  test("pelo código-fonte, --tela-nova explica de onde ela vem", () => {
-    const dataDir = tempDir();
-    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: "https://exemplo.invalid/v1", apiKey: "x", model: "m" }));
-    const command = `'${process.execPath}' '${join(ROOT, "src", "index.tsx")}' --tela-nova`;
-    const r = spawnSync("script", ["-qec", command, "/dev/null"], { cwd: tempDir(), env: { ...process.env, SILICONFLOWER_DATA_DIR: dataDir }, encoding: "utf8", timeout: 15_000 });
-    expect(r.stdout).toContain("bun run build");
-    expect(r.status).toBe(1);
-  }, 20_000);
 });
 
 // The finished program, as it is downloaded: SILICONFLOWER_TEST_BINARY=dist/siliconflower.
@@ -61,8 +52,8 @@ describe("tela dentro do binário", () => {
 const BINARY = process.env.SILICONFLOWER_TEST_BINARY && resolve(process.env.SILICONFLOWER_TEST_BINARY);
 let counter = 0;
 
-/** Opens `binary --tela-nova` in a tmux of its own, with nothing from who runs the test. */
-async function withScreen(binary: string, run: (s: { sees: (what: string) => Promise<string>; type: (text: string) => void; dataDir: string }) => Promise<void>): Promise<void> {
+/** Opens the binary in a tmux of its own, with nothing from who runs the test. */
+async function withScreen(binary: string, run: (s: { sees: (what: string) => Promise<string>; type: (text: string) => void; dataDir: string }) => Promise<void>, args = "--mode plano", setup?: (dataDir: string) => void): Promise<void> {
   const fake = await startFakeProvider([{ kind: "text", text: "resposta falsa" }]);
   const [server, dataDir, home, project] = [`sf-binary-${process.pid}-${counter++}`, tempDir(), tempDir(), tempDir()];
   const env = {
@@ -76,8 +67,9 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
     SILICONFLOWER_NO_UPDATE_CHECK: "1",
   };
   writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: "https://exemplo.invalid/v1", apiKey: "chave-local", model: "m", mcpServers: {} }));
+  setup?.(dataDir);
   const tmux = (...args: string[]) => spawnSync("tmux", ["-L", server, ...args], { encoding: "utf8", env }).stdout;
-  tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "30", "-c", project, `'${binary}' --tela-nova --mode plano`);
+  tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "30", "-c", project, `'${binary}' ${args}`);
   tmux("set-option", "-g", "remain-on-exit", "on");
   const sees = async (what: string): Promise<string> => {
     const limit = Date.now() + 20_000;
@@ -121,6 +113,17 @@ describe.skipIf(!BINARY)("binário pronto", () => {
     const r = spawnSync("bash", [join(ROOT, "scripts", "install.sh")], { env: { PATH: process.env.PATH!, HOME: tempDir(), SILICONFLOWER_INSTALL_DIR: dir }, encoding: "utf8" });
     expect(r.status).toBe(0);
     await conversation(join(dir, "siliconflower"));
+  }, 60_000);
+
+  test("--tela-antiga abre a de antes; e ela abre sozinha se a nova não puder rodar", async () => {
+    await withScreen(BINARY!, async (s) => {
+      await s.sees("Model: fake-model");
+      expect(existsSync(join(s.dataDir, "bin"))).toBe(false);
+    }, "--tela-antiga");
+    // A file where the folder should be: the interface cannot be written.
+    await withScreen(BINARY!, async (s) => {
+      expect(await s.sees("Model: fake-model")).toContain("Abrindo a tela antiga");
+    }, "", (dataDir) => writeFileSync(join(dataDir, "bin"), ""));
   }, 60_000);
 
   test("atualizar troca o arquivo inteiro, tela junto", async () => {

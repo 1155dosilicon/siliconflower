@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 publish = false
-description = "Tela do siliconflower em Rust (em construção por etapas)"
+description = "Tela do siliconflower em Rust"
 
 [dependencies]
 ratatui = { version = "0.30", default-features = false }

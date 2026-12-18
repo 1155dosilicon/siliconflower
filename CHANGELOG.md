@@ -6,8 +6,11 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **`siliconflower` abre a tela nova**: a anterior continua em `--tela-antiga` por mais uma versão, e abre sozinha se a nova não puder rodar (`src/index.tsx`).
+
 ### Adicionado
-- **`siliconflower --tela-nova` (em teste)**: abre a tela nova em Rust, que agora vem dentro do mesmo arquivo; baixar, instalar e atualizar continuam iguais (`build.ts`, `src/screen.ts`).
+- **Tela nova, em tela cheia**: redimensiona sem deixar resto e não pisca; rolagem com o mouse, arrastar para copiar, `Ctrl+V` com imagem, `/painel`, `/detalhes` e `/copiar`. Vem dentro do mesmo arquivo, e baixar, instalar e atualizar continuam iguais (`tela/`, `build.ts`, `src/screen.ts`).
 - **`siliconflower bridge` (interno)**: serve uma sessão à tela nova em Rust, com uma mensagem JSON por linha; roda os mesmos comandos `/` da CLI, os do usuário e os prompts MCP (`src/bridge.ts`, `tela/`).
 
 ## [0.23.0] - 2026-12-18

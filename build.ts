@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
  *
  * Usage:
  *   bun run build                          # -> dist/siliconflower (needs cargo)
- *   SILICONFLOWER_SEM_TELA=1 bun run build # without the new interface
+ *   SILICONFLOWER_SEM_TELA=1 bun run build # only the previous interface
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -95,8 +95,8 @@ function buildScreen(): string | undefined {
   if (error || status !== 0) {
     console.error(
       error
-        ? "[erro] A tela nova precisa do Rust (cargo): instale por https://rustup.rs, ou gere sem ela com SILICONFLOWER_SEM_TELA=1."
-        : "[erro] A tela nova (tela/) não compilou."
+        ? "[erro] A tela precisa do Rust (cargo): instale por https://rustup.rs, ou gere sem ela com SILICONFLOWER_SEM_TELA=1."
+        : "[erro] A tela (tela/) não compilou."
     );
     process.exit(1);
   }

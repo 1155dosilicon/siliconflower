@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow } from "./config.js";
 import { ensureConfig, runSetup } from "./wizard.js";
 import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
@@ -31,7 +31,8 @@ program
   .option("--bypass-permissions", "skip all tool permission prompts and rules for this run")
   .option("-c, --continue", "continue the project's most recent conversation")
   .option("--resume <id>", "continue the saved conversation with this id")
-  .option("--tela-nova", "open the new interface (in test)")
+  .option("--tela-antiga", "open the previous interface, without full screen (for one more version)")
+  .addOption(new Option("--tela-nova").hideHelp()) // how it was opened while in test
   .action(async (_opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
     // A bare word that is not a known command must not fall through to the default action
@@ -46,14 +47,18 @@ program
     }
     if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
     const resolved = await resolveRun(opts, { interactive: true });
-    if (opts.telaNova) {
-      const { openScreen } = await import("./screen.js");
+    const { hasScreen, openScreen } = await import("./screen.js");
+    if (!opts.telaAntiga && hasScreen()) {
       const values = { "--model": opts.model, "--reasoning": opts.reasoning, "--mode": opts.mode, "--base-url": opts.baseUrl, "--api-key": opts.apiKey, "--resume": opts.resume };
       await openScreen([
         ...Object.entries(values).flatMap(([name, value]) => (value ? [name, String(value)] : [])),
         ...(opts.continue ? ["--continue"] : []),
         ...(opts.bypassPermissions ? ["--bypass-permissions"] : []),
-      ]);
+      ]).catch(async (e) => {
+        const reason = e instanceof Error ? e.message : String(e);
+        await log("error", `A tela nao abriu: ${reason}`);
+        console.error(`Aviso: ${reason}\nAbrindo a tela antiga.\n`);
+      });
     }
     await log("info", "=== siliconflower iniciado por CLI ===");
     const { startCli } = await import("./cli/index.js");

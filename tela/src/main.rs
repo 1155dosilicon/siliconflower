@@ -43,7 +43,7 @@ enum Aviso {
     Fim,
 }
 
-const AJUDA: &str = "siliconflower-tela: tela nova do siliconflower, em teste
+const AJUDA: &str = "siliconflower-tela: a tela do siliconflower
 
 Uso: siliconflower-tela [opções] [mensagem]
 
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         }
     };
     if motor::programa().is_none() {
-        eprintln!("Este programa é a tela do siliconflower: abra com `siliconflower --tela-nova`.");
+        eprintln!("Este programa é a tela do siliconflower: abra com `siliconflower`.");
         return ExitCode::from(2);
     }
     let res = rodar(opcoes, mensagem);

@@ -42,7 +42,7 @@ Na CLI interativa, o boot consulta o cache de 24 h (`~/.siliconflower/update-che
 
 ### A partir do código-fonte
 
-Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](https://rustup.rs), que compila a tela nova (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
+Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](https://rustup.rs), que compila a tela (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
 
 ```bash
 git clone https://github.com/1155dosilicon/siliconflower.git
@@ -56,9 +56,20 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 
 ---
 
-## Tela nova (em teste)
+## A tela
 
-`siliconflower --tela-nova` abre a interface nova, em tela cheia, com mouse, cópia e colagem, `/painel` e os mesmos comandos. Ela vem dentro do binário e é gravada em `~/.siliconflower/bin/` na primeira vez que abre. Aceita `--continue`, `--resume`, `--model`, `--mode` e as outras opções da CLI. Pelo código-fonte (`bun start`) ela não abre.
+`siliconflower` abre em tela cheia. `/ajuda` mostra as teclas e `/` lista os comandos.
+
+| Ação | Como |
+| :--- | :--- |
+| Rolar | rodinha, `PgUp`/`PgDn` ou arrastar a barrinha da direita |
+| Copiar | arraste o mouse (dois cliques: palavra; três: linha); `/copiar` copia a última resposta e `/copiar codigo`, o último código |
+| Colar | `Ctrl+V` ou botão direito; imagem copiada vira anexo (precisa do `xclip` no X11) |
+| Ver tudo o que as ferramentas fizeram | `/detalhes` |
+| Plano, tarefas, o que está ligado e comandos | `/painel` (`Esc` fecha) |
+| Responder a uma pergunta ou permissão | número da opção e `Enter` |
+
+O programa vem dentro do binário e é gravado em `~/.siliconflower/bin/` na primeira vez. A tela anterior continua em `siliconflower --tela-antiga` por mais uma versão; pelo código-fonte (`bun start`), é ela que abre. Os comandos e atalhos abaixo valem nas duas.
 
 ## CLI interativa
 

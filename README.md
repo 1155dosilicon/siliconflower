@@ -22,7 +22,7 @@ CLI interativa em ANSI puro, com MCP, controle de raciocínio, subagentes e o mo
 
 ## ✨ Recursos
 
-- 💻 **CLI interativa limpa**: fluxo contínuo de terminal (scroll nativo preservado, funciona em tmux e SSH), Markdown colorido, `thinking:` discreto, barra de status ao vivo e comandos `/`.
+- 💻 **Tela cheia que não pisca**: feita em Rust, redimensiona sem deixar resto, com rolagem e cópia pelo mouse, colagem de imagem, Markdown e código coloridos, `/painel` e comandos `/`. A anterior, de fluxo contínuo, segue em `--tela-antiga` por mais uma versão.
 - 🎨 **Acabamento de terminal**: autocomplete de `@arquivo` e `/comando` no prompt (`Tab` aceita, `↑`/`↓` escolhem), saída de `execute_command` e progresso MCP aparecendo em tempo real abaixo do cartão da ferramenta, diff colorido com numeração de linhas (inclusive em `write_file`), **agentes customizáveis** em `~/.siliconflower/agents/*.md` ou `.siliconflower/agents/*.md` (`/agent <nome>`, e delegáveis por `run_task` com `agent`) e **comandos `/` próprios** em `~/.siliconflower/commands/*.md` ou `.siliconflower/commands/*.md` (`/commands`, `$ARGUMENTS`).
 - ⚡ **Motor moderno**: leituras de arquivo e ferramentas MCP somente leitura rodam em paralelo, compactação semântica por LLM perto do limite de contexto (`/compact`), ajustes digitados durante a resposta (steering) e aviso automático quando uma tarefa em background termina.
 - 🔌 **Feito para a Alibaba Cloud**: Qwen, DeepSeek e GLM pelo Qwen Cloud, Token Plan ou API do Model Studio (endereços `aliyuncs.com`, o único provedor suportado), com raciocínio e cache completos, imagem e vídeo nos modelos que os aceitam, limites de cada modelo medidos na API, perfis (`main`/`subagent`/`compaction`) e troca em tempo real com `/model`.
@@ -55,7 +55,7 @@ Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `sili
 
 ### A partir do código-fonte
 
-Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](https://rustup.rs), que compila a tela nova (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
+Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](https://rustup.rs), que compila a tela (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
 
 ```bash
 git clone https://github.com/1155dosilicon/siliconflower.git

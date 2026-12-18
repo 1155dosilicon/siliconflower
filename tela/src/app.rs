@@ -1817,7 +1817,7 @@ mod tests {
     }
 
     const LISTA: &str = r#"{"type":"commands","items":[{"name":"/undo","hint":"desfaz"},{"name":"/resume","hint":"","needsArgument":true},
-        {"name":"/exemplo","hint":"do Eli"},{"name":"/sair","hint":""},{"name":"/ruim nome","hint":""},
+        {"name":"/exemplo","hint":"do usuário"},{"name":"/sair","hint":""},{"name":"/ruim nome","hint":""},
         {"name":"/mcp:tempo:hoje","hint":"a\nb","needsArgument":true,"args":[{"name":"cidade","hint":"obrigatório"}]}]}"#;
 
     #[test]
@@ -1842,7 +1842,7 @@ mod tests {
         assert_eq!(a.entrada, "/mcp:tempo:hoje cidade=");
         em(&mut a, Instant::now(), "Natal\n");
         assert_eq!(enviado(&mut a), ["/mcp:tempo:hoje cidade=Natal"]);
-        // um comando do Eli com o nome de um de teste é o dele
+        // um comando do usuário com o nome de um de teste é o dele
         a.mandar("/exemplo".into(), Instant::now());
         assert_eq!(enviado(&mut a), ["/exemplo"]);
     }

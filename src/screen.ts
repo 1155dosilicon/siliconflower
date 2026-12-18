@@ -34,20 +34,22 @@ export async function extractScreen(bytes: Uint8Array, dir: string): Promise<str
   return path;
 }
 
+/** False from the source, in a build without the interface, and in a terminal that cannot draw. */
+export function hasScreen(): boolean {
+  return Boolean(screenBinary) && process.env.TERM !== "dumb";
+}
+
 /**
  * Opens the Rust interface in place of this process, so that the terminal, the signals and
  * Ctrl+Z reach it directly. It starts this same binary again as its engine (`bridge.ts`).
  * Only returns by throwing.
  */
 export async function openScreen(args: string[]): Promise<void> {
-  if (!screenBinary) {
-    throw new Error("a tela nova só vem no binário pronto: rode `bun run build` e abra `dist/siliconflower --tela-nova`.");
-  }
-  const path = await extractScreen(await readFile(screenBinary), join(getGlobalDataDir(), "bin"));
+  const path = await extractScreen(await readFile(screenBinary!), join(getGlobalDataDir(), "bin"));
   const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
   try {
     (process as ExecProcess).execve(path, ["siliconflower", ...args], { ...env, SILICONFLOWER_ENGINE: process.execPath });
   } catch (e) {
-    throw new Error(`não consegui abrir a tela nova (${path}): ${e instanceof Error ? e.message : String(e)}. A pasta ${dirname(path)} precisa permitir programas.`);
+    throw new Error(`não consegui abrir a tela (${path}): ${e instanceof Error ? e.message : String(e)}. A pasta ${dirname(path)} precisa permitir programas.`);
   }
 }

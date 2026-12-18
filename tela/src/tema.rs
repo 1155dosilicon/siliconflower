@@ -1,4 +1,4 @@
-//! Cores da tela (vieram do `cores.md` do Eli).
+//! Cores da tela.
 use ratatui::style::Color;
 
 pub const MARCA: Color = Color::Rgb(215, 119, 87);
@@ -13,7 +13,7 @@ pub const SUCESSO: Color = Color::Rgb(78, 186, 101);
 pub const ERRO: Color = Color::Rgb(255, 107, 128);
 /// Código no meio do texto.
 pub const CODIGO: Color = Color::Rgb(177, 185, 249);
-/// Perguntas e permissões (a mesma cor, no `cores.md`).
+/// Perguntas e permissões.
 pub const PERGUNTA: Color = CODIGO;
 /// Borda da caixa no modo plano, e com as permissões desligadas.
 pub const PLANO: Color = Color::Rgb(72, 150, 140);
