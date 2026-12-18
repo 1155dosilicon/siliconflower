@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-18
+
 ### Alterado
 - **Só Alibaba Cloud (mudança incompatível)**: são suportados Qwen Cloud, Token Plan e API do Model Studio (`aliyuncs.com`); SiliconFlow, Xiaomi MiMo e as APIs próprias da DeepSeek e da Zhipu ficam na 0.22.x (`src/reasoning.ts`, `src/llm.ts`, `src/services/media.ts`).
 - **`siliconflower config` em listas**: endereço e modelo são escolhidos numa lista, e só entram endereços `aliyuncs.com` (`src/wizard.ts`).
