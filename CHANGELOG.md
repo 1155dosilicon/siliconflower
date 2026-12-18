@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-18
+
 ### Alterado
 - **`siliconflower` abre a tela nova**: a anterior continua em `--tela-antiga` por mais uma versão, e abre sozinha se a nova não puder rodar (`src/index.tsx`).
 
