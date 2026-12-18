@@ -1,0 +1,10 @@
+# Unifica os apelidos históricos na identidade canônica do projeto.
+# Afeta git log/shortlog/blame (%aN/%aE); não reescreve o histórico.
+# "Silicon <redesneural@yahoo.com>" fica separado de propósito: commits do agente.
+# "GitHub <noreply@github.com>" (committer de merges via web) também fica como está.
+1155dosilicon <redesneural@yahoo.com> Siliconfps <redesneural@yahoo.com>
+1155dosilicon <redesneural@yahoo.com> siliconfps <redesneural@yahoo.com>
+1155dosilicon <redesneural@yahoo.com> siliconfps <284324631+siliconfps@users.noreply.github.com>
+1155dosilicon <redesneural@yahoo.com> 1155dosilicon <284324631+1155dosilicon@users.noreply.github.com>
+1155dosilicon <redesneural@yahoo.com> Silicon <284324631+1155dosilicon@users.noreply.github.com>
+1155dosilicon <redesneural@yahoo.com> Eli <eli@slackware.ia>
