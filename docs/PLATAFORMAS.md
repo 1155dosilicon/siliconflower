@@ -1,6 +1,6 @@
 # Plataforma suportada
 
-O Siliconflower suporta exclusivamente **Linux em x86_64**, como CLI em binário standalone. Windows, macOS e ARM não são suportados: o build (`build.ts`) recusa outras plataformas.
+O Siliconflower suporta exclusivamente **Linux em x86_64**, como programa de terminal num binário só. Windows, macOS e ARM não são suportados: o build (`build.ts`) recusa outras plataformas.
 
 ## Requisitos no Linux
 
@@ -11,7 +11,19 @@ O Siliconflower suporta exclusivamente **Linux em x86_64**, como CLI em binário
 | glibc | 2.17+ |
 | Kernel | 3.10+ (5.6+ recomendado pelo Bun) |
 | Shell | `$SHELL` (ou `/bin/bash`) aceitando `-c` |
-| Opcionais | `git` (para worktrees) |
+| Terminal | com cores e UTF-8 |
+
+Opcionais, cada um para uma coisa:
+
+| Programa | Para quê | Sem ele |
+| :--- | :--- | :--- |
+| `xclip` | copiar e colar na tela (X11) | `Shift` + mouse copia pelo terminal |
+| `git` | `/undo`, `/diff` e worktrees | esses comandos avisam |
+| `rg` (ripgrep) | buscas mais rápidas | busca própria, mais lenta |
+| `pkexec` | comandos de administrador | o agente não os executa |
+| `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright`, `gopls` | erros novos depois de cada edição | a edição funciona, sem o aviso |
+
+Para compilar: Bun >= 1.3 e Rust >= 1.88.
 
 ## Convenções de sistema
 

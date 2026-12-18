@@ -14,7 +14,7 @@ body:
     attributes:
       label: Como reproduzir
       placeholder: |
-        1. Abra o app em um projeto...
+        1. Abra o `siliconflower` em um projeto...
         2. Peça ao agente...
     validations:
       required: true
@@ -23,7 +23,7 @@ body:
     attributes:
       label: Versão
       description: Saída de `siliconflower --version`.
-      placeholder: "0.10.0"
+      placeholder: "0.24.1"
     validations:
       required: true
   - type: dropdown
@@ -38,8 +38,8 @@ body:
   - type: input
     id: provider
     attributes:
-      label: Provedor e modelo
-      placeholder: "SiliconFlow, deepseek-ai/DeepSeek-V4-Pro"
+      label: Modelo e endereço
+      placeholder: "qwen4-max, Token Plan"
   - type: textarea
     id: log
     attributes:
