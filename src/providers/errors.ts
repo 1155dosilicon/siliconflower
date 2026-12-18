@@ -10,6 +10,17 @@ export function isTransientFailure(err: unknown): boolean {
   return status === 408 || status === 429 || (typeof status === "number" && status >= 500);
 }
 
+/**
+ * The account has no balance: repeating only delays the answer. Wordings that some providers also
+ * use for a per-minute limit ("exceeded your current quota") do not count.
+ */
+export function isOutOfBalance(err: unknown): boolean {
+  const status = statusOf(err);
+  if (status === 402) return true;
+  if (status !== 400 && status !== 403 && status !== 429) return false;
+  return /insufficient (?:account )?balance|balance (?:is )?(?:not enough|insufficient)|arrearage|overdue[- ]payment|free ?tier.{0,40}exhausted|余额不足|欠费/i.test(errorText(err));
+}
+
 /** Message text from the several error shapes providers use (Error, SDK error object, `{ error }`). */
 function errorText(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
@@ -115,6 +126,35 @@ export function isConnectionDrop(err: unknown): boolean {
     e = e.cause as typeof e;
   }
   return false;
+}
+
+const CONNECT_FAILURE_CODES: Record<string, string> = {
+  ECONNREFUSED: "o servidor recusou a conexão ou está fora do ar",
+  ConnectionRefused: "o servidor recusou a conexão ou está fora do ar",
+  ENOTFOUND: "o endereço não foi encontrado: confira a internet e o baseURL",
+  EAI_AGAIN: "o endereço não foi encontrado: confira a internet e o baseURL",
+  ENETUNREACH: "a rede não está acessível: confira a internet",
+  ENETDOWN: "a rede não está acessível: confira a internet",
+  EHOSTUNREACH: "o servidor não está acessível: confira a internet",
+  FailedToOpenSocket: "não foi possível abrir a conexão: confira a internet e o baseURL",
+};
+
+/** Why the request never reached the provider (the SDK only says "Connection error."); undefined for other errors. */
+export function connectFailureReason(err: unknown): string | undefined {
+  let e = err as { code?: unknown; status?: unknown; cause?: unknown } | undefined;
+  for (let depth = 0; e && typeof e === "object" && depth < 4; depth++) {
+    if (e.status !== undefined) return undefined;
+    if (typeof e.code === "string" && Object.hasOwn(CONNECT_FAILURE_CODES, e.code)) return CONNECT_FAILURE_CODES[e.code];
+    e = e.cause as typeof e;
+  }
+  return undefined;
+}
+
+/** A gateway's error page as one line of text; undefined when the message is not HTML. */
+export function htmlErrorSummary(message: string): string | undefined {
+  if (!/<(?:!doctype|html|head|body)\b/i.test(message)) return undefined;
+  const heading = /<(title|h1)[^>]*>([\s\S]*?)<\/\1>/i.exec(message)?.[2]?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  return `o provedor devolveu uma página HTML${heading ? `: ${heading.slice(0, 200)}` : ""}`;
 }
 
 /** How long the provider asked us to wait, bounded to what a turn can afford. */

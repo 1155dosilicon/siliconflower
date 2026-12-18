@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { hasRootProcess, runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
-import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
+import { buildOpenAIMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
@@ -3528,5 +3528,63 @@ describe("recusas e diff", () => {
     expect(out).toContain("+++ b/b");
     // Content that looks like a header is still content.
     expect(out.filter((line) => line.includes("│ --- velho"))).toHaveLength(2);
+  });
+});
+
+describe("erros do provedor", () => {
+  const config = (baseURL: string) => ({ baseURL, apiKey: "k", model: "fake", reasoning: "none", mcpServers: {} }) as unknown as AppConfig;
+
+  test("sem conexão, tenta de novo e segue quando o servidor volta", async () => {
+    const first = await startFakeProvider();
+    const { baseURL } = first;
+    await first.close(); // the port is now refused
+    const statuses: string[] = [];
+    const session = new AgentSession(config(baseURL), {}, { cwd: tmpdir() });
+    const { createServer } = await import("node:http");
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+      res.end(`${chunk({ role: "assistant", content: "voltou" }, null)}${chunk({}, "stop")}data: [DONE]\n\n`);
+    });
+    session.onStreamEvent((event) => {
+      if (event.type !== "retry") return;
+      if (!statuses.length) server.listen(Number(new URL(baseURL).port), "127.0.0.1");
+      statuses.push(event.message);
+    });
+    try {
+      await session.send("oi");
+      expect(statuses[0]).toContain("sem conexão com o provedor");
+      expect(session.getState().messages.at(-1)!.content).toBe("voltou");
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 20_000);
+
+  test("falta de saldo falha na hora; cota ambígua continua sendo repetida", async () => {
+    const poor = await startFakeProvider([{ kind: "error", status: 429, message: "Insufficient balance" }]);
+    const busy = await startFakeProvider([{ kind: "error", status: 429, message: "You exceeded your current quota" }]);
+    try {
+      const a = new AgentSession(config(poor.baseURL), {}, { cwd: tmpdir() });
+      const b = new AgentSession(config(busy.baseURL), {}, { cwd: tmpdir() });
+      await Promise.all([a.send("oi"), b.send("oi")]);
+      expect(poor.requests).toHaveLength(1);
+      expect(a.getState().error).toContain("sem saldo");
+      expect(busy.requests).toHaveLength(2);
+      expect(b.getState().error).toBeNull();
+    } finally {
+      await poor.close();
+      await busy.close();
+    }
+  }, 20_000);
+
+  test("as mensagens explicam o erro em português", () => {
+    const text = (err: unknown) => enrichError(err, config("http://x/v1"));
+    expect(text({ message: "Connection error.", cause: { code: "ENOTFOUND" } })).toContain("confira a internet");
+    expect(text({ message: "Connection error.", cause: { code: "ECONNREFUSED" } })).toContain("fora do ar");
+    expect(text(new Error("ECONNRESET: The socket connection was closed unexpectedly."))).toContain("caiu antes do fim");
+    const page = text({ status: 503, message: "503 <html><head><title>503 Service Unavailable</title></head><body><h1>x</h1></body></html>" });
+    expect(page).toContain("503 Service Unavailable");
+    expect(page).not.toContain("<");
   });
 });

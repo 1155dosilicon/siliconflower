@@ -1,3 +1,4 @@
+import { connectFailureReason } from "./providers/errors.js";
 import { familyOf } from "./reasoning.js";
 import { adjustOneShotParams, initialOneShotParams, oneShotNote } from "./providers/one-shot.js";
 import type { ProviderId } from "./types.js";
@@ -91,7 +92,7 @@ export async function checkProvider(
       message: scrub(`O provedor respondeu ${result.status}: ${String(detail).slice(0, 400)}`, target.apiKey),
     };
   } catch (e) {
-    const reason = e instanceof Error && e.name === "TimeoutError" ? "o provedor não respondeu a tempo" : e instanceof Error ? e.message : String(e);
+    const reason = connectFailureReason(e) ?? (e instanceof Error && e.name === "TimeoutError" ? "o provedor não respondeu a tempo" : e instanceof Error ? e.message : String(e));
     return { ok: false, message: scrub(`Não consegui conectar: ${reason}`, target.apiKey) };
   }
 }

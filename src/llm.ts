@@ -36,7 +36,10 @@ import { buildOpenAIMessages, buildOpenAITools } from "./providers/openai-chat.j
 import { maxOutputFor } from "./providers/catalog.js";
 import {
   describeApiError,
+  connectFailureReason,
+  htmlErrorSummary,
   isConnectionDrop,
+  isOutOfBalance,
   isContextOverflow,
   isMaxCompletionTokensParameterRejection,
   isMaxTokensParameterRejection,
@@ -111,13 +114,26 @@ export function isCancellation(err: unknown, signal?: AbortSignal): boolean {
 export function enrichError(err: unknown, config: AppConfig): string {
   const e = err as { message?: string; status?: number; status_code?: number; error?: { message?: string } };
   const status = e?.status ?? e?.status_code;
-  const inner = e?.error?.message ?? e?.message ?? String(err);
-  const hint =
-    status === 404
-      ? ` - 404: check the baseURL and the model ID. SiliconFlow (https://api.siliconflow.cn/v1), Alibaba Model Studio and other OpenAI-compatible providers use a baseURL ending in "/v1".`
+  const raw = e?.error?.message ?? e?.message ?? String(err);
+  const unreachable = connectFailureReason(err);
+  const inner = unreachable
+    ? `Sem conexão com o provedor: ${unreachable}`
+    : isConnectionDrop(err)
+      ? `A conexão com o provedor caiu antes do fim da resposta (${raw.slice(0, 80).split(/[:.]/)[0]})`
+      : err instanceof SyntaxError
+        ? `O provedor enviou uma resposta inválida (${raw})`
+        : htmlErrorSummary(raw) ?? raw;
+  const hint = isOutOfBalance(err)
+    ? " - sem saldo: confira os créditos no painel do provedor."
+    : status === 404
+      ? ' - confira o baseURL e o nome do modelo. SiliconFlow (https://api.siliconflow.cn/v1), Alibaba Model Studio e outros provedores compatíveis com OpenAI usam um baseURL terminado em "/v1".'
       : status === 401
-        ? " - 401: API key is invalid."
-        : "";
+        ? " - a chave de API é inválida ou venceu: rode `siliconflower config` para trocar."
+        : status === 429
+          ? " - limite de uso do provedor: espere um pouco; se continuar, confira o saldo e a cota no painel."
+          : status !== undefined && status >= 500
+            ? " - falha do lado do provedor: tente de novo em alguns minutos."
+            : "";
   return `[${config.model}] ${inner}${status ? ` (HTTP ${status})` : ""}${hint}`;
 }
 
@@ -742,14 +758,20 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
               type: "retry",
               message: `⚠️ o pedido passou do contexto do modelo; compactando o histórico e repetindo (${overflowRetries}/${MAX_CONTEXT_OVERFLOW_RETRIES})...`,
             };
-          } else if (isTransientFailure(err) && transientRetries < TRANSIENT_RETRIES) {
-            // Rate limit or provider outage. Nothing was written yet, so the step is just resent.
+          } else if (
+            !signal?.aborted &&
+            !isOutOfBalance(err) &&
+            (isTransientFailure(err) || connectFailureReason(err) !== undefined || isConnectionDrop(err)) &&
+            transientRetries < TRANSIENT_RETRIES
+          ) {
+            // Rate limit, provider outage or no network. Nothing was written yet, so the step is just resent.
             transientRetries++;
+            const status = (err as { status?: number })?.status;
             const delay = retryAfterMs(err) ?? TRANSIENT_RETRY_BASE_DELAY_MS * 2 ** (transientRetries - 1);
             void log("warn", `Provedor indisponível ou limitado; repetindo em ${Math.round(delay / 1000)}s (${transientRetries}/${TRANSIENT_RETRIES}): ${describeApiError(err)}`);
             yield {
               type: "retry",
-              message: `⏳ o provedor não respondeu (${(err as { status?: number })?.status ?? "?"}); tentando de novo em ${Math.round(delay / 1000)}s (${transientRetries}/${TRANSIENT_RETRIES})...`,
+              message: `⏳ ${status === undefined ? "sem conexão com o provedor" : `o provedor não respondeu (${status})`}; tentando de novo em ${Math.round(delay / 1000)}s (${transientRetries}/${TRANSIENT_RETRIES})...`,
             };
             await wait(delay, signal);
             throwIfAborted(signal);

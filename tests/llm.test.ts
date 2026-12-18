@@ -86,9 +86,9 @@ describe("OpenAI LLM adapter", () => {
 
   test("enriches errors with HTTP status and helpful hints", () => {
     const err404 = { status: 404, message: "Not Found" };
-    expect(enrichError(err404, testConfig)).toContain("404: check the baseURL and the model ID");
+    expect(enrichError(err404, testConfig)).toContain("confira o baseURL e o nome do modelo");
 
     const err401 = { status: 401, message: "Unauthorized" };
-    expect(enrichError(err401, testConfig)).toContain("401: API key is invalid");
+    expect(enrichError(err401, testConfig)).toContain("a chave de API é inválida");
   });
 });
