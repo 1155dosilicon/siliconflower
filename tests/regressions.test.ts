@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { runShell, withoutSecrets } from "../src/shell.js";
+import { hasRootProcess, runShell, withoutSecrets } from "../src/shell.js";
 import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
 import { buildOpenAIMessages, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsToolCallReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
@@ -3505,6 +3505,20 @@ describe("recusas e diff", () => {
       process.env.PATH = path;
       rmSync(bin, { recursive: true, force: true });
     }
+  });
+
+  test("depois de autorizado, o pkexec ganha mais tempo; sem autorização, não", async () => {
+    const run = (authorized: boolean) => runShell("sleep 0.6; echo fim", { timeout: 200, extend: { timeout: 5000, when: () => authorized } });
+    const [yes, no] = await Promise.all([run(true), run(false)]);
+    expect(yes).toMatchObject({ timedOut: false, exitCode: 0 });
+    expect(yes.stdout).toContain("fim");
+    expect(no).toMatchObject({ timedOut: true, timeoutMs: 200 });
+    const late = await runShell("sleep 5", { timeout: 100, extend: { timeout: 300, when: () => true } });
+    expect(late).toMatchObject({ timedOut: true, timeoutMs: 300 });
+    if (process.getuid?.() === 0) return;
+    expect(hasRootProcess(1)).toBe(true); // init
+    const own = await runShell("ps -o pgid= -p $$; sleep 0.3", { timeout: 100, extend: { timeout: 3000, when: hasRootProcess } });
+    expect(own.timedOut).toBe(true);
   });
 
   test("o diff de vários arquivos não numera os cabeçalhos", () => {

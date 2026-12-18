@@ -15,6 +15,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Recusa sem terminal sugere a regra certa**: sugeria `command:=...` para qualquer ferramenta, o que não libera `delete_path` (`src/tool-policy.ts`).
 - **`pkexec` sem senha até o limite**: a mensagem dizia que o comando podia seguir como administrador sem ele ter sido autorizado (`src/shell.ts`, `src/command-risk.ts`).
 - **`/diff` com vários arquivos**: do segundo arquivo em diante, os cabeçalhos apareciam como linhas alteradas (`src/cli/ansi.ts`).
+- **Instalação longa com `pkexec`**: voltava como erro aos 2 min e seguia como administrador; agora são 2 min para a senha e, depois de autorizado, até 30 min para terminar, também em segundo plano (`src/shell.ts`, `src/command-risk.ts`).
 
 ## [0.22.1] - 2026-12-18
 

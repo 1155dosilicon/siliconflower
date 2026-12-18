@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { log } from "../logger.js";
+import { pkexecExtension } from "../command-risk.js";
 import { startShell, killProcessTree, describeFailure } from "../shell.js";
 
 export type BackgroundTaskType = "command" | "subagent";
@@ -135,7 +136,7 @@ export class BackgroundTasks {
     this.tasks.set(taskId, taskRecord);
     let child: ChildProcess;
     try {
-      const started = startShell(command, { cwd, timeout });
+      const started = startShell(command, { cwd, timeout, extend: pkexecExtension(command) });
       child = started.child;
       // A server or a watcher never ends: its output so far must be readable while it runs.
       const keepPartial = (chunk: Buffer) => {
@@ -158,7 +159,7 @@ export class BackgroundTasks {
 
         if (taskRecord.status === "killed") return;
 
-        const failure = describeFailure(res, timeout);
+        const failure = describeFailure(res, res.timeoutMs ?? timeout);
         if (failure) {
           taskRecord.status = "failed";
           taskRecord.result = `Erro (${failure})\n${finalOutput}`;

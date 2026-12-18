@@ -3,6 +3,8 @@
  * a convenience for the default permission, not a sandbox (a script can hide anything).
  */
 
+import { hasRootProcess } from "./shell.js";
+
 /** Where a command name may appear: start, after an operator, inside `sh -c "..."` or a wrapper. */
 const COMMAND_START =
   "(?:^|[\\n;&|(`{!]|-l?c\\s*[\"']|\\b(?:then|do|else|if|while|time|exec|command(?!\\s+-[vV])|nohup|env|xargs|setsid|nice)\\s+(?:-\\S+\\s+)*)" +
@@ -62,4 +64,12 @@ export function pkexecStoppedNote(command: string, res: { timedOut: boolean; abo
   if (res.rootLeft) return "O comando continua rodando como administrador: só o root consegue encerrá-lo. Confira antes de repetir.";
   if (res.aborted) return undefined;
   return "Nada ficou rodando como administrador: provavelmente a senha não foi digitada a tempo. Não repita o comando sem falar com o usuário.";
+}
+
+/** Once the password is accepted the command may take long (a big install), and nobody but root could stop it. */
+export const PKEXEC_RUN_TIMEOUT_MS = 30 * 60_000;
+
+/** `extend` of a shell command: its limit covers typing the password, then PKEXEC_RUN_TIMEOUT_MS applies. */
+export function pkexecExtension(command: string): { timeout: number; when: (pgid: number) => boolean } | undefined {
+  return usesPkexec(command) ? { timeout: PKEXEC_RUN_TIMEOUT_MS, when: hasRootProcess } : undefined;
 }

@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { getDefaultShell } from "./platform.js";
 
@@ -65,6 +66,8 @@ export interface ShellOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeout?: number;
+  /** At `timeout`, the command goes on up to this total when `when` (given its process group) says so. */
+  extend?: { timeout: number; when: (pgid: number) => boolean };
   signal?: AbortSignal;
   maxBuffer?: number;
   /** Called with each chunk of stdout/stderr as it arrives (live output). */
@@ -79,6 +82,8 @@ export interface ShellResult {
   aborted: boolean;
   /** Stopped, but a process of the command runs as another user (root, through pkexec) and stays. */
   rootLeft: boolean;
+  /** The limit that was in force at the end, in ms. */
+  timeoutMs?: number;
   error?: string;
 }
 
@@ -88,6 +93,25 @@ export interface ShellResult {
  */
 export function unixShellArgs(command: string): string[] {
   return ["-c", command];
+}
+
+/**
+ * Whether a process of the group really runs as root. A `pkexec` still asking for the password
+ * does not count: it is setuid, but its real user is the one who called it.
+ */
+export function hasRootProcess(pgid: number): boolean {
+  for (const pid of readdirSync("/proc")) {
+    if (!/^\d+$/.test(pid)) continue;
+    try {
+      // The name (2nd field) may hold spaces and parentheses: the group is the 3rd after it.
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      if (Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]) !== pgid) continue;
+      if (/^Uid:\s+0\s/m.test(readFileSync(`/proc/${pid}/status`, "utf8"))) return true;
+    } catch {
+      /* the process ended meanwhile */
+    }
+  }
+  return false;
 }
 
 /** Whether the process group still exists but belongs to another user, who alone can end it. */
@@ -160,9 +184,15 @@ export function startShell(
     child.stdout?.on("data", collect(out, "stdout"));
     child.stderr?.on("data", collect(err, "stderr"));
 
-    const timer = opts.timeout && opts.timeout > 0
-      ? setTimeout(() => { timedOut = true; kill(); }, opts.timeout)
-      : undefined;
+    let limit = opts.timeout && opts.timeout > 0 ? opts.timeout : undefined;
+    const expire = () => { timedOut = true; kill(); };
+    let timer = limit === undefined ? undefined : setTimeout(() => {
+      const extra = opts.extend ? opts.extend.timeout - limit! : 0;
+      if (extra > 0 && child.pid && opts.extend!.when(child.pid)) {
+        limit = opts.extend!.timeout;
+        timer = setTimeout(expire, extra);
+      } else expire();
+    }, limit);
     const onAbort = () => { aborted = true; kill(); };
     if (opts.signal?.aborted) onAbort();
     else opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -179,6 +209,7 @@ export function startShell(
         timedOut,
         aborted,
         rootLeft: (timedOut || aborted) && groupIsOutOfReach(child.pid),
+        ...(limit === undefined ? {} : { timeoutMs: limit }),
         error,
       });
     };

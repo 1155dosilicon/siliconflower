@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { resolve, isAbsolute, dirname, basename, parse, relative } from "node:path";
 import { homedir } from "node:os";
 import { ensureDir, isPathBlocked } from "./fs-util.js";
-import { elevationAdvice, pkexecFailureNote, pkexecStoppedNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
+import { elevationAdvice, PKEXEC_RUN_TIMEOUT_MS, pkexecExtension, pkexecFailureNote, pkexecStoppedNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
 import { runShell, describeFailure } from "./shell.js";
 import { search } from "./glob-util.js";
 import { GREP_MAX_MATCHES, searchContent } from "./grep.js";
@@ -42,7 +42,7 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
 // timeout), so a fixed tool timeout would kill any task longer than a minute. They are
 // still cancelled through the parent abort signal (the interface's cancel).
 
-/** The maximum of execute_command. */
+/** Time to type the password; once accepted, PKEXEC_RUN_TIMEOUT_MS applies. */
 const PKEXEC_TIMEOUT_MS = 120_000;
 const MAX_HOOK_OUTPUT_CHARS = 8000;
 const LIST_RESULT_PREVIEW_CHARS = 300;
@@ -1345,7 +1345,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "execute_command",
-    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos. sudo não funciona: para administrador, use pkexec, que pede a senha ao usuário em uma janela.`,
+    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos. sudo não funciona: para administrador, use pkexec, que pede a senha ao usuário em uma janela (2 min para digitá-la; depois, até 30 min para terminar).`,
     inputSchema: {
       type: "object",
       properties: {
@@ -1395,12 +1395,13 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const res = await runShell(cmd, {
         cwd: workDir,
         timeout,
+        extend: pkexecExtension(cmd),
         signal: ctx?.signal,
         ...(ctx?.onToolOutput ? { onOutput: (_stream, chunk) => ctx.onToolOutput!(chunk) } : {}),
       });
       const outStr = res.stdout.trim();
       const errStr = res.stderr.trim();
-      const failure = describeFailure(res, timeout);
+      const failure = describeFailure(res, res.timeoutMs ?? timeout);
       if (!failure) {
         let output = "Código de saída: 0";
         if (outStr) output += `\n${outStr}`;
@@ -1469,7 +1470,8 @@ export async function runBuiltin(
   // web_fetch names its limit timeoutMs: without it here, the fixed minute cut a longer one short.
   const rawTimeout = Number(args?.timeout ?? args?.timeoutMs);
   const toolTimeoutArg = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout + 5000, 125000) : 60000;
-  const TOOL_TIMEOUT_MS = Math.max(60000, toolTimeoutArg);
+  const waitsForRoot = name === "execute_command" && !args.runInBackground && usesPkexec(String(args.command ?? ""));
+  const TOOL_TIMEOUT_MS = waitsForRoot ? PKEXEC_RUN_TIMEOUT_MS + 5000 : Math.max(60000, toolTimeoutArg);
   const controller = new AbortController();
   const onParentAbort = () => controller.abort();
   if (ctx?.signal?.aborted) controller.abort();
