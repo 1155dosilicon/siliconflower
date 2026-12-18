@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { extractScreen } from "../src/screen.js";
+import { checkScreen, extractScreen } from "../src/screen.js";
 import { BINARY_ASSET, CHECKSUM_ASSET, runUpgrade } from "../src/update.js";
 import { startFakeProvider } from "./helpers/fake-provider.js";
 
@@ -44,6 +44,14 @@ describe("tela dentro do binário", () => {
     symlinkSync(other, path);
     await extractScreen(Buffer.from("certo"), dir);
     expect([readFileSync(path, "utf8"), readFileSync(other, "utf8")]).toEqual(["certo", "não mexa"]);
+  });
+
+  test("tela que não roda neste processador é recusada antes da troca", async () => {
+    const dir = tempDir();
+    expect(() => checkScreen("/bin/true")).not.toThrow();
+    const broken = await extractScreen(Buffer.from("#!/bin/sh\nkill -ILL $$\n"), dir);
+    expect(() => checkScreen(broken)).toThrow("processador");
+    expect(() => checkScreen(join(dir, "nada"))).toThrow("não roda");
   });
 });
 

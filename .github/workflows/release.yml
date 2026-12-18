@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     name: linux-x64
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # the C library of 26.04 runners needs AVX2 and BMI2
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -56,6 +56,12 @@ jobs:
 
       - name: Build CLI
         run: bun run build
+
+      # The C library of the build machine goes inside the interface: it must not need a newer CPU.
+      - name: Interface on an older CPU
+        run: |
+          sudo apt-get install -y qemu-user
+          qemu-x86_64 -cpu IvyBridge tela/target/x86_64-unknown-linux-gnu/release/siliconflower-tela --version
 
       - name: Test the binary
         run: SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts

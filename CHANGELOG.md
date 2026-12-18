@@ -6,6 +6,10 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **A tela nova da 0.24.0 fechava com "Illegal instruction"** em processadores sem AVX2 e BMI2 (Intel de antes de 2013, por exemplo): o GitHub a compilava com uma biblioteca feita só para os mais novos. Agora cada versão é testada num processador antigo emulado (`.github/workflows/`).
+- **A tela antiga abre se a nova não rodar no processador**: antes só abria se a nova não pudesse ser gravada (`src/screen.ts`).
+
 ## [0.24.0] - 2026-12-18
 
 ### Alterado

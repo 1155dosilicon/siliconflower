@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -34,6 +35,14 @@ export async function extractScreen(bytes: Uint8Array, dir: string): Promise<str
   return path;
 }
 
+/** Throws if the program does not run here. After `execve` it would be too late to open the other interface. */
+export function checkScreen(path: string): void {
+  const { error, status, signal } = spawnSync(path, ["--version"], { stdio: "ignore", timeout: 5000 });
+  if (status === 0) return;
+  const reason = signal === "SIGILL" ? "este processador não tem uma instrução que ela usa" : (error?.message ?? signal ?? `saída ${status}`);
+  throw new Error(`a tela não roda neste computador (${path}): ${reason}.`);
+}
+
 /** False from the source, in a build without the interface, and in a terminal that cannot draw. */
 export function hasScreen(): boolean {
   return Boolean(screenBinary) && process.env.TERM !== "dumb";
@@ -46,6 +55,7 @@ export function hasScreen(): boolean {
  */
 export async function openScreen(args: string[]): Promise<void> {
   const path = await extractScreen(await readFile(screenBinary!), join(getGlobalDataDir(), "bin"));
+  checkScreen(path);
   const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
   try {
     (process as ExecProcess).execve(path, ["siliconflower", ...args], { ...env, SILICONFLOWER_ENGINE: process.execPath });
