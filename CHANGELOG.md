@@ -6,11 +6,12 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.22.2] - 2026-12-18
+
 ### Corrigido
 - **`allow` com `*` não libera mais comandos encadeados**: com `allow command:pkexec apt*`, `pkexec apt update; pkexec id` rodava sem perguntar; cada parte (`;`, `&&`, `||`, `|`, `&`, `$(...)`, crases) precisa estar liberada (`src/command-split.ts`, `src/tool-policy.ts`).
 - **`deny` e `ask` valem para cada comando encadeado**: `deny command:rm*` não barrava `echo a; rm x` (`src/tool-policy.ts`).
 - **Regra que cita `sudo` só libera o comando da regra**: `allow command:sudo apt*` desligava a recusa de qualquer `sudo`, `su` ou `doas` (`src/tools.ts`).
-
 - **Queda no meio do turno não perde mais a conversa**: a mensagem, os passos prontos e o ponto do `/undo` são gravados durante o turno; ao reabrir, o turno aparece como interrompido, e o `/undo` dele pede confirmação (`src/session.ts`, `src/services/conversations.ts`).
 - **Recusa sem terminal sugere a regra certa**: sugeria `command:=...` para qualquer ferramenta, o que não libera `delete_path` (`src/tool-policy.ts`).
 - **`pkexec` sem senha até o limite**: a mensagem dizia que o comando podia seguir como administrador sem ele ter sido autorizado (`src/shell.ts`, `src/command-risk.ts`).

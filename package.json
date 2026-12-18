@@ -1,6 +1,6 @@
 {
   "name": "siliconflower",
-  "version": "0.22.1",
+  "version": "0.22.2",
   "description": "AI coding agent CLI for Linux x86_64 with MCP, reasoning control, skills, and OpenAI-compatible backends.",
   "cpu": [
     "x64"
