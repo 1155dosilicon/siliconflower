@@ -152,11 +152,17 @@ fn resumir(v: &Value) -> String {
     let Some(o) = v.as_object() else { return v.to_string() };
     let principal = PRINCIPAIS.iter().find_map(|c| o.get(*c)).or_else(|| o.values().find(|v| v.is_string()));
     match principal {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => na_pasta(s, std::env::current_dir().ok().as_deref()),
         Some(v) => v.to_string(),
         None if o.is_empty() => String::new(),
         None => v.to_string(),
     }
+}
+
+/// Caminho dentro da pasta do projeto: o começo, que é sempre o mesmo, não diz nada.
+fn na_pasta(s: &str, pasta: Option<&std::path::Path>) -> String {
+    let dentro = pasta.and_then(|p| std::path::Path::new(s).strip_prefix(p).ok()).filter(|d| !d.as_os_str().is_empty());
+    dentro.map_or(s.into(), |d| d.to_string_lossy().into_owned())
 }
 
 fn uma_linha(s: &str) -> String {
@@ -223,6 +229,19 @@ mod tests {
         assert_eq!(ver(&f, 40, false)[1..], ["  um", "  dois", "  três", "  quatro", "  … mais 1 linhas: /detalhes mostra"]);
         for w in 1..60 {
             f.linhas(w, true);
+        }
+    }
+
+    #[test]
+    fn caminho_do_projeto_fica_curto() {
+        let p = Some(std::path::Path::new("/casa/proj"));
+        for (de, para) in [
+            ("/casa/proj/src/a.ts", "src/a.ts"),
+            ("/casa/proj", "/casa/proj"),
+            ("/casa/projeto/a", "/casa/projeto/a"),
+            ("ls /casa/proj", "ls /casa/proj"),
+        ] {
+            assert_eq!(na_pasta(de, p), para);
         }
     }
 

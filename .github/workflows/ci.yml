@@ -1,4 +1,4 @@
-# Typecheck, tests and standalone build on Linux x86_64.
+# Typecheck, tests (TypeScript and Rust) and standalone build on Linux x86_64.
 name: CI
 
 on:
@@ -45,6 +45,17 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
+      # The interface tests type into a real terminal.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Interface (Rust)
+        working-directory: tela
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo build --locked
+
       - name: Typecheck
         run: bun run typecheck
 
@@ -53,3 +64,7 @@ jobs:
 
       - name: Build CLI
         run: bun run build
+
+      # The finished file: opens the interface inside it, installs and upgrades.
+      - name: Test the binary
+        run: SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts

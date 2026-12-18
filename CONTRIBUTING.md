@@ -14,11 +14,13 @@ cd siliconflower
 bun install
 bun run typecheck
 bun test
+(cd tela && cargo test && cargo build)  # a tela; compilada, `bun test` também a testa
 bun run build   # gera dist/siliconflower
+SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts  # o arquivo pronto
 bun start       # abre a CLI interativa a partir do código-fonte
 ```
 
-Requisitos: Linux em x86_64 (sem Windows, macOS nem ARM), Bun >= 1.3 (recomendado) ou Node >= 20 com `tsx`. Requisitos e convenções de sistema em [docs/PLATAFORMAS.md](docs/PLATAFORMAS.md). O CI roda typecheck, testes e build em `ubuntu-latest`.
+Requisitos: Linux em x86_64 (sem Windows, macOS nem ARM), Bun >= 1.3 (recomendado) ou Node >= 20 com `tsx`; Rust >= 1.88 para a tela (`tela/`) e para o `bun run build`; `tmux` para os testes dela (sem ele, são pulados). Requisitos e convenções de sistema em [docs/PLATAFORMAS.md](docs/PLATAFORMAS.md). O CI roda typecheck, testes e build em `ubuntu-latest`.
 
 O mapa do código, os comandos e as regras que já evitaram bugs estão em [AGENTS.md](AGENTS.md). A arquitetura detalhada está em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). O plano por fases e o estado de cada uma estão em [docs/roadmap/](docs/roadmap/README.md).
 

@@ -11,7 +11,8 @@ bun install
 bun run typecheck   # precisa passar limpo
 bun test            # roda o shell real da plataforma; usa SILICONFLOWER_DATA_DIR temporário (tests/setup.ts)
 bun run release X.Y.Z  # prepara uma versão (veja CONTRIBUTING.md)
-bun run build       # gera dist/siliconflower (binário standalone Linux x86_64)
+bun run build       # gera dist/siliconflower (binário standalone Linux x86_64, com a tela em Rust dentro; precisa do cargo)
+SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts  # o arquivo pronto: abre, instala e atualiza
 npm run install:bin # copia dist/siliconflower para ~/.local/bin/siliconflower
 bun start           # abre a CLI interativa a partir do código-fonte
 ```
@@ -32,7 +33,7 @@ Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito ass
 ## Mapa do código
 
 - `src/index.tsx`: CLI (commander). Sem subcomando abre a CLI interativa (`src/cli/`); inclui `run`, `mcp`, `config`, `show`, `init`, `ensure`, `skills`, `sync`, `logs` e `doctor`. `config.ts`/`wizard.ts`: configuração.
-- `tela/`: interface nova em Rust (Ratatui), em construção por etapas. Programa separado (`siliconflower-tela`), que abre o motor como filho (`siliconflower bridge`, de `SILICONFLOWER_ENGINE` ou `dist/`); testes com `cd tela && cargo test` (usa `tmux`) e `bun test tests/tela.test.ts` (tela, motor e provedor falso; pulado se a tela não foi compilada). Só `tela/src/pintor.rs` gera os bytes do quadro, e ele nunca apaga a tela antes de desenhar, porque isso pisca. Teste da tela nunca abre o motor de verdade: ele usaria a configuração e as conversas de quem roda.
+- `tela/`: interface nova em Rust (Ratatui), em construção por etapas. Vai dentro do binário (`build.ts`): `siliconflower --tela-nova` a grava em `~/.siliconflower/bin/` e troca o próprio processo por ela (`src/screen.ts`), e ela abre o mesmo binário de novo como motor (`SILICONFLOWER_ENGINE`, `siliconflower bridge`); testes com `cd tela && cargo test` (usa `tmux`) e `bun test tests/tela.test.ts` (tela, motor e provedor falso; pulado se a tela não foi compilada). Só `tela/src/pintor.rs` gera os bytes do quadro, e ele nunca apaga a tela antes de desenhar, porque isso pisca. Teste da tela nunca abre o motor de verdade: ele usaria a configuração e as conversas de quem roda.
 - `src/bridge.ts`: o lado do motor dessa ligação: comandos no stdin e eventos no stdout, uma mensagem JSON por linha (o outro lado é `tela/src/motor.rs`; mudou um, mude o outro). Cada pergunta tem um número, e resposta com outro número é recusada: sem isso, uma tecla atrasada liberaria o pedido seguinte. Stdin fechado quer dizer que a tela acabou: salva e sai.
 - `src/session.ts`: `AgentSession`, a conversa sem interface: histórico da API, despacho de ferramentas, cancelamento, `ask_question`, steering (`steer`), wakeup de background (`onWakeup`) e `/compact`. Cada sessão tem um `SessionContext` (`session-context.ts`: `cwd`, todos, tarefas em background e sessões de subagente próprios).
 - `src/cli/`: interface de terminal (`index.ts`, `prompt.ts`, `commands.ts`, `markdown.ts`, `ansi.ts`). `prompt.ts` tem autocomplete de `@arquivo`/`/comando`; `index.ts` desenha a saída ao vivo de `execute_command`/progresso MCP (`LiveRegion`: durante o turno, tudo é escrito por `live.print`, nunca direto no stdout) e o diff colorido; `src/ascii.ts`: banner `SILICONFLOWER` responsivo. `src/services/completion.ts` e `src/services/file-list.ts`: ranking de sugestões e índice de arquivos respeitando `.gitignore`. `src/services/path-hint.ts`: caminhos parecidos no erro de arquivo não encontrado.

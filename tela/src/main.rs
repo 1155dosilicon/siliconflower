@@ -85,6 +85,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if motor::programa().is_none() {
+        eprintln!("Este programa é a tela do siliconflower: abra com `siliconflower --tela-nova`.");
+        return ExitCode::from(2);
+    }
     let res = rodar(opcoes, mensagem);
     terminal::encerrar();
     match res {

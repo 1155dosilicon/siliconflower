@@ -38,6 +38,17 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
+      # The interface tests type into a real terminal.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Interface (Rust)
+        working-directory: tela
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo build --locked
+
       - name: Typecheck and test
         run: |
           bun run typecheck
@@ -45,6 +56,9 @@ jobs:
 
       - name: Build CLI
         run: bun run build
+
+      - name: Test the binary
+        run: SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts
 
       - name: Collect files
         shell: bash

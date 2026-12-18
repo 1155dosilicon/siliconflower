@@ -1,12 +1,15 @@
 import { existsSync, mkdirSync, rmSync, readdirSync, renameSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * Build script: produces a standalone Linux x86_64 siliconflower binary via `bun build --compile`.
+ * Build script: produces a standalone Linux x86_64 siliconflower binary via `bun build --compile`,
+ * with the Rust interface (`tela/`) inside it.
  *
  * Usage:
- *   bun run build                # -> dist/siliconflower
+ *   bun run build                          # -> dist/siliconflower (needs cargo)
+ *   SILICONFLOWER_SEM_TELA=1 bun run build # without the new interface
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -80,6 +83,38 @@ export default {
 };
 `;
 
+/** Compiles the interface with libc inside, so it runs on any distribution the rest runs on. */
+function buildScreen(): string | undefined {
+  if (process.env.SILICONFLOWER_SEM_TELA === "1") return undefined;
+  const rustTarget = "x86_64-unknown-linux-gnu";
+  const { error, status } = spawnSync("cargo", ["build", "--release", "--locked", "--target", rustTarget], {
+    cwd: join(root, "tela"),
+    stdio: "inherit",
+    env: { ...process.env, CARGO_TARGET_DIR: join(root, "tela", "target"), RUSTFLAGS: "-C target-feature=+crt-static" },
+  });
+  if (error || status !== 0) {
+    console.error(
+      error
+        ? "[erro] A tela nova precisa do Rust (cargo): instale por https://rustup.rs, ou gere sem ela com SILICONFLOWER_SEM_TELA=1."
+        : "[erro] A tela nova (tela/) não compilou."
+    );
+    process.exit(1);
+  }
+  return join(root, "tela", "target", rustTarget, "release", "siliconflower-tela");
+}
+const screen = buildScreen();
+
+const screenPlugin = {
+  name: "embed-screen",
+  setup(build: import("bun").PluginBuilder) {
+    if (!screen) return;
+    build.onLoad({ filter: /\/src\/screen-binary\.ts$/ }, () => ({
+      contents: `import path from ${JSON.stringify(screen)} with { type: "file" };\nexport const screenBinary = path;`,
+      loader: "js",
+    }));
+  },
+};
+
 const shimPlugin = {
   name: "optional-deps-shim",
   setup(build: import("bun").PluginBuilder) {
@@ -108,7 +143,7 @@ const result = await Bun.build({
     syntax: true,
     identifiers: false,
   },
-  plugins: [shimPlugin],
+  plugins: [shimPlugin, screenPlugin],
 });
 
 if (!result.success) {

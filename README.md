@@ -55,7 +55,7 @@ Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `sili
 
 ### A partir do código-fonte
 
-Requer [Bun >= 1.3](https://bun.sh):
+Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](https://rustup.rs), que compila a tela nova (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
 
 ```bash
 git clone https://github.com/1155dosilicon/siliconflower.git

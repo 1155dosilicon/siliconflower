@@ -14,6 +14,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+const VAR_MOTOR: &str = "SILICONFLOWER_ENGINE";
 pub const ARG_CUIDA: &str = "--cuida-do-motor";
 /// Uma linha maior que isso não é do motor: algo quebrou.
 const LINHA_MAX: u64 = 64 << 20;
@@ -185,10 +186,9 @@ pub struct Motor {
     fim: Receiver<()>,
 }
 
-fn programa() -> PathBuf {
-    // até a etapa 6 o motor é o que `bun run build` deixou neste repositório
-    std::env::var_os("SILICONFLOWER_ENGINE")
-        .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../dist/siliconflower").into(), PathBuf::from)
+/// Quem abre a tela diz onde está o motor: é o próprio `siliconflower` (`src/screen.ts`).
+pub fn programa() -> Option<PathBuf> {
+    std::env::var_os(VAR_MOTOR).map(PathBuf::from)
 }
 
 /// As opções do motor: as de quem abriu a tela e, se ele está sendo religado, a
@@ -215,7 +215,8 @@ impl Motor {
     /// `avisar` é chamada de outra linha de execução, na ordem em que o motor fala.
     pub fn ligar(opcoes: &[String], avisar: impl Fn(DoMotor) + Send + 'static) -> std::io::Result<Motor> {
         let mut cmd = Command::new("/proc/self/exe");
-        cmd.arg0("cuida-do-motor").arg(ARG_CUIDA).arg(programa()).args(opcoes);
+        cmd.arg0("cuida-do-motor").arg(ARG_CUIDA).arg(programa().unwrap_or_default()).args(opcoes);
+        cmd.env_remove(VAR_MOTOR); // não interessa aos comandos que o modelo rodar
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // sessão própria: fechar o terminal não derruba o motor antes de ele salvar
         // SAFETY: setsid pode ser chamada entre o fork e o exec.

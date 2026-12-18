@@ -42,7 +42,7 @@ Na CLI interativa, o boot consulta o cache de 24 h (`~/.siliconflower/update-che
 
 ### A partir do código-fonte
 
-Requer [Bun >= 1.3](https://bun.sh):
+Requer [Bun >= 1.3](https://bun.sh) e, para o `bun run build`, o [Rust >= 1.88](https://rustup.rs), que compila a tela nova (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
 
 ```bash
 git clone https://github.com/1155dosilicon/siliconflower.git
@@ -55,6 +55,10 @@ npm run install:bin      # copia para ~/.local/bin/siliconflower
 ```
 
 ---
+
+## Tela nova (em teste)
+
+`siliconflower --tela-nova` abre a interface nova, em tela cheia, com mouse, cópia e colagem, `/painel` e os mesmos comandos. Ela vem dentro do binário e é gravada em `~/.siliconflower/bin/` na primeira vez que abre. Aceita `--continue`, `--resume`, `--model`, `--mode` e as outras opções da CLI. Pelo código-fonte (`bun start`) ela não abre.
 
 ## CLI interativa
 

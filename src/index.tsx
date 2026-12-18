@@ -31,6 +31,7 @@ program
   .option("--bypass-permissions", "skip all tool permission prompts and rules for this run")
   .option("-c, --continue", "continue the project's most recent conversation")
   .option("--resume <id>", "continue the saved conversation with this id")
+  .option("--tela-nova", "open the new interface (in test)")
   .action(async (_opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
     // A bare word that is not a known command must not fall through to the default action
@@ -45,6 +46,15 @@ program
     }
     if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
     const resolved = await resolveRun(opts, { interactive: true });
+    if (opts.telaNova) {
+      const { openScreen } = await import("./screen.js");
+      const values = { "--model": opts.model, "--reasoning": opts.reasoning, "--mode": opts.mode, "--base-url": opts.baseUrl, "--api-key": opts.apiKey, "--resume": opts.resume };
+      await openScreen([
+        ...Object.entries(values).flatMap(([name, value]) => (value ? [name, String(value)] : [])),
+        ...(opts.continue ? ["--continue"] : []),
+        ...(opts.bypassPermissions ? ["--bypass-permissions"] : []),
+      ]);
+    }
     await log("info", "=== siliconflower iniciado por CLI ===");
     const { startCli } = await import("./cli/index.js");
     await startCli(resolved.config, resolved.overrides, {
