@@ -52,6 +52,8 @@ O histórico só é compactado (`compressHistory`) quando passa do orçamento de
 
 **Conversas salvas** (`services/conversations.ts`): `AgentSession` recebe um `ConversationStore` por dependência (`getWorkspaceDataDir(cwd)/sessions`). Cada `<id>.jsonl` tem uma linha de resumo e uma de conteúdo (histórico da API, mensagens exibidas, cartões de ferramentas e tarefas). A gravação é atômica com revisão aleatória (`rev`), evitando sobrescrita entre dois terminais no mesmo projeto. Fechar no meio de uma resposta aborta o turno e `close()` espera ele ser salvo.
 
+A tela em Rust (`tela/`, em construção) é outro processo. Ela abre `siliconflower bridge` (`src/bridge.ts`), que serve uma `AgentSession` por JSON, uma mensagem por linha: comandos no stdin (`send`, `steer`, `cancel`, `answer`) e eventos no stdout. Um processo pequeno fica entre os dois (`tela/src/motor.rs`, `cuidar`): se o motor for morto, encerra os comandos que sobraram; se a tela for morta, dá 8 s para o motor salvar e sair. Uma pergunta só aceita resposta com o número dela, e a tela só deixa responder depois de mostrá-la e de 500 ms sem teclas.
+
 ## Provedores e raciocínio
 
 O único provedor é a Alibaba Cloud (Qwen Cloud, Token Plan e API do Model Studio), pelo Chat Completions em `/compatible-mode/v1` com `Authorization: Bearer`. O assistente de configuração só aceita `https://*.aliyuncs.com` (`isAlibabaEndpoint`); em execução o endereço não é verificado, o que mantém os testes com provedor falso em `127.0.0.1`. Nada depende do host: o nome do modelo decide tudo. O que cada modelo aceita foi medido na API real em dezembro de 2026.

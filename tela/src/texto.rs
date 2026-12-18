@@ -7,6 +7,26 @@ use unicode_width::UnicodeWidthStr;
 /// Tira as sequências de comando do terminal (cor, título, limpar tela) e os
 /// caracteres de controle, e troca tab por espaços até a próxima coluna de 4.
 pub fn limpar(s: &str) -> String {
+    limpar_com(s, false)
+}
+
+/// Igual, mas deixa o tab: num código copiado ele tem de sair como tab.
+pub fn limpar_com_tab(s: &str) -> String {
+    limpar_com(s, true)
+}
+
+/// Os caracteres que invertem a ordem do texto aparecem escritos: com eles, um
+/// comando pode parecer outro na hora de dar permissão.
+pub fn revelar(s: &str) -> String {
+    let inverte = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let mut out = String::with_capacity(s.len());
+    for c in limpar(s).chars() {
+        if inverte(c) { out.push_str(&format!("<U+{:04X}>", c as u32)) } else { out.push(c) }
+    }
+    out
+}
+
+fn limpar_com(s: &str, com_tab: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
     let mut col = 0;
@@ -18,6 +38,7 @@ pub fn limpar(s: &str) -> String {
                 out.push('\n');
                 col = 0;
             }
+            '\t' if com_tab => out.push(c),
             '\t' => {
                 let n = 4 - col % 4;
                 out.extend(std::iter::repeat_n(' ', n));
@@ -57,6 +78,11 @@ fn pular_comando(it: &mut std::iter::Peekable<std::str::Chars>) {
     }
 }
 
+/// Colunas que o texto ocupa. O tab vale 4: na tela ele vira espaços.
+pub fn largura(s: &str) -> usize {
+    s.width() + 3 * s.matches('\t').count()
+}
+
 /// Quebra por palavra; palavra maior que a linha é cortada entre letras. Devolve
 /// os trechos do original, que juntos (mais os `\n`) formam o texto todo.
 /// Espaços no fim de uma linha podem passar da largura: quem desenha recorta.
@@ -69,7 +95,7 @@ pub fn quebrar(texto: &str, largura: u16) -> Vec<Range<usize>> {
         // depois do último espaço desta linha: onde dá para quebrar
         let (mut corte, mut larg_corte) = (0, 0);
         for (i, g) in par.grapheme_indices(true) {
-            let w = g.width();
+            let w = self::largura(g);
             if g == " " {
                 larg += 1;
                 (corte, larg_corte) = (i + 1, larg);

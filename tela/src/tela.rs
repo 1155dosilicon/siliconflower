@@ -5,7 +5,7 @@ use crate::linha::recorte;
 use crate::logo::logo;
 use crate::menu::{A_VISTA, Menu};
 use crate::tema::*;
-use crate::texto::quebrar;
+use crate::texto::{largura as larg_de, quebrar};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -38,10 +38,12 @@ pub fn desenhar(app: &mut App, largura: u16, altura: u16, agora: Instant) -> Buf
     if y_conversa < y_caixa {
         let fraco = Style::new().fg(TEXTO_FRACO);
         let mut x = 0;
-        if let Some(t) = app.respondendo(agora) {
+        if let Some((t, fazendo)) = app.respondendo(agora) {
             let cor = if t.as_millis() / 500 % 2 == 0 { MARCA } else { MARCA_CLARA };
-            x = por(&mut b, 0, y_conversa, "● Respondendo… ", Style::new().fg(cor));
+            x = por(&mut b, 0, y_conversa, &format!("● {fazendo}… "), Style::new().fg(cor));
             x = por(&mut b, x, y_conversa, &format!("{}s · Esc cancela", t.as_secs()), fraco);
+        } else if let Some(t) = app.ligando() {
+            x = por(&mut b, 0, y_conversa, &format!("● {t}"), fraco);
         }
         if let Some(topo) = app.topo {
             let abaixo = app.lugar.total.saturating_sub(topo + app.lugar.conversa.height as usize);
@@ -73,7 +75,7 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     let marca = Style::new().fg(MARCA).add_modifier(Modifier::BOLD);
     let fraco = Style::new().fg(TEXTO_FRACO);
     let largura = area.width.saturating_sub(RECUO + 1).max(1); // uma coluna de respiro à direita
-    let saudacao = "Tela nova em teste: a conversa é de mentira. Escreva /exemplo para começar.";
+    let saudacao = "Escreva o que você quer fazer. /ajuda mostra as teclas.";
     let saudacao: Vec<&str> = quebrar(saudacao, area.width).into_iter().map(|r| &saudacao[r]).collect();
 
     // mudou a largura no meio da conversa: continua na mesma mensagem, e na mesma altura dela
@@ -86,10 +88,16 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     let cabeca = arte.len() + 1 + saudacao.len();
     let mut total = cabeca;
     app.lugar.inicios.clear();
+    let mut antes = None;
     for m in &mut app.conversa {
-        total += 1; // linha em branco entre as mensagens
+        let n = m.linhas(largura).len();
+        // linha em branco entre as mensagens; ferramentas seguidas ficam juntas, e a escondida não conta
+        total += usize::from(n > 0 && !(m.autor == Autor::Ferramenta && antes == Some(Autor::Ferramenta)));
         app.lugar.inicios.push(total);
-        total += m.linhas(largura).len();
+        total += n;
+        if n > 0 {
+            antes = Some(m.autor);
+        }
     }
     if let Some((i, n, de)) = ancora {
         let fim = app.lugar.inicios.get(i + 1).copied().unwrap_or(total);
@@ -116,11 +124,7 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
     }
     let selecao = app.selecao.filter(|s| s.onde == Onde::Conversa);
     for (m, n) in app.conversa.iter_mut().zip(&app.lugar.inicios) {
-        let (sinal, st) = match m.autor {
-            Autor::Voce => ("›", fraco),
-            Autor::Ia => ("●", Style::new().fg(MARCA)),
-            Autor::Nota => ("·", fraco),
-        };
+        let (sinal, st) = m.sinal();
         for (i, l) in m.linhas(largura).iter().enumerate() {
             let Some(y) = linha_y(n + i) else { continue };
             if i == 0 {
@@ -143,8 +147,8 @@ fn conversa(b: &mut Buffer, app: &mut App, area: Rect, altura: u16) {
 /// Inverte as cores da parte selecionada de um texto já desenhado.
 fn marcar(b: &mut Buffer, x0: u16, y: u16, t: &str, col: usize, cols: &std::ops::Range<usize>) {
     let r = recorte(t, col, cols);
-    let a = x0 as usize + col + t[..r.start].width();
-    for x in a..a + t[r].width() {
+    let a = x0 as usize + col + larg_de(&t[..r.start]);
+    for x in a..a + larg_de(&t[r]) {
         if let Some(c) = b.cell_mut((x.min(u16::MAX as usize) as u16, y)) {
             // uma cor só: azul ou verde invertidos ficam difíceis de ler
             (c.fg, c.bg) = (TEXTO, Color::Reset);
@@ -209,7 +213,18 @@ fn entrada(b: &mut Buffer, app: &mut App, linhas: &[std::ops::Range<usize>], are
     if area.height < 3 || area.width < 5 {
         return;
     }
-    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDA)).render(area, b);
+    // a cor da borda diz em que modo se está
+    let cor = match &app.motor {
+        _ if app.respondivel() => PERGUNTA,
+        Some(m) if m.bypass => LIBERADO,
+        Some(m) if m.mode == "plano" => PLANO,
+        _ => BORDA,
+    };
+    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cor)).render(area, b);
+    if let Some(t) = app.instrucao() {
+        let t = if pergunta_cortada(app) { "Role para ler a pergunta inteira (PgUp)".into() } else { t };
+        b.set_stringn(2, area.y, format!(" {t} "), area.width as usize - 4, Style::new().fg(cor));
+    }
     let (x0, y0, w, h) = (area.x + 2, area.y + 1, area.width - 4, (area.height - 2) as usize);
     let atual = linhas.iter().rposition(|r| r.start <= app.cursor).unwrap_or(0);
     let topo = (atual + 1).saturating_sub(h);
@@ -228,6 +243,12 @@ fn entrada(b: &mut Buffer, app: &mut App, linhas: &[std::ops::Range<usize>], are
     b[(x0 + col.min(w), y0 + (atual - topo) as u16)].modifier.insert(Modifier::REVERSED);
 }
 
+/// A pergunta não cabe na parte da conversa que aparece.
+fn pergunta_cortada(app: &App) -> bool {
+    let i = app.conversa.iter().rposition(|m| m.autor == Autor::Pergunta);
+    i.and_then(|i| app.lugar.inicios.get(i)).is_some_and(|ini| app.topo.is_none() && *ini < app.lugar.topo)
+}
+
 fn rodape(b: &mut Buffer, app: &App, y: u16) {
     if let Some(a) = app.aviso() {
         por(b, 0, y, a, Style::new().fg(AVISO));
@@ -235,7 +256,15 @@ fn rodape(b: &mut Buffer, app: &App, y: u16) {
     }
     // campo que não cabe inteiro some; nunca fica uma palavra pela metade
     let mut x = 0;
-    for (nome, valor) in [("Modelo", "exemplo"), ("Raciocínio", "alto"), ("Modo", "programação"), ("Tokens", "0")] {
+    let Some(m) = &app.motor else { return };
+    let mut campos = vec![("Modelo", &*m.model), ("Raciocínio", &*m.reasoning), ("Modo", &*m.mode), ("Tokens", &*m.tokens)];
+    if let Some(a) = &m.agent {
+        campos.insert(1, ("Agente", a));
+    }
+    if m.bypass {
+        campos.insert(0, ("Permissões", "desligadas"));
+    }
+    for (nome, valor) in campos {
         let w = (nome.width() + valor.width() + 2) as u16;
         let ini = if x == 0 { 0 } else { x + 2 };
         if ini + w > b.area.width {
@@ -321,9 +350,14 @@ mod tests {
     fn nenhum_tamanho_da_panic_e_a_caixa_aparece() {
         let mut app = App::default();
         let agora = Instant::now();
-        app.mandar("oi".into(), agora);
-        for _ in 0..40 {
-            app.passo(agora + Duration::from_secs(1));
+        for j in [
+            r#"{"type":"state","ready":true,"model":"exemplo","reasoning":"r","mode":"plano","agent":"a","bypass":false,"tokens":"1","conversation":null}"#,
+            r#"{"type":"text","text":"ação 🌸\n\n```\n\tcom tab\n```"}"#,
+            r#"{"type":"tool_call","id":"1","name":"execute_command","args":"{\"command\":\"ls 🌸 ação\"}"}"#,
+            r#"{"type":"tool_output","name":"execute_command","text":"um\ndois 🌸 ação comprida"}"#,
+            r#"{"type":"question","id":1,"question":"Qual?\numa pergunta comprida","options":["a","b"]}"#,
+        ] {
+            app.do_motor(serde_json::from_str(j).unwrap(), agora);
         }
         app.colar("rascunho com 🌸 acentuação e várias palavras\noutra linha");
         for w in 1..=130 {
@@ -507,7 +541,60 @@ mod tests {
         }
         let b = desenhar(&mut a, 80, 24, Instant::now());
         let t: String = b.content.iter().map(|c| c.symbol()).collect();
-        assert!(t.contains("› /ajuda") && t.contains(" 1 de 6 "));
+        assert!(t.contains("› /ajuda") && t.contains(" 1 de 7 "));
+    }
+
+    #[test]
+    fn o_tab_do_codigo_fica_alinhado_e_sai_como_tab() {
+        let codigo = "all:\n\tcc -o a a.c\n\t\tfim";
+        let mut a = com_resposta(&format!("```make\n{codigo}\n```"), 60);
+        assert_eq!(copiar_tudo(&mut a), codigo);
+        assert_eq!(copiar_tudo(&mut com_resposta(&format!("```make\n{codigo}\n```"), 14)), codigo);
+        let y = (a.lugar.inicios[0] - a.lugar.topo) as u16;
+        let b = desenhar(&mut a, 60, 60, Instant::now());
+        let linha = |y: u16| (0..60).map(|x| b[(x, y)].symbol()).collect::<String>();
+        let col = |y: u16, o: &str| linha(y).split(o).next().unwrap().chars().count();
+        let ini = (y..y + 5).find(|y| linha(*y).contains("all:")).unwrap();
+        assert_eq!((col(ini + 1, "cc"), col(ini + 2, "fim")), (col(ini, "all") + 4, col(ini, "all") + 8));
+    }
+
+    #[test]
+    fn ferramentas_seguidas_ficam_juntas_e_o_raciocinio_escondido_nao_ocupa_lugar() {
+        let mut a = App::default();
+        for j in [
+            r#"{"type":"text","text":"antes"}"#,
+            r#"{"type":"tool_call","id":"1","name":"um","args":"{}"}"#,
+            r#"{"type":"thinking","text":"segredo"}"#,
+            r#"{"type":"tool_call","id":"2","name":"dois","args":"{}"}"#,
+            r#"{"type":"text","text":"depois"}"#,
+        ] {
+            a.do_motor(serde_json::from_str(j).unwrap(), Instant::now());
+        }
+        let ver = |a: &mut App| {
+            let b = desenhar(a, 40, 40, Instant::now());
+            let l: Vec<String> = (0..40).map(|y| (0..40).map(|x| b[(x, y)].symbol()).collect::<String>().trim_end().to_string()).collect();
+            let i = l.iter().position(|l| l.contains("● antes")).unwrap();
+            l[i..].iter().take_while(|l| !l.contains('╭')).cloned().collect::<Vec<_>>().join("\n").trim_end().to_string()
+        };
+        assert_eq!(ver(&mut a), "● antes\n\n▸ um\n▸ dois\n\n● depois");
+        a.mandar("/detalhes".into(), Instant::now());
+        assert!(ver(&mut a).contains("· segredo"));
+    }
+
+    #[test]
+    fn pergunta_que_nao_cabe_avisa_para_rolar() {
+        let mut a = App::default();
+        let comando = "rm -rf algo && ".repeat(60);
+        let q = format!(r#"{{"type":"question","id":1,"question":"Permitir?\ncomando: {comando}","options":["Sim","Não"]}}"#);
+        a.do_motor(serde_json::from_str(&q).unwrap(), Instant::now());
+        let t = Instant::now();
+        desenhar(&mut a, 60, 20, t);
+        a.desenhou(t);
+        a.passo(t + Duration::from_secs(1));
+        let ver = |a: &mut App| desenhar(a, 60, 20, Instant::now()).content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(ver(&mut a).contains("Role para ler a pergunta inteira"));
+        a.topo = Some(a.lugar.inicios[0]);
+        assert!(ver(&mut a).contains("Permitir?") && ver(&mut a).contains("Responda de 1 a 2"));
     }
 
     /// `TELA_REAIS=pasta cargo test`: todo código das respostas reais tem de sair

@@ -5,16 +5,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const TELA: &str = env!("CARGO_BIN_EXE_siliconflower-tela");
+/// Nunca o motor de verdade: ele usaria a configuração e as conversas de quem roda o teste.
+const MOTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/motor-falso.sh");
 static N: AtomicU32 = AtomicU32::new(0);
 
 struct Tmux(String);
 
 impl Tmux {
     fn novo() -> Option<Tmux> {
-        Self::com_path(None)
+        Self::com_path(None, "")
     }
-    /// `pasta` entra na frente do PATH.
-    fn com_path(pasta: Option<&str>) -> Option<Tmux> {
+    /// `pasta` entra na frente do PATH, e `env` são outras variáveis.
+    fn com_path(pasta: Option<&str>, env: &str) -> Option<Tmux> {
         if Command::new("tmux").arg("-V").output().is_err() {
             eprintln!("sem tmux: teste pulado");
             return None;
@@ -24,7 +26,7 @@ impl Tmux {
         let path = pasta.map_or(path.clone(), |p| format!("{p}:{path}"));
         let o = Command::new("tmux")
             .args(["-L", &t.0, "-f", "/dev/null", "new-session", "-d", "-x", "80", "-y", "24"])
-            .arg(format!("env PS1='PRONTO> ' PATH='{path}' bash --norc --noprofile"))
+            .arg(format!("env PS1='PRONTO> ' PATH='{path}' SILICONFLOWER_ENGINE='{MOTOR}' {env} bash --norc --noprofile"))
             .env_remove("TMUX")
             .output()
             .unwrap();
@@ -108,6 +110,74 @@ fn filhos(pid: &str) -> Vec<String> {
     String::from_utf8(o.stdout).unwrap().lines().map(String::from).collect()
 }
 
+fn descendentes(pid: &str) -> Vec<String> {
+    filhos(pid).into_iter().flat_map(|f| std::iter::once(f.clone()).chain(descendentes(&f)).collect::<Vec<_>>()).collect()
+}
+
+/// Abre a tela e pede um comando demorado ao motor. Devolve o registro de como ele foi
+/// aberto, e os números da tela, do motor e do comando.
+fn trabalhando(sono: &str) -> Option<(Tmux, std::path::PathBuf, [String; 3])> {
+    let log = std::env::temp_dir().join(format!("tela-motor-{}-{sono}", std::process::id()));
+    let t = Tmux::com_path(None, &format!("MOTOR_LOG={} MOTOR_SONO={sono}", log.display()))?;
+    let tela = t.abre("");
+    t.espera(|t| t.tela().contains("falso"), "motor");
+    t.texto("trabalhe");
+    t.espera(|t| t.tela().contains("Rodando execute_command"), "ferramenta");
+    let motor = std::fs::read_to_string(&log).unwrap().split(' ').next().unwrap().to_string();
+    let o = || Command::new("pgrep").args(["-fx", &format!("sleep {sono}")]).output().unwrap().stdout;
+    t.espera(|_| !o().is_empty(), "comando");
+    let comando = String::from_utf8(o()).unwrap().trim().to_string();
+    Some((t, log, [tela, motor, comando]))
+}
+
+#[test]
+fn matar_o_motor_nao_deixa_comando_solto_e_a_conversa_continua() {
+    let Some((t, log, [tela, motor, comando])) = trabalhando("98771") else { return };
+    assert!(Command::new("kill").args(["-KILL", &motor]).status().unwrap().success());
+    t.espera(|t| t.tela().contains("O motor parou: ele foi encerrado pelo sinal 9"), "aviso");
+    t.espera(|_| !vivo(&motor) && !vivo(&comando), "nada sobrar");
+    assert!(vivo(&tela));
+    // escrever de novo liga outro motor, na mesma conversa
+    t.texto("continue daí");
+    t.espera(|t| t.tela().contains("resposta falsa"), "motor novo responder");
+    let log_final = std::fs::read_to_string(&log).unwrap();
+    assert!(log_final.lines().nth(1).unwrap().ends_with("--resume conversa-1 bridge"), "{log_final}");
+    std::fs::remove_file(log).unwrap();
+}
+
+#[test]
+fn matar_a_tela_encerra_o_motor() {
+    let Some((t, log, [tela, motor, comando])) = trabalhando("98772") else { return };
+    let todos = descendentes(&tela);
+    assert!(Command::new("kill").args(["-KILL", &tela]).status().unwrap().success());
+    t.espera(|_| !vivo(&motor) && !vivo(&comando) && todos.iter().all(|p| !vivo(p)), "nada sobrar");
+    std::fs::remove_file(log).unwrap();
+}
+
+/// Um motor travado, que não sai quando a tela fecha, é morto depois do prazo.
+#[test]
+fn motor_que_nao_sai_e_morto() {
+    let Some(t) = Tmux::novo() else { return };
+    let tela = t.abre("teimoso");
+    t.espera(|t| t.tela().contains("não saio"), "motor");
+    let todos = descendentes(&tela);
+    sinal("-KILL")(&t, &tela);
+    let fim = Instant::now() + Duration::from_secs(13);
+    while todos.iter().any(|p| vivo(p)) {
+        assert!(Instant::now() < fim, "sobrou processo");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn motor_que_nao_abre_diz_por_que() {
+    let Some(t) = Tmux::com_path(None, "SILICONFLOWER_ENGINE=/nao/existe") else { return };
+    t.abre("");
+    t.espera(|t| t.tela().contains("O motor não abriu: não consegui abrir /nao/existe"), "aviso");
+    t.tecla("C-d");
+    t.espera(|t| t.modos() == "011", "sair");
+}
+
 /// Abre com uma resposta chegando, encerra com `f` e confere que tudo voltou.
 fn devolve(f: impl Fn(&Tmux, &str)) {
     let Some(t) = Tmux::novo() else { return };
@@ -116,10 +186,11 @@ fn devolve(f: impl Fn(&Tmux, &str)) {
     let stty = t.stty();
     let pid = t.abre("/longa");
     assert_ne!(t.stty(), stty);
-    let vigia = filhos(&pid);
-    assert_eq!(vigia.len(), 1, "um vigia");
+    t.espera(|t| t.tela().contains("falso"), "motor responder");
+    let outros = descendentes(&pid);
+    assert!(outros.len() >= 3, "o vigia, quem cuida do motor e o motor");
     f(&t, &pid);
-    t.espera(|_| !vivo(&pid) && !vivo(&vigia[0]), "processos acabarem");
+    t.espera(|_| !vivo(&pid) && outros.iter().all(|p| !vivo(p)), "processos acabarem");
     t.espera(|t| t.modos() == "011", "modos normais");
     t.espera(|t| t.stty() == stty, "stty de antes");
     assert!(t.tela().contains("antes"), "o que havia no terminal voltou");
@@ -192,10 +263,11 @@ fn pausa_e_volta() {
 fn fechar_a_janela_nao_deixa_processo() {
     let Some(t) = Tmux::novo() else { return };
     let pid = t.abre("/longa");
-    let vigia = filhos(&pid);
+    t.espera(|t| t.tela().contains("falso"), "motor responder");
+    let outros = descendentes(&pid);
     t.cmd(&["kill-server"]);
     let fim = Instant::now() + Duration::from_secs(5);
-    while vivo(&pid) || vigia.iter().any(|v| vivo(v)) {
+    while vivo(&pid) || outros.iter().any(|v| vivo(v)) {
         assert!(Instant::now() < fim, "sobrou processo");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -269,7 +341,7 @@ TARGETS) [ -f {p}/imagem ] && echo image/png || echo UTF8_STRING;;\nimage/png) c
     );
     std::fs::write(pasta.join("xclip"), script).unwrap();
     std::fs::set_permissions(pasta.join("xclip"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let Some(t) = Tmux::com_path(Some(&p)) else { return };
+    let Some(t) = Tmux::com_path(Some(&p), "") else { return };
     // sem esta garantia o teste escreveria na área de transferência de quem o roda
     t.texto("command -v xclip");
     t.espera(|t| t.tela().contains(&format!("\n{p}/xclip")), "o xclip de mentira valer");
@@ -308,7 +380,7 @@ TARGETS) [ -f {p}/imagem ] && echo image/png || echo UTF8_STRING;;\nimage/png) c
     assert_eq!(std::fs::metadata(&anexos).unwrap().permissions().mode() & 0o777, 0o700);
     t.tecla("C-c");
     t.tecla("C-d");
-    t.espera(|t| t.modos() == "011", "sair");
+    t.espera(|t| t.modos() == "011" && !vivo(&pid), "sair");
     assert!(!anexos.exists());
     // o mouse voltou a ser do terminal
     assert_eq!(t.diz(&["display-message", "-p", "#{mouse_any_flag}#{mouse_button_flag}"]).trim(), "00");

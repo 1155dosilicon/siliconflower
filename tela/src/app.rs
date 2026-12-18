@@ -1,9 +1,11 @@
-//! Estado da tela e teclas. A conversa ainda é falsa: o motor entra na etapa 4.
+//! Estado da tela, teclas e o que chega do motor.
+use crate::ferramenta::Ferramenta;
 use crate::linha::{Linha, copiar, dobrar, recorte};
 use crate::markdown;
 use crate::menu::{self, Menu};
-use crate::tema::{TEXTO, TEXTO_FRACO};
-use crate::texto::{limpar, quebrar};
+use crate::motor::{Atalho, Envia, Estado, Recebe};
+use crate::tema::{ERRO, MARCA, PERGUNTA, TEXTO, TEXTO_FRACO};
+use crate::texto::{largura, limpar, limpar_com_tab, quebrar, revelar};
 use crate::transferencia::{Area, Colado};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -20,11 +22,17 @@ const GIRO: usize = 3;
 /// Ritmo da rolagem quando se arrasta para fora da conversa.
 const PUXADA: Duration = Duration::from_millis(40);
 const CLIQUE_DUPLO: Duration = Duration::from_millis(400);
+/// A bolinha de "respondendo" muda de cor neste ritmo.
+const PULSO: Duration = Duration::from_millis(500);
+/// Uma pergunta só aceita resposta depois de aparecer e de passar este tempo sem
+/// nenhuma tecla: o que já vinha sendo digitado não pode responder por acidente.
+const ESPERA: Duration = Duration::from_millis(500);
 
-pub const COMANDOS: [(&str, &str); 6] = [
+pub const COMANDOS: [(&str, &str); 7] = [
     ("/ajuda", "teclas e mouse"),
     ("/arquivo", "mostra um arquivo como se fosse uma resposta"),
     ("/copiar", "copia a última resposta; /copiar codigo, só o último código"),
+    ("/detalhes", "mostra ou esconde tudo o que as ferramentas fizeram"),
     ("/exemplo", "exemplos da conversa"),
     ("/longa", "uma resposta comprida"),
     ("/sair", "encerra"),
@@ -35,18 +43,38 @@ pub enum Autor {
     Voce,
     Ia,
     Nota,
+    Erro,
+    /// O raciocínio do modelo: só aparece com `/detalhes`.
+    Pensamento,
+    Ferramenta,
+    Pergunta,
 }
 
 pub struct Mensagem {
     pub autor: Autor,
     pub texto: String,
     chegando: bool,
+    detalhes: bool,
+    ferramenta: Option<Box<Ferramenta>>,
     prontas: Option<(u16, Vec<Linha>)>,
 }
 
 impl Mensagem {
     pub fn nova(autor: Autor, texto: impl Into<String>) -> Self {
-        Mensagem { autor, texto: texto.into(), chegando: false, prontas: None }
+        Mensagem { autor, texto: texto.into(), chegando: false, detalhes: false, ferramenta: None, prontas: None }
+    }
+
+    /// O símbolo à esquerda da primeira linha.
+    pub fn sinal(&self) -> (&'static str, Style) {
+        let fraco = Style::new().fg(TEXTO_FRACO);
+        match self.autor {
+            Autor::Voce => ("›", fraco),
+            Autor::Ia => ("●", Style::new().fg(MARCA)),
+            Autor::Nota | Autor::Pensamento => ("·", fraco),
+            Autor::Erro => ("✗", Style::new().fg(ERRO)),
+            Autor::Ferramenta => ("▸", Style::new().fg(self.ferramenta.as_ref().map_or(TEXTO_FRACO, |f| f.cor()))),
+            Autor::Pergunta => ("?", Style::new().fg(PERGUNTA).add_modifier(Modifier::BOLD)),
+        }
     }
 
     /// Linhas nesta largura; só recalcula quando o texto ou a largura muda.
@@ -57,6 +85,15 @@ impl Mensagem {
                 Autor::Ia => markdown::montar(&self.texto, largura, self.chegando),
                 Autor::Voce => simples(Style::new().fg(TEXTO).add_modifier(Modifier::BOLD)),
                 Autor::Nota => simples(Style::new().fg(TEXTO_FRACO)),
+                Autor::Erro => simples(Style::new().fg(ERRO)),
+                Autor::Pensamento if !self.detalhes => Vec::new(),
+                Autor::Pensamento => simples(Style::new().fg(TEXTO_FRACO).add_modifier(Modifier::ITALIC)),
+                Autor::Ferramenta => self.ferramenta.as_ref().map_or(Vec::new(), |f| f.linhas(largura as usize, self.detalhes)),
+                Autor::Pergunta => {
+                    let i = self.texto.find('\n').unwrap_or(self.texto.len());
+                    let st = Style::new().fg(PERGUNTA).add_modifier(Modifier::BOLD);
+                    dobrar(&[(self.texto[..i].into(), st), (self.texto[i..].into(), Style::new().fg(TEXTO))], largura as usize)
+                }
             };
             self.prontas = Some((largura, linhas));
         }
@@ -64,6 +101,28 @@ impl Mensagem {
     }
 }
 
+/// A resposta do motor que está em andamento.
+struct Turno {
+    inicio: Instant,
+    pulso: Instant,
+    cancelando: bool,
+    fazendo: String,
+}
+
+pub struct Pergunta {
+    id: u64,
+    texto: String,
+    opcoes: Vec<String>,
+    atalhos: Vec<Atalho>,
+    /// Desde quando está na tela sem que se digite nada.
+    quieta: Option<Instant>,
+    /// Quando passou a aceitar resposta, e o que havia na caixa.
+    armada: Option<(Instant, String, usize)>,
+    /// A caixa estava vazia quando ela chegou.
+    sem_rascunho: bool,
+}
+
+/// Resposta de mentira, dos comandos de teste.
 struct Resposta {
     falta: String,
     /// Letras por passo: os exemplos chegam rápido, a `/longa` no ritmo de um modelo.
@@ -78,6 +137,7 @@ pub enum Pedido {
     Copiar(String),
     Colar(Area),
     ListarArquivos,
+    Motor(Envia),
 }
 
 /// Onde cada coisa ficou no último quadro, para saber o que está sob o mouse.
@@ -152,6 +212,15 @@ pub struct App {
     /// Posição do cursor na entrada, em bytes.
     pub cursor: usize,
     resposta: Option<Resposta>,
+    turno: Option<Turno>,
+    /// Mensagem em que o texto do motor está entrando, e se a próxima parte já é outra.
+    atual: Option<usize>,
+    atual_fechada: bool,
+    pub pergunta: Option<Pergunta>,
+    /// O que o motor diz de si; sem valor até ele falar.
+    pub motor: Option<Estado>,
+    motor_ligado: bool,
+    detalhes: bool,
     aviso: Option<(String, Instant)>,
     pub sair: bool,
     /// Primeira linha à mostra, depois de rolar. Sem valor, acompanha o fim.
@@ -180,14 +249,29 @@ impl App {
         self.aviso.as_ref().map(|(t, _)| t.as_str())
     }
 
-    /// Há quanto tempo a resposta de agora está chegando.
-    pub fn respondendo(&self, agora: Instant) -> Option<Duration> {
-        self.resposta.as_ref().map(|r| agora.saturating_duration_since(r.inicio))
+    /// Há quanto tempo a resposta de agora está chegando, e o que se passa.
+    pub fn respondendo(&self, agora: Instant) -> Option<(Duration, &str)> {
+        let falsa = self.resposta.as_ref().map(|r| (r.inicio, "Respondendo"));
+        let (inicio, fazendo) = self.turno.as_ref().map(|t| (t.inicio, t.fazendo.as_str())).or(falsa)?;
+        Some((agora.saturating_duration_since(inicio), fazendo))
+    }
+
+    /// O motor ainda não está pronto para trabalhar.
+    pub fn ligando(&self) -> Option<&'static str> {
+        match &self.motor {
+            _ if !self.motor_ligado => None,
+            None => Some("Ligando o motor…"),
+            Some(m) if !m.ready => Some("Conectando as ferramentas…"),
+            _ => None,
+        }
     }
 
     /// Quando a tela precisa acordar sozinha. Parada, ela não acorda nunca.
     pub fn proximo(&self) -> Option<Instant> {
-        [self.resposta.as_ref().map(|r| r.proximo), self.aviso.as_ref().map(|a| a.1), self.puxar].into_iter().flatten().min()
+        let pulso = self.turno.as_ref().map(|t| t.pulso);
+        let armar = self.pergunta.as_ref().filter(|p| p.armada.is_none()).and_then(|p| p.quieta).map(|q| q + ESPERA);
+        let t = [self.resposta.as_ref().map(|r| r.proximo), self.aviso.as_ref().map(|a| a.1), self.puxar, pulso, armar];
+        t.into_iter().flatten().min()
     }
 
     /// O tempo passou. Devolve se algo mudou.
@@ -202,6 +286,11 @@ impl App {
             self.puxar_selecao(agora);
             mudou = true;
         }
+        if let Some(t) = self.turno.as_mut().filter(|t| agora >= t.pulso) {
+            t.pulso = agora + PULSO;
+            mudou = true;
+        }
+        mudou |= self.armar(agora);
         if let Some(r) = self.resposta.as_mut().filter(|r| agora >= r.proximo) {
             r.proximo = agora + PASSO;
             let n = r.falta.grapheme_indices(true).nth(r.ritmo).map_or(r.falta.len(), |(i, _)| i);
@@ -224,6 +313,7 @@ impl App {
     /// Texto colado pelo próprio terminal (Ctrl+Shift+V).
     pub fn colar(&mut self, s: &str) {
         self.selecao = None; // senão o próximo Ctrl+C ainda seria dela
+        self.mexeu(Instant::now());
         self.inserir(&limpar(s));
         self.editou();
     }
@@ -266,6 +356,10 @@ impl App {
     }
 
     fn atualizar_menu(&mut self) {
+        if self.respondivel() {
+            self.menu = None; // a caixa é da resposta
+            return;
+        }
         let fechado = self.menu_fechado.as_ref().is_some_and(|(t, c)| *t == self.entrada && *c == self.cursor);
         if !fechado {
             self.menu_fechado = None;
@@ -381,6 +475,10 @@ impl App {
         if ctrl && k.code == KeyCode::Char('c') {
             return self.ctrl_c(agora);
         }
+        if self.pergunta.as_ref().and_then(|p| p.armada.as_ref()).is_some_and(|(t, ..)| agora < *t) && k.code != KeyCode::Esc {
+            return; // tecla de antes de a pergunta aceitar resposta, que só agora foi lida
+        }
+        self.mexeu(agora);
         self.selecao = None;
         self.aviso = None;
         let (antes, cursor) = (self.entrada.len(), self.cursor);
@@ -413,7 +511,7 @@ impl App {
                     m.mover(desce);
                     return;
                 }
-                if !self.mudar_de_linha(desce) {
+                if !self.mudar_de_linha(desce) && !self.respondivel() {
                     self.lembrar(desce);
                 }
                 lembrou = true;
@@ -424,6 +522,7 @@ impl App {
             KeyCode::Esc if self.menu.is_some() => self.fechar_menu(),
             KeyCode::Esc => {
                 self.cancelar();
+                self.pedir_cancelamento(); // insistir também vale
             }
             KeyCode::Enter => self.enter(!k.modifiers.is_empty(), agora),
             KeyCode::PageUp => self.rolar(self.pagina(), false),
@@ -675,7 +774,7 @@ impl App {
             return;
         }
         if self.cancelar() {
-            return;
+            return self.pedir_cancelamento();
         }
         if !self.entrada.is_empty() {
             self.entrada.clear();
@@ -689,7 +788,18 @@ impl App {
         }
     }
 
+    fn pedir_cancelamento(&mut self) {
+        if self.turno.is_some() {
+            self.pedir(Envia::Cancel);
+        }
+    }
+
+    /// Devolve se havia o que cancelar e ainda não estava sendo cancelado.
     fn cancelar(&mut self) -> bool {
+        if let Some(t) = &mut self.turno {
+            t.fazendo = "Cancelando".into();
+            return !std::mem::replace(&mut t.cancelando, true);
+        }
         let havia = self.resposta.take().is_some();
         if havia {
             if self.conversa.last().is_some_and(|m| m.texto.is_empty()) {
@@ -697,15 +807,24 @@ impl App {
             } else if let Some(m) = self.conversa.last_mut() {
                 (m.chegando, m.prontas) = (false, None);
             }
-            self.conversa.push(Mensagem::nova(Autor::Nota, "Resposta cancelada."));
+            self.nota("Resposta cancelada.".into());
         }
         havia
     }
 
     fn enviar(&mut self, agora: Instant) {
-        // com uma resposta chegando, o texto fica na caixa (ajustar no meio é a etapa 4)
+        if self.pergunta.is_some() {
+            return self.responder(agora);
+        }
         if self.resposta.is_some() || self.entrada.trim().is_empty() {
             return;
+        }
+        if self.turno.is_some() {
+            let falsa = ["/exemplo", "/longa", "/arquivo"].iter().any(|c| self.entrada.trim_start().starts_with(c));
+            if falsa || self.anexos.iter().any(|a| self.entrada.contains(&a.nome)) {
+                let o_que = if falsa { "Este comando" } else { "Imagem" };
+                return self.avisar(format!("{o_que} tem de esperar a resposta acabar"), agora);
+            }
         }
         let texto = std::mem::take(&mut self.entrada).trim().to_string();
         self.cursor = 0;
@@ -727,6 +846,7 @@ impl App {
             }
             ("/ajuda", _) => return self.nota(AJUDA.into()),
             ("/copiar", o) => return self.comando_copiar(o, agora),
+            ("/detalhes", _) => return self.trocar_detalhes(agora),
             ("/longa", _) => (resposta_longa(), 12),
             ("/exemplo", n) => match n.parse::<usize>().ok().and_then(|n| EXEMPLOS.get(n.wrapping_sub(1))) {
                 Some((_, t)) => (t.to_string(), 24),
@@ -740,20 +860,14 @@ impl App {
                 }
                 Err(e) => return self.nota(format!("Não consegui abrir \"{c}\": {e}")),
             },
-            (c, _) if c.starts_with('/') => {
-                return self.nota(format!("{c}: ainda não existe. Escreva / para ver os que há."));
+            // um caminho também começa com barra
+            (c, _) if c.starts_with('/') && !c[1..].contains('/') && !std::path::Path::new(c).exists() => {
+                return self.nota(format!("{c}: ainda não existe nesta tela (os comandos chegam na etapa 5). Escreva / para ver os que há."));
             }
-            _ => (CURTA.to_string(), 12),
+            _ => return self.ao_motor(texto, agora),
         };
-        // o motor (etapa 4) recebe os arquivos; por enquanto a resposta só diz que chegaram
-        let usados: Vec<String> = std::mem::take(&mut self.anexos)
-            .into_iter()
-            .filter(|a| texto.contains(&a.nome))
-            .map(|a| format!("- {}: `{}`\n", a.nome.trim_matches(['[', ']']), a.caminho.display()))
-            .collect();
-        let falta = if usados.is_empty() { falta } else { format!("Recebi:\n\n{}\n{falta}", usados.concat()) };
-        self.conversa.push(Mensagem::nova(Autor::Voce, texto));
-        self.conversa.push(Mensagem { chegando: true, ..Mensagem::nova(Autor::Ia, "") });
+        self.por(Mensagem::nova(Autor::Voce, texto));
+        self.por(Mensagem { chegando: true, ..Mensagem::nova(Autor::Ia, "") });
         self.resposta = Some(Resposta { falta, ritmo, inicio: agora, proximo: agora });
     }
 
@@ -771,17 +885,286 @@ impl App {
     }
 
     fn nota(&mut self, t: String) {
-        self.conversa.push(Mensagem::nova(Autor::Nota, t));
+        self.por(Mensagem::nova(Autor::Nota, t));
+    }
+
+    fn por(&mut self, mut m: Mensagem) {
+        m.detalhes = self.detalhes;
+        self.conversa.push(m);
+    }
+
+    fn trocar_detalhes(&mut self, agora: Instant) {
+        self.detalhes = !self.detalhes;
+        for m in &mut self.conversa {
+            (m.detalhes, m.prontas) = (self.detalhes, None);
+        }
+        self.avisar(if self.detalhes { "Detalhes à mostra" } else { "Detalhes escondidos" }, agora);
     }
 }
 
-fn largura(s: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(s)
+/// A conversa com o motor.
+impl App {
+    fn pedir(&mut self, e: Envia) {
+        self.pedidos.push(Pedido::Motor(e));
+    }
+
+    pub fn ligou_motor(&mut self) {
+        self.motor_ligado = true;
+    }
+
+    fn ao_motor(&mut self, texto: String, agora: Instant) {
+        self.por(Mensagem::nova(Autor::Voce, texto.clone()));
+        if self.turno.is_some() {
+            return self.pedir(Envia::Steer { text: texto });
+        }
+        let files = std::mem::take(&mut self.anexos).into_iter().filter(|a| texto.contains(&a.nome)).map(|a| a.caminho).collect();
+        self.comecar(agora);
+        self.pedir(Envia::Send { text: texto, files });
+    }
+
+    fn comecar(&mut self, agora: Instant) {
+        if self.turno.is_none() {
+            self.turno = Some(Turno { inicio: agora, pulso: agora + PULSO, cancelando: false, fazendo: "Respondendo".into() });
+        }
+    }
+
+    fn fazendo(&mut self, o_que: impl Into<String>) {
+        if let Some(t) = self.turno.as_mut().filter(|t| !t.cancelando) {
+            t.fazendo = o_que.into();
+        }
+    }
+
+    /// O texto que estava chegando ficou completo.
+    fn assentar(&mut self) {
+        if let Some(m) = self.atual.take().and_then(|i| self.conversa.get_mut(i)) {
+            (m.chegando, m.prontas) = (false, None);
+        }
+        self.atual_fechada = false;
+    }
+
+    fn chegou_texto(&mut self, autor: Autor, t: &str) {
+        let outro = self.atual.is_some_and(|i| self.conversa[i].autor != autor);
+        if self.atual.is_none() || outro || self.atual_fechada {
+            // o motor separa as partes com linhas em branco, que aqui sobrariam
+            let t = t.trim_start_matches('\n');
+            if t.trim().is_empty() {
+                return;
+            }
+            self.assentar();
+            self.por(Mensagem { chegando: true, ..Mensagem::nova(autor, limpar_com_tab(t)) });
+            self.atual = Some(self.conversa.len() - 1);
+        } else if let Some(m) = self.atual.and_then(|i| self.conversa.get_mut(i)) {
+            m.texto.push_str(&limpar_com_tab(t));
+            m.prontas = None;
+        }
+    }
+
+    /// A ferramenta que ainda roda e atende à condição, da mais nova para a mais velha.
+    fn com_ferramenta(&mut self, qual: impl Fn(&Ferramenta) -> bool, f: impl FnOnce(&mut Ferramenta)) {
+        let achada = self.conversa.iter_mut().rev().find(|m| m.ferramenta.as_ref().is_some_and(|f| f.rodando() && qual(f)));
+        if let Some(m) = achada {
+            f(m.ferramenta.as_mut().unwrap());
+            m.prontas = None;
+        }
+    }
+
+    pub fn do_motor(&mut self, r: Recebe, agora: Instant) {
+        match r {
+            Recebe::State(e) => self.motor = Some(e),
+            Recebe::Question { id, question, options, shortcuts } => self.perguntar(id, &question, options, shortcuts),
+            Recebe::QuestionClosed { id } => {
+                if self.pergunta.as_ref().is_some_and(|p| p.id == id) {
+                    self.fechar_pergunta("sem resposta");
+                }
+            }
+            Recebe::TurnStart => self.comecar(agora),
+            Recebe::TurnEnd { cancelled } => {
+                self.terminar("interrompida", agora);
+                if cancelled {
+                    self.nota("Resposta cancelada.".into());
+                }
+            }
+            Recebe::ResponseEnd => self.atual_fechada = true,
+            Recebe::Thinking { text } => {
+                self.fazendo("Pensando");
+                self.chegou_texto(Autor::Pensamento, &text);
+            }
+            Recebe::Text { text } => {
+                self.fazendo("Escrevendo");
+                self.chegou_texto(Autor::Ia, &text);
+            }
+            Recebe::ToolCall { id, name, args } => {
+                self.assentar();
+                let f = Ferramenta::nova(id, name, &args, agora);
+                self.fazendo(format!("Rodando {}", f.nome));
+                self.por(Mensagem { ferramenta: Some(Box::new(f)), ..Mensagem::nova(Autor::Ferramenta, "") });
+            }
+            Recebe::ToolOutput { name, text } => self.com_ferramenta(|f| f.nome == name, |f| f.saiu(&text)),
+            Recebe::ToolProgress { name, progress, total, message } => {
+                let conta = total.map_or(format!("{progress}"), |t| format!("{progress} de {t}"));
+                let t = message.map_or(conta, |m| revelar(&m).replace('\n', " "));
+                self.com_ferramenta(|f| f.nome == name, |f| f.andamento = Some(t));
+            }
+            Recebe::ToolResult { id, result, is_error, diff } => {
+                self.com_ferramenta(|f| f.id == id, |f| f.acabou(&result, is_error, diff.as_deref(), agora));
+                self.fazendo("Respondendo");
+            }
+            Recebe::Retry { message } => {
+                // o pedido vai de novo: o que ele tinha escrito não vale
+                if let Some(i) = self.atual.take() {
+                    self.conversa.remove(i);
+                }
+                self.atual_fechada = false;
+                self.fazendo(revelar(&message).replace('\n', " "));
+            }
+            Recebe::Compact { dropped } => self.nota(format!("Conversa resumida para caber no modelo ({dropped} mensagens antigas).")),
+            Recebe::Error { message } => self.por(Mensagem::nova(Autor::Erro, limpar(message.trim()))),
+            Recebe::Note { text } => self.nota(limpar(text.trim())),
+            Recebe::Outra => {}
+        }
+    }
+
+    fn terminar(&mut self, ferramentas: &str, agora: Instant) {
+        self.assentar();
+        self.fechar_pergunta("sem resposta");
+        for f in self.conversa.iter_mut().filter(|m| m.ferramenta.as_ref().is_some_and(|f| f.rodando())) {
+            f.ferramenta.as_mut().unwrap().acabou(ferramentas, true, None, agora);
+            f.prontas = None;
+        }
+        self.turno = None;
+    }
+
+    /// O motor saiu sem a tela pedir.
+    pub fn motor_acabou(&mut self, motivo: &str, agora: Instant) {
+        self.terminar("interrompida: o motor parou", agora);
+        let motivo = if motivo.is_empty() { String::new() } else { format!(": {motivo}") };
+        let abriu = self.motor.is_some();
+        let t = if abriu {
+            format!("O motor parou{motivo}\nA conversa está salva. Escreva de novo, que eu ligo o motor e continuo dela.")
+        } else {
+            format!("O motor não abriu{motivo}")
+        };
+        self.por(Mensagem::nova(Autor::Erro, t));
+        self.motor_ligado = false;
+    }
+
+    /// Conversa a retomar quando o motor é ligado de novo.
+    pub fn conversa_aberta(&self) -> Option<String> {
+        self.motor.as_ref().and_then(|m| m.conversation.clone())
+    }
+}
+
+/// As perguntas do motor: escolhas, dúvidas e permissões.
+impl App {
+    fn perguntar(&mut self, id: u64, texto: &str, opcoes: Vec<String>, atalhos: Vec<Atalho>) {
+        self.fechar_pergunta("sem resposta");
+        self.assentar();
+        let texto = revelar(texto.trim());
+        let mut t = format!("{texto}\n");
+        for (i, o) in opcoes.iter().enumerate() {
+            let permissao = atalhos.len() == 4;
+            let dica = match o.as_str() {
+                "Esta sessão" if permissao => " (não pergunta mais por este pedido até fechar)",
+                "Projeto" if permissao => " (libera para sempre: grava a regra no config.json)",
+                _ => "",
+            };
+            t.push_str(&format!("\n{}. {}{dica}", i + 1, revelar(o).replace('\n', " ")));
+        }
+        self.por(Mensagem::nova(Autor::Pergunta, if opcoes.is_empty() { texto.clone() } else { t }));
+        self.topo = None; // ela tem de ser vista
+        self.fazendo("Esperando sua resposta");
+        let sem_rascunho = self.entrada.trim().is_empty();
+        self.pergunta = Some(Pergunta { id, texto, opcoes, atalhos, quieta: None, armada: None, sem_rascunho });
+    }
+
+    /// O quadro com a pergunta já está na tela.
+    pub fn desenhou(&mut self, agora: Instant) {
+        if let Some(p) = &mut self.pergunta {
+            p.quieta.get_or_insert(agora);
+        }
+    }
+
+    /// Enquanto se digita, a pergunta espera.
+    fn mexeu(&mut self, quando: Instant) {
+        if let Some(q) = self.pergunta.as_mut().and_then(|p| p.quieta.as_mut()) {
+            *q = quando.max(*q);
+        }
+    }
+
+    /// A caixa passa a ser da resposta, e o que havia nela volta depois.
+    fn armar(&mut self, agora: Instant) -> bool {
+        let Some(p) = self.pergunta.as_mut().filter(|p| p.armada.is_none() && p.quieta.is_some_and(|q| agora >= q + ESPERA)) else {
+            return false;
+        };
+        let mut rascunho = std::mem::take(&mut self.entrada);
+        // quem respondeu rápido demais não quer achar o "1" na caixa depois
+        if p.sem_rascunho && escolha(p, &rascunho).is_some() {
+            rascunho.clear();
+        }
+        p.armada = Some((agora, rascunho, std::mem::take(&mut self.cursor)));
+        (self.menu, self.lembrando, self.selecao) = (None, None, self.selecao.filter(|s| s.onde == Onde::Conversa));
+        true
+    }
+
+    /// Já dá para responder à pergunta.
+    pub fn respondivel(&self) -> bool {
+        self.pergunta.as_ref().is_some_and(|p| p.armada.is_some())
+    }
+
+    /// O que a caixa pede, quando é da pergunta.
+    pub fn instrucao(&self) -> Option<String> {
+        let p = self.pergunta.as_ref().filter(|p| p.armada.is_some())?;
+        Some(match p.opcoes.len() {
+            0 => "Escreva a resposta e Enter".into(),
+            n if p.atalhos.is_empty() => format!("Responda de 1 a {n}, ou escreva, e Enter"),
+            n => format!("Responda de 1 a {n} e Enter"),
+        })
+    }
+
+    fn responder(&mut self, agora: Instant) {
+        let Some(p) = self.pergunta.as_ref().filter(|p| p.armada.is_some()) else { return };
+        let texto = self.entrada.split_whitespace().collect::<Vec<_>>().join(" ");
+        if texto.is_empty() {
+            return;
+        }
+        let (id, n) = (p.id, p.opcoes.len());
+        let (envia, mostra) = match escolha(p, &texto) {
+            Some(i) => ((i + 1).to_string(), p.opcoes[i].clone()),
+            // permissão é escolha, não conversa: um texto qualquer não responde
+            None if !p.atalhos.is_empty() => return self.avisar(format!("Escolha uma das opções, de 1 a {n}"), agora),
+            None => (texto.clone(), texto),
+        };
+        self.pedir(Envia::Answer { id, text: envia });
+        self.fechar_pergunta(&revelar(&mostra));
+        self.fazendo("Respondendo");
+    }
+
+    fn fechar_pergunta(&mut self, resposta: &str) {
+        let Some(p) = self.pergunta.take() else { return };
+        if let Some(m) = self.conversa.iter_mut().rfind(|m| m.autor == Autor::Pergunta) {
+            (m.texto, m.prontas) = (format!("{}\n→ {resposta}", p.texto), None);
+        }
+        if let Some((_, rascunho, cursor)) = p.armada {
+            (self.entrada, self.cursor) = (rascunho, 0);
+            self.cursor = cursor.min(self.entrada.len());
+            self.selecao = self.selecao.filter(|s| s.onde == Onde::Conversa);
+            self.atualizar_menu();
+        }
+    }
+}
+
+/// Número, letra do atalho ou a opção escrita por inteiro.
+fn escolha(p: &Pergunta, t: &str) -> Option<usize> {
+    let t = t.trim().to_lowercase();
+    let valor = p.atalhos.iter().find(|a| a.key.to_lowercase() == t).map(|a| a.value.to_lowercase());
+    let numero = t.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < p.opcoes.len());
+    numero.or_else(|| p.opcoes.iter().position(|o| Some(o.to_lowercase()) == valor || o.to_lowercase() == t))
 }
 
 const AJUDA: &str = "\
 Escrever
   Enter envia. Alt+Enter, Ctrl+J ou \\ no fim e Enter: linha nova.
+  Durante uma resposta, o que você envia ajusta o que está sendo feito.
   / no começo abre os comandos, @ abre os arquivos. Setas escolhem, Tab completa, Esc fecha.
   Seta para cima traz o que você já enviou.
   Ctrl+setas pulam palavra. Ctrl+W, Ctrl+U e Ctrl+K apagam.
@@ -794,6 +1177,12 @@ Copiar e colar
   /copiar copia a última resposta inteira; /copiar codigo, só o último código.
   Ctrl+V ou botão direito colam. Imagem copiada vira anexo.
   Com Shift apertado, o mouse volta a ser o do terminal.
+
+Perguntas e permissões
+  Escreva o número da opção e Enter. A pergunta só aceita resposta depois que você para de digitar.
+
+Ferramentas
+  Cada uma ocupa uma linha. /detalhes mostra ou esconde tudo o que elas fizeram.
 
 Parar
   Esc ou Ctrl+C cancela a resposta. Ctrl+C duas vezes ou Ctrl+D sai.";
@@ -810,10 +1199,6 @@ fn lista_de_exemplos() -> String {
     let itens = EXEMPLOS.iter().enumerate().map(|(i, (n, _))| format!("  {}. {n}\n", i + 1));
     format!("Exemplos:\n{}Escreva /exemplo e o número. Ex.: /exemplo 2", itens.collect::<String>())
 }
-
-const CURTA: &str = "Esta é uma resposta de mentira, só para testar a tela. O motor de verdade entra na etapa 4.\n\n\
-Ela tem acentos (ação, você, pêssego), emoji 🌸 🚀 👩‍💻 e uma palavra que não cabe em janela estreita: \
-anticonstitucionalissimamente.\n\nDigite `/exemplo` para ver os exemplos da conversa bonita.";
 
 fn resposta_longa() -> String {
     let mut s = String::from("Resposta longa de teste. Pode redimensionar a janela à vontade enquanto ela chega.\n");
@@ -865,19 +1250,19 @@ mod tests {
     #[test]
     fn a_resposta_chega_inteira_e_a_tela_para_de_acordar() {
         let mut a = App::default();
-        digitar(&mut a, "oi");
+        digitar(&mut a, "/exemplo 1");
         tecla(&mut a, KeyCode::Enter);
         while let Some(t) = a.proximo() {
             a.passo(t);
         }
         assert_eq!(a.conversa.len(), 2);
-        assert_eq!(a.conversa[1].texto, CURTA);
+        assert_eq!(a.conversa[1].texto, EXEMPLOS[0].1);
     }
 
     #[test]
     fn ctrl_c_cancela_depois_limpa_depois_sai() {
         let mut a = App::default();
-        digitar(&mut a, "oi");
+        digitar(&mut a, "/longa");
         tecla(&mut a, KeyCode::Enter);
         digitar(&mut a, "rascunho");
         ctrl(&mut a, 'c');
@@ -994,8 +1379,8 @@ mod tests {
         tecla(&mut a, KeyCode::Backspace);
         assert_eq!(a.entrada, "[Imagem 1] ");
         tecla(&mut a, KeyCode::Enter);
-        let r = &a.resposta.as_ref().unwrap().falta;
-        assert!(r.contains("imagem-1.png") && !r.contains("imagem-2.png"), "{r}");
+        let e = Envia::Send { text: "[Imagem 1]".into(), files: vec!["/x/imagem-1.png".into()] };
+        assert_eq!(a.pedidos, [Pedido::Motor(e)]);
         a.colado(Colado::Texto("a\x1b[31m\tb".into()), Instant::now(), guardar);
         assert_eq!(a.entrada, "a   b");
     }
@@ -1010,6 +1395,232 @@ mod tests {
         assert!(a.conversa.iter().all(|m| m.autor == Autor::Nota));
         a.mandar("/exemplo 3".into(), Instant::now());
         assert!(a.respondendo(Instant::now()).is_some());
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Recebe do motor como ele manda: em JSON.
+    fn chega(a: &mut App, json: &str) {
+        a.do_motor(serde_json::from_str(json).unwrap(), Instant::now());
+    }
+    fn textos(a: &App) -> Vec<(Autor, &str)> {
+        a.conversa.iter().map(|m| (m.autor, m.texto.as_str())).collect()
+    }
+    fn pedidos(a: &mut App) -> Vec<Envia> {
+        let p = std::mem::take(&mut a.pedidos).into_iter();
+        p.filter_map(|p| if let Pedido::Motor(e) = p { Some(e) } else { None }).collect()
+    }
+    /// Digita numa hora marcada.
+    fn em(a: &mut App, quando: Instant, s: &str) {
+        for c in s.chars() {
+            let c = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            a.tecla(KeyEvent::new(c, KeyModifiers::NONE), quando);
+        }
+    }
+
+    const PERMISSAO: &str = r#"{"type":"question","id":7,"question":"Permitir a execução de execute_command?\ncomando: rm x",
+        "options":["Sim","Não","Esta sessão","Projeto"],
+        "shortcuts":[{"key":"S","value":"Sim"},{"key":"N","value":"Não"},{"key":"E","value":"Esta sessão"},{"key":"P","value":"Projeto"}]}"#;
+
+    #[test]
+    fn uma_conversa_com_o_motor() {
+        let mut a = App::default();
+        digitar(&mut a, "mude o arquivo\n".trim_end());
+        tecla(&mut a, KeyCode::Enter);
+        assert_eq!(pedidos(&mut a), [Envia::Send { text: "mude o arquivo".into(), files: vec![] }]);
+        assert_eq!(a.respondendo(Instant::now()).unwrap().1, "Respondendo");
+        for j in [
+            r#"{"type":"turn_start"}"#,
+            r#"{"type":"thinking","text":"hum"}"#,
+            r#"{"type":"text","text":"\n\nVou "}"#,
+            r#"{"type":"text","text":"mudar."}"#,
+            r#"{"type":"response_end"}"#,
+            r#"{"type":"tool_call","id":"1","name":"edit_file","args":"{\"path\":\"a\"}"}"#,
+            r#"{"type":"tool_result","id":"1","name":"edit_file","result":"ok","isError":false}"#,
+            r#"{"type":"text","text":"\n\n"}"#,
+            r#"{"type":"text","text":"Feito"}"#,
+        ] {
+            chega(&mut a, j);
+        }
+        assert_eq!(a.respondendo(Instant::now()).unwrap().1, "Escrevendo");
+        // ajuste no meio: o que já vinha chegando continua na mensagem de cima
+        digitar(&mut a, "em inglês");
+        tecla(&mut a, KeyCode::Enter);
+        assert_eq!(pedidos(&mut a), [Envia::Steer { text: "em inglês".into() }]);
+        chega(&mut a, r#"{"type":"text","text":"."}"#);
+        chega(&mut a, r#"{"type":"response_end"}"#);
+        chega(&mut a, r#"{"type":"text","text":"\n\nDone"}"#);
+        chega(&mut a, r#"{"type":"turn_end","cancelled":false}"#);
+        use Autor::*;
+        let esperado = [
+            (Voce, "mude o arquivo"),
+            (Pensamento, "hum"),
+            (Ia, "Vou mudar."),
+            (Ferramenta, ""),
+            (Ia, "Feito."),
+            (Voce, "em inglês"),
+            (Ia, "Done"),
+        ];
+        assert_eq!(textos(&a), esperado);
+        assert!(a.respondendo(Instant::now()).is_none() && a.proximo().is_none());
+        assert!(a.conversa.iter().all(|m| !m.chegando));
+    }
+
+    #[test]
+    fn pedido_repetido_apaga_so_o_que_nao_valeu() {
+        let mut a = App::default();
+        a.mandar("oi".into(), Instant::now());
+        chega(&mut a, r#"{"type":"text","text":"certo"}"#);
+        chega(&mut a, r#"{"type":"tool_call","id":"1","name":"x","args":"{}"}"#);
+        chega(&mut a, r#"{"type":"tool_result","id":"1","name":"x","result":"","isError":false}"#);
+        chega(&mut a, r#"{"type":"text","text":"pela met"}"#);
+        chega(&mut a, r#"{"type":"retry","message":"caiu"}"#);
+        assert_eq!(a.respondendo(Instant::now()).unwrap().1, "caiu");
+        chega(&mut a, r#"{"type":"text","text":"inteiro"}"#);
+        assert_eq!(textos(&a)[1..], [(Autor::Ia, "certo"), (Autor::Ferramenta, ""), (Autor::Ia, "inteiro")]);
+    }
+
+    #[test]
+    fn cancelar_espera_o_motor_confirmar() {
+        let mut a = App::default();
+        a.mandar("oi".into(), Instant::now());
+        chega(&mut a, r#"{"type":"tool_call","id":"1","name":"x","args":"{}"}"#);
+        pedidos(&mut a);
+        ctrl(&mut a, 'c');
+        assert_eq!(pedidos(&mut a), [Envia::Cancel]);
+        assert_eq!(a.respondendo(Instant::now()).unwrap().1, "Cancelando");
+        tecla(&mut a, KeyCode::Esc); // insistir vale
+        assert_eq!(pedidos(&mut a), [Envia::Cancel]);
+        // o motor preso não prende a tela
+        ctrl(&mut a, 'c');
+        ctrl(&mut a, 'c');
+        assert!(a.sair);
+        chega(&mut a, r#"{"type":"turn_end","cancelled":true}"#);
+        assert_eq!(a.conversa.last().unwrap().texto, "Resposta cancelada.");
+        assert!(a.conversa.iter().all(|m| m.ferramenta.as_ref().is_none_or(|f| !f.rodando())));
+    }
+
+    #[test]
+    fn tecla_de_antes_da_pergunta_nao_responde() {
+        let mut a = App::default();
+        a.mandar("oi".into(), Instant::now());
+        pedidos(&mut a);
+        let t = Instant::now();
+        em(&mut a, t, "quero a opção ");
+        chega(&mut a, PERMISSAO);
+        // chegou, mas ainda não foi desenhada; e, desenhada, a frase continua sendo digitada
+        em(&mut a, t, "1\n");
+        a.desenhou(t);
+        for i in 1..30 {
+            a.passo(t + i * 100 * MS);
+            em(&mut a, t + i * 100 * MS, "1\nS\n");
+        }
+        assert!(pedidos(&mut a).is_empty() && !a.respondivel());
+        // parou de digitar: agora a caixa é da resposta, e o rascunho fica guardado
+        let t = t + 2900 * MS;
+        assert!(!a.passo(t + 499 * MS) || !a.respondivel());
+        a.passo(t + 500 * MS);
+        assert!(a.respondivel() && a.entrada.is_empty());
+        // uma tecla que estava presa na fila desde antes não vale
+        em(&mut a, t + 400 * MS, "1\n");
+        assert!(pedidos(&mut a).is_empty());
+        em(&mut a, t + 600 * MS, "1\n");
+        assert_eq!(pedidos(&mut a), [Envia::Answer { id: 7, text: "1".into() }]);
+        assert!(a.entrada.starts_with("quero a opção 1") && a.pergunta.is_none());
+        let p = a.conversa.iter().find(|m| m.autor == Autor::Pergunta).unwrap();
+        assert!(p.texto.ends_with("comando: rm x\n→ Sim"), "{}", p.texto);
+    }
+
+    /// Faz a pergunta e espera ela aceitar resposta.
+    fn com_pergunta(json: &str) -> (App, Instant) {
+        let mut a = App::default();
+        a.mandar("oi".into(), Instant::now());
+        pedidos(&mut a);
+        chega(&mut a, json);
+        let t = Instant::now();
+        a.desenhou(t);
+        a.passo(t + ESPERA);
+        assert!(a.respondivel());
+        (a, t + ESPERA)
+    }
+
+    #[test]
+    fn permissao_so_aceita_uma_das_opcoes() {
+        for (digita, envia) in [("1", "1"), ("s", "1"), ("SIM", "1"), ("2", "2"), ("n", "2"), ("não", "2"), ("E", "3"), ("projeto", "4")] {
+            let (mut a, t) = com_pergunta(PERMISSAO);
+            em(&mut a, t, &format!("{digita}\n"));
+            assert_eq!(pedidos(&mut a), [Envia::Answer { id: 7, text: envia.into() }], "{digita}");
+        }
+        for digita in ["", "0", "5", "ok", "sim, mas cuidado", "1 2", "/sair"] {
+            let (mut a, t) = com_pergunta(PERMISSAO);
+            em(&mut a, t, &format!("{digita}\n"));
+            assert!(pedidos(&mut a).is_empty() && a.pergunta.is_some() && !a.sair, "{digita}");
+        }
+        // Esc cancela, não libera
+        let (mut a, _) = com_pergunta(PERMISSAO);
+        tecla(&mut a, KeyCode::Esc);
+        assert_eq!(pedidos(&mut a), [Envia::Cancel]);
+    }
+
+    #[test]
+    fn pergunta_do_modelo_aceita_numero_ou_texto() {
+        let q = r#"{"type":"question","id":3,"question":"Qual?","options":["azul","2"]}"#;
+        for (digita, envia) in [("1", "1"), ("2", "2"), ("azul", "1"), ("um verde\n", "um verde"), ("/x", "/x")] {
+            let (mut a, t) = com_pergunta(q);
+            em(&mut a, t, digita);
+            assert!(a.menu.is_none());
+            em(&mut a, t, "\n");
+            assert_eq!(pedidos(&mut a), [Envia::Answer { id: 3, text: envia.into() }], "{digita}");
+        }
+        let (mut a, _) = com_pergunta(q);
+        chega(&mut a, r#"{"type":"question_closed","id":2}"#);
+        assert!(a.pergunta.is_some());
+        chega(&mut a, r#"{"type":"question_closed","id":3}"#);
+        assert!(a.pergunta.is_none() && a.conversa.last().unwrap().texto.ends_with("→ sem resposta"));
+    }
+
+    #[test]
+    fn responder_rapido_demais_nao_deixa_sobra_na_caixa() {
+        let mut a = App::default();
+        a.mandar("oi".into(), Instant::now());
+        chega(&mut a, PERMISSAO);
+        let t = Instant::now();
+        a.desenhou(t);
+        em(&mut a, t + 100 * MS, "1\n");
+        a.passo(t + 600 * MS);
+        assert!(a.respondivel());
+        em(&mut a, t + 700 * MS, "2\n");
+        assert_eq!(a.entrada, "");
+    }
+
+    #[test]
+    fn o_motor_morre_e_a_conversa_continua() {
+        let mut a = App::default();
+        a.ligou_motor();
+        assert_eq!(a.ligando(), Some("Ligando o motor…"));
+        chega(&mut a, r#"{"type":"state","ready":true,"model":"m","reasoning":"r","mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":"abc"}"#);
+        assert_eq!(a.ligando(), None);
+        a.mandar("oi".into(), Instant::now());
+        chega(&mut a, r#"{"type":"tool_call","id":"1","name":"x","args":"{}"}"#);
+        chega(&mut a, PERMISSAO);
+        a.motor_acabou("ele foi encerrado pelo sinal 9", Instant::now());
+        assert!(a.respondendo(Instant::now()).is_none() && a.pergunta.is_none());
+        let u = a.conversa.last().unwrap();
+        assert!(u.autor == Autor::Erro && u.texto.contains("sinal 9") && u.texto.contains("Escreva de novo"));
+        assert_eq!(a.conversa_aberta().as_deref(), Some("abc"));
+        // e quando nem abriu, diz o porquê
+        let mut a = App::default();
+        a.motor_acabou("Erro: falta configurar", Instant::now());
+        assert_eq!(a.conversa[0].texto, "O motor não abriu: Erro: falta configurar");
+    }
+
+    #[test]
+    fn comando_que_nao_existe_nao_vai_ao_modelo_mas_caminho_vai() {
+        let mut a = App::default();
+        a.mandar("/undo".into(), Instant::now());
+        assert!(a.pedidos.is_empty() && a.conversa[0].texto.contains("etapa 5"));
+        a.mandar("/etc/hosts tem o quê?".into(), Instant::now());
+        assert_eq!(pedidos(&mut a).len(), 1);
     }
 
     #[test]

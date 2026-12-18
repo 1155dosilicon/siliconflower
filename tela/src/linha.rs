@@ -1,7 +1,7 @@
 //! Uma linha pronta para a tela, que sabe o que nela é texto e o que é enfeite.
 //! É isso que faz a cópia sair igual ao original: borda, recuo e número de linha
 //! não são texto, e uma linha quebrada pela largura volta a ser uma só.
-use crate::texto::quebrar;
+use crate::texto::{largura as larg_de, quebrar};
 use ratatui::style::Style;
 use ratatui::text::Span;
 use std::ops::Range;
@@ -77,7 +77,7 @@ pub fn fatiar(trechos: &[Trecho], faixas: &[Range<usize>], aparar: bool) -> Vec<
         for (t, st) in trechos {
             let (a, b) = (f_vis.start.max(base), f_vis.end.min(base + t.len()));
             if a < b {
-                spans.push(Span::styled(t[a - base..b - base].to_string(), *st));
+                spans.push(Span::styled(t[a - base..b - base].replace('\t', "    "), *st));
             }
             base += t.len();
         }
@@ -99,7 +99,7 @@ pub fn cortar(s: &str, largura: usize) -> Vec<Range<usize>> {
     let (mut ini, mut larg) = (0, 0);
     let mut out = Vec::new();
     for (i, g) in s.grapheme_indices(true) {
-        let w = g.width();
+        let w = larg_de(g);
         if larg + w > largura && i > ini {
             out.push(ini..i);
             (ini, larg) = (i, 0);
@@ -115,7 +115,7 @@ pub fn recorte(s: &str, col: usize, pedidas: &Range<usize>) -> Range<usize> {
     let mut c = col;
     let mut r: Option<Range<usize>> = None;
     for (i, g) in s.grapheme_indices(true) {
-        let w = g.width();
+        let w = larg_de(g);
         if c < pedidas.end && c + w.max(1) > pedidas.start {
             r = Some(r.map_or(i, |r| r.start)..i + g.len());
         }

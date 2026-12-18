@@ -1,11 +1,13 @@
-//! Tela nova do siliconflower. Etapa 1: só a tela, com uma conversa falsa.
+//! Tela nova do siliconflower. O motor é outro processo: veja `motor.rs`.
 mod app;
 mod codigo;
 mod diff;
+mod ferramenta;
 mod linha;
 mod logo;
 mod markdown;
 mod menu;
+mod motor;
 mod pintor;
 mod tela;
 mod tema;
@@ -15,6 +17,7 @@ mod transferencia;
 
 use anyhow::Result;
 use app::Pedido;
+use motor::{DoMotor, Envia, Motor};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -23,9 +26,12 @@ use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// Tudo que acorda a tela chega pelo mesmo canal. O motor (etapa 4) entra aqui.
+/// Tudo que acorda a tela chega pelo mesmo canal.
 enum Aviso {
-    Terminal(Event),
+    /// Com a hora em que chegou: se a tela atrasar, a tecla continua sendo de antes.
+    Terminal(Event, Instant),
+    /// De qual motor veio: depois de religar, o anterior não conta mais.
+    Motor(u32, DoMotor),
     Sinal(i32),
     Colado(transferencia::Colado),
     /// A cópia falhou.
@@ -35,7 +41,7 @@ enum Aviso {
     Fim,
 }
 
-const AJUDA: &str = "siliconflower-tela: tela nova do siliconflower, em teste (a conversa é de mentira)
+const AJUDA: &str = "siliconflower-tela: tela nova do siliconflower, em teste
 
 Uso: siliconflower-tela [mensagem]
 
@@ -51,6 +57,7 @@ fn main() -> ExitCode {
             terminal::vigiar();
             return ExitCode::SUCCESS;
         }
+        Some(motor::ARG_CUIDA) => return ExitCode::from(motor::cuidar(&args[1..])),
         Some("-h" | "--help") => {
             println!("{AJUDA}");
             return ExitCode::SUCCESS;
@@ -85,17 +92,57 @@ fn rodar(primeira: String) -> Result<i32> {
     ouvir_terminal(tx.clone());
 
     let mut app = app::App::default();
+    let mut maquina = Maquina { motor: None, n: 0, tx: tx.clone() };
+    maquina.ligar(&mut app);
     if !primeira.trim().is_empty() {
         app.mandar(texto::limpar(primeira.trim()), Instant::now());
     }
     let copiadora = Copiadora::nova(tx.clone());
-    let r = laco(&mut app, &rx, &tx, &copiadora);
+    let r = laco(&mut app, &rx, &tx, &copiadora, &mut maquina);
+    terminal::soltar();
     copiadora.encerrar();
+    if let Some(m) = maquina.motor {
+        m.encerrar(|| eprintln!("Salvando a conversa e fechando…"));
+    }
     let _ = std::fs::remove_dir_all(pasta_de_anexos());
     r
 }
 
-fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora: &Copiadora) -> Result<i32> {
+/// O motor de agora, se está ligado.
+struct Maquina {
+    motor: Option<Motor>,
+    n: u32,
+    tx: Sender<Aviso>,
+}
+
+impl Maquina {
+    fn ligar(&mut self, app: &mut app::App) {
+        self.n += 1;
+        let (n, tx) = (self.n, self.tx.clone());
+        let avisar = move |a| {
+            let _ = tx.send(Aviso::Motor(n, a));
+        };
+        match Motor::ligar(app.conversa_aberta().as_deref(), avisar) {
+            Ok(m) => {
+                self.motor = Some(m);
+                app.ligou_motor();
+            }
+            Err(e) => app.motor_acabou(&e.to_string(), Instant::now()),
+        }
+    }
+
+    /// Com o motor parado, uma mensagem nova o liga de novo.
+    fn enviar(&mut self, app: &mut app::App, e: Envia) {
+        if self.motor.is_none() && matches!(e, Envia::Send { .. } | Envia::Steer { .. }) {
+            self.ligar(app);
+        }
+        if let Some(m) = &self.motor {
+            m.enviar(e);
+        }
+    }
+}
+
+fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora: &Copiadora, maquina: &mut Maquina) -> Result<i32> {
     let no_tmux = ["TMUX", "STY"].iter().any(|v| std::env::var_os(v).is_some());
     let mut pintor = pintor::Pintor::default();
     pintor.emoji_simples = no_tmux;
@@ -111,6 +158,7 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
             sujo = true;
         }
         sujo |= app.passo(agora);
+        entregar(app, tx, copiadora, maquina);
         let pode = ultimo.map_or(agora, |u| u + QUADRO);
         if sujo && agora >= pode {
             let (w, h) = terminal::tamanho();
@@ -120,6 +168,7 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
             }
             sujo = false;
             ultimo = Some(agora);
+            app.desenhou(Instant::now());
         }
         let acordar = [app.proximo(), assentar, sujo.then_some(pode)].into_iter().flatten().min();
         let primeiro = match acordar {
@@ -143,21 +192,21 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
                     pintor.repintar_tudo();
                 }
                 Aviso::Sinal(s) => return Ok(s),
-                Aviso::Terminal(Event::Resize(..)) => {
+                Aviso::Terminal(Event::Resize(..), _) => {
                     // mesmo que o tamanho volte ao que era, o terminal já mexeu na tela
                     pintor.repintar_tudo();
                     assentar = Some(Instant::now() + Duration::from_millis(150));
                 }
-                Aviso::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                Aviso::Terminal(Event::Key(k), quando) if k.kind != KeyEventKind::Release => {
                     if k.code == KeyCode::Char('l') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         terminal::entrar()?;
                         pintor.repintar_tudo();
                     } else {
-                        app.tecla(k, Instant::now());
+                        app.tecla(k, quando);
                     }
                 }
-                Aviso::Terminal(Event::Paste(s)) => app.colar(&s),
-                Aviso::Terminal(Event::Mouse(m)) => {
+                Aviso::Terminal(Event::Paste(s), _) => app.colar(&s),
+                Aviso::Terminal(Event::Mouse(m), _) => {
                     if !app.mouse(m, Instant::now()) {
                         continue;
                     }
@@ -165,15 +214,28 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
                 Aviso::Colado(c) => app.colado(c, Instant::now(), guardar_anexo),
                 Aviso::NaoCopiou(e) => app.avisar(format!("Não consegui copiar: {e}"), Instant::now()),
                 Aviso::Arquivos(a) => app.arquivos(a),
-                Aviso::Terminal(_) => continue,
+                Aviso::Motor(n, _) if n != maquina.n => continue,
+                Aviso::Motor(_, DoMotor::Chegou(m)) => app.do_motor(m, Instant::now()),
+                Aviso::Motor(_, DoMotor::Acabou(motivo)) => {
+                    maquina.motor = None;
+                    app.motor_acabou(&motivo, Instant::now());
+                }
+                Aviso::Terminal(..) => continue,
             }
             sujo = true;
-            for p in app.pedidos.drain(..) {
-                atender(p, tx.clone(), copiadora);
-            }
             if app.sair {
+                entregar(app, tx, copiadora, maquina);
                 return Ok(0);
             }
+        }
+    }
+}
+
+fn entregar(app: &mut app::App, tx: &Sender<Aviso>, copiadora: &Copiadora, maquina: &mut Maquina) {
+    for p in std::mem::take(&mut app.pedidos) {
+        match p {
+            Pedido::Motor(e) => maquina.enviar(app, e),
+            p => atender(p, tx.clone(), copiadora),
         }
     }
 }
@@ -214,7 +276,7 @@ fn atender(p: Pedido, tx: Sender<Aviso>, copiadora: &Copiadora) {
     }
     std::thread::spawn(move || {
         let _ = match p {
-            Pedido::Copiar(_) => return,
+            Pedido::Copiar(_) | Pedido::Motor(_) => return,
             Pedido::Colar(a) => tx.send(Aviso::Colado(transferencia::colar(a))),
             Pedido::ListarArquivos => tx.send(Aviso::Arquivos(menu::listar(Path::new(".")))),
         };
@@ -243,7 +305,7 @@ fn guardar_anexo(b: &[u8], nome: &str) -> std::io::Result<PathBuf> {
 fn ouvir_terminal(tx: Sender<Aviso>) {
     std::thread::spawn(move || {
         while let Ok(e) = crossterm::event::read() {
-            if tx.send(Aviso::Terminal(e)).is_err() {
+            if tx.send(Aviso::Terminal(e, Instant::now())).is_err() {
                 return;
             }
         }

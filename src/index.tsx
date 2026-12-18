@@ -250,6 +250,20 @@ program
   });
 
 program
+  .command("bridge", { hidden: true })
+  .description("Serve one interactive session to the Rust interface (JSON lines on stdin/stdout)")
+  .action(async (_opts, cmd: Command) => {
+    const opts = cmd.optsWithGlobals();
+    // stdin is the protocol: nobody could answer the setup wizard here.
+    const resolved = await resolveRun(opts, { interactive: false });
+    await log("info", "=== siliconflower iniciado pela tela ===");
+    const { runBridge } = await import("./bridge.js");
+    await runBridge(resolved.config, resolved.overrides, { resumeId: opts.resume ? String(opts.resume) : undefined });
+    await log("info", "=== siliconflower encerrado pela tela ===");
+    process.exit(0);
+  });
+
+program
   .command("config")
   .description("Re-run the setup wizard")
   .action(async () => {

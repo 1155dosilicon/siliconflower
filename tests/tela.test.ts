@@ -1,0 +1,216 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+
+// The Rust interface with the real engine, typed at in a real terminal (tmux). Only the provider
+// is fake. Skipped without tmux or without the interface built (`cd tela && cargo build`).
+const ROOT = join(import.meta.dir, "..");
+const BINARY = ["debug", "release"]
+  .map((kind) => join(ROOT, "tela", "target", kind, "siliconflower-tela"))
+  .filter(existsSync)
+  .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+const ready = Boolean(BINARY) && spawnSync("tmux", ["-V"]).status === 0;
+
+const dirs: string[] = [];
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "sf-tela-"));
+  dirs.push(dir);
+  return dir;
+}
+
+let counter = 0;
+class Screen {
+  private readonly server = `sf-tela-${process.pid}-${counter++}`;
+  readonly project = tempDir();
+  readonly dataDir = tempDir();
+  readonly env: Record<string, string>;
+
+  constructor(readonly fake: FakeProvider, config: Record<string, unknown>) {
+    const base = { baseURL: "https://exemplo.invalid/v1", apiKey: "chave-local", model: "m", reasoning: "high", mcpServers: {}, ...config };
+    writeFileSync(join(this.dataDir, "config.json"), JSON.stringify(base));
+    const engine = join(this.dataDir, "engine");
+    writeFileSync(engine, `#!/bin/sh\nexec '${process.execPath}' '${join(ROOT, "src", "index.tsx")}' "$@"\n`);
+    chmodSync(engine, 0o755);
+    this.env = {
+      HOME: tempDir(),
+      SILICONFLOWER_DATA_DIR: this.dataDir,
+      SILICONFLOWER_BASE_URL: fake.baseURL,
+      SILICONFLOWER_API_KEY: "chave-local",
+      SILICONFLOWER_MODEL: "fake-model",
+      SILICONFLOWER_NO_UPDATE_CHECK: "1",
+      SILICONFLOWER_ENGINE: engine,
+    };
+    const vars = Object.entries(this.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
+    this.tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "30", "-c", this.project, ...vars, BINARY!);
+    this.tmux("set-option", "-g", "remain-on-exit", "on");
+  }
+  tmux(...args: string[]): string {
+    return spawnSync("tmux", ["-L", this.server, ...args], { encoding: "utf8", env: { ...process.env, TMUX: "" } }).stdout;
+  }
+  text(): string {
+    return this.tmux("capture-pane", "-p");
+  }
+  async sees(what: string | RegExp): Promise<string> {
+    const limit = Date.now() + 15_000;
+    for (;;) {
+      const text = this.text();
+      if (typeof what === "string" ? text.includes(what) : what.test(text)) return text;
+      if (Date.now() > limit) throw new Error(`não apareceu ${what}:\n${text}`);
+      await Bun.sleep(25);
+    }
+  }
+  type(text: string, enter = true): void {
+    this.tmux("send-keys", "-l", text);
+    if (enter) this.tmux("send-keys", "Enter");
+  }
+  async ready(): Promise<void> {
+    await this.sees("Modelo: fake-model");
+  }
+  /** Waits until the question takes an answer, and gives it. */
+  async answer(text: string): Promise<void> {
+    await this.sees("Responda de 1 a 4");
+    this.type(text);
+  }
+  close(): void {
+    this.tmux("kill-server");
+  }
+}
+
+async function withScreen(scripts: FakeScript[], config: Record<string, unknown>, run: (s: Screen) => Promise<void>): Promise<void> {
+  const fake = await startFakeProvider(scripts);
+  const screen = new Screen(fake, config);
+  try {
+    await screen.ready();
+    await run(screen);
+  } finally {
+    screen.close();
+    await fake.close();
+  }
+}
+
+const command = (cmd: string): FakeScript => ({ kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: cmd } }] });
+const END: FakeScript = { kind: "text", text: "Terminei **tudo**." };
+const ASK = { permissions: { ask: ["command:echo *"] } };
+const lastTool = (fake: FakeProvider) =>
+  (fake.requests.at(-1)!.messages as { role: string; content: string }[]).filter((m) => m.role === "tool").at(-1)?.content ?? "";
+
+describe.skipIf(!ready)("tela em Rust com o motor", () => {
+  const each = test.concurrent;
+
+  each("uma tarefa inteira: texto, edição com diff, comando ao vivo e fim", () =>
+    withScreen(
+      [
+        { kind: "tool_calls", text: "Vou mudar.", calls: [{ name: "edit_file", arguments: { path: "a.txt", oldText: "antigo", newText: "novo" } }] },
+        command("echo ao-vivo; sleep 1"),
+        END,
+      ],
+      {},
+      async (s) => {
+        writeFileSync(join(s.project, "a.txt"), "antigo\n");
+        s.type("mude a.txt");
+        await s.sees(/│ ao-vivo/);
+        const text = await s.sees("Terminei tudo.");
+        expect(text).toContain("› mude a.txt");
+        expect(text).toContain("● Vou mudar.");
+        expect(text).toMatch(/▸ edit_file {2}a\.txt/);
+        expect(text).toMatch(/1 - antigo/);
+        expect(text).toMatch(/1 \+ novo/);
+        expect(text).toMatch(/▸ execute_command {2}echo ao-vivo; sleep 1/);
+        expect(text).not.toContain("│ ao-vivo");
+        expect(readFileSync(join(s.project, "a.txt"), "utf8")).toBe("novo\n");
+      }
+    ), 40_000);
+
+  for (const [answer, runs, shown] of [["1", true, "→ Sim"], ["s", true, "→ Sim"], ["2", false, "→ Não"], ["n", false, "→ Não"]] as const) {
+    each(`permissão respondida com "${answer}" ${runs ? "roda" : "não roda"}`, () =>
+      withScreen([command("echo x > feito.txt"), END], ASK, async (s) => {
+        s.type("rode");
+        const asked = await s.sees("4. Projeto");
+        expect(asked).toContain("comando: echo x > feito.txt");
+        expect(readdirSync(s.project)).toEqual([]);
+        await s.answer(answer);
+        expect(await s.sees("Terminei tudo.")).toContain(shown);
+        expect(existsSync(join(s.project, "feito.txt"))).toBe(runs);
+        if (!runs) expect(lastTool(s.fake)).toContain("O usuário negou");
+      }), 40_000);
+  }
+
+  each("'Esta sessão' não pergunta de novo; 'Projeto' grava a regra", () =>
+    withScreen([command("echo x >> a.txt"), command("echo x >> a.txt"), command("echo y > b.txt"), END], ASK, async (s) => {
+      s.type("rode");
+      await s.answer("3");
+      await s.sees("comando: echo y > b.txt");
+      expect(readFileSync(join(s.project, "a.txt"), "utf8")).toBe("x\nx\n");
+      await s.answer("4");
+      await s.sees("Terminei tudo.");
+      const saved = JSON.parse(readFileSync(join(s.dataDir, "config.json"), "utf8")) as { permissions: { allow: string[] } };
+      expect(saved.permissions.allow).toEqual(["command:=echo y > b.txt"]);
+    }), 40_000);
+
+  each("regra deny bloqueia sem perguntar", () =>
+    withScreen([command("echo nunca > n.txt"), END], { permissions: { deny: ["command:echo *"] } }, async (s) => {
+      s.type("rode");
+      const text = await s.sees("Terminei tudo.");
+      expect(text).toContain("PERMISSÃO NEGADA");
+      expect(text).not.toContain("Permitir");
+      expect(readdirSync(s.project)).toEqual([]);
+    }), 40_000);
+
+  each("o que já estava sendo digitado não libera nada, e volta para a caixa", () =>
+    withScreen([command("echo x > feito.txt"), END], ASK, async (s) => {
+      s.type("rode");
+      // "1" and Enter, over and over, since before the question exists
+      for (let i = 0; i < 40 || !s.text().includes("Permitir a execução"); i++) {
+        s.type("1");
+        await Bun.sleep(20);
+        if (i > 150) throw new Error(`a pergunta não veio:\n${s.text()}`);
+      }
+      for (let i = 0; i < 40; i++) s.type("1");
+      expect(existsSync(join(s.project, "feito.txt"))).toBe(false);
+      await s.answer("texto qualquer");
+      await s.sees("Escolha uma das opções, de 1 a 4");
+      expect(existsSync(join(s.project, "feito.txt"))).toBe(false);
+      s.tmux("send-keys", "C-u");
+      s.type("2");
+      await s.sees("→ Não");
+      expect(existsSync(join(s.project, "feito.txt"))).toBe(false);
+    }), 40_000);
+
+  each("Esc com a pergunta aberta cancela sem liberar; ajuste no meio da resposta chega ao modelo", () =>
+    withScreen(
+      [command("echo x > feito.txt"), { kind: "text", text: "uma resposta que demora", chunks: 8, chunkDelayMs: 200 }, END],
+      ASK,
+      async (s) => {
+        s.type("rode");
+        await s.sees("Responda de 1 a 4");
+        s.tmux("send-keys", "Escape");
+        await s.sees("Resposta cancelada.");
+        expect(readdirSync(s.project)).toEqual([]);
+        s.type("conte");
+        await s.sees("uma");
+        s.type("em inglês");
+        await s.sees("Terminei tudo.");
+        expect(JSON.stringify(s.fake.requests.at(-1)!.messages)).toContain("em inglês");
+      }
+    ), 40_000);
+
+  each("fechar no meio guarda a conversa, e o siliconflower de hoje continua dela", () =>
+    withScreen([command("sleep 98764"), { kind: "text", text: "lembrei" }], {}, async (s) => {
+      s.type("lembre do abacaxi");
+      await s.sees("Rodando execute_command");
+      s.type("/sair");
+      await s.sees("Pane is dead");
+      expect(spawnSync("pgrep", ["-fx", "sleep 98764"]).status).toBe(1);
+      const env = { ...process.env, ...s.env };
+      // Not spawnSync: it would freeze the typing of the tests running beside this one.
+      const run = Bun.spawn([process.execPath, join(ROOT, "src", "index.tsx"), "run", "-q", "--continue", "e então?"], { cwd: s.project, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      expect(await new Response(run.stdout).text()).toContain("lembrei");
+      expect(JSON.stringify(s.fake.requests.at(-1)!.messages)).toContain("abacaxi");
+    }), 40_000);
+});
