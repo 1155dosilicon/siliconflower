@@ -18,7 +18,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.4.5 # 1.5.0 makes the binary 50 MB larger
 
       - name: Tag matches the version
         id: version
