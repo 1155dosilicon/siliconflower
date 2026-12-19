@@ -1,4 +1,4 @@
-export const APP_VERSION = "0.25.1";
+export const APP_VERSION = "0.25.2";
 
 /** Semantic comparison of `X.Y.Z` versions: negative when `a < b`, positive when `a > b`, 0 when equal. */
 export function compareVersions(a: string, b: string): number {

@@ -5,7 +5,7 @@
 **Um agente de IA na linha de comando para Linux (x86_64).**<br>
 Tela cheia em Rust, com MCP, controle de raciocínio, subagentes e os modelos da Alibaba Cloud (Qwen, DeepSeek e GLM).
 
-[![Versão](https://img.shields.io/badge/version-0.25.1-e879a9.svg)](https://github.com/1155dosilicon/siliconflower/releases/latest)
+[![Versão](https://img.shields.io/badge/version-0.25.2-e879a9.svg)](https://github.com/1155dosilicon/siliconflower/releases/latest)
 [![Plataforma](https://img.shields.io/badge/platform-Linux%20x86__64-0078D6.svg)](docs/PLATAFORMAS.md)
 [![MCP](https://img.shields.io/badge/MCP-cliente%20e%20servidor-8A63D2.svg)](#-junto-com-o-claude-code)
 [![Licença](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)

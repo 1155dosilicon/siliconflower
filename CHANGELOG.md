@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-19
+
 ### Corrigido
 - **Edição que não acha o trecho mostra como ele está agora**: `edit_file` e `apply_patch` devolvem as linhas atuais mais parecidas com o `oldText`; antes diziam só "não encontrado", e o modelo tentava de novo às cegas, quase sempre logo depois de uma compactação (`src/services/smart-edit.ts`, `src/tools.ts`).
 - **O log guarda uma tarefa longa inteira**: o limite subiu de 200 KB para 5 MB; antes sobravam só as últimas 500 linhas (`src/logger.ts`).
