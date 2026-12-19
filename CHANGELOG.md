@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-18
+
 ### Alterado
 - **"Execução: livre" ou "restrita" no rodapé e no `/painel`**: "Permissões: desligadas" parecia dizer que nada era permitido (`tela/src/tela.rs`, `tela/src/painel.rs`).
 - **Servidores MCP à vista**: o `/painel` mostra cada um como ligado, desligado ou com erro, e o rodapé diz quantos estão ativos (`src/bridge.ts`, `tela/src/painel.rs`, `tela/src/tela.rs`).
