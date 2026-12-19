@@ -369,7 +369,10 @@ describe("bridge: comandos", () => {
     await check("/logs 5", /./);
     await check("/mcp", "✓ falso: 1 ferramenta(s)");
     await check("/mcp falso", "somar");
+    const mcp = () => b.events.findLast((e) => e.type === "panel")!.mcp;
+    expect(mcp()).toEqual([{ server: "falso", tools: 1 }]);
     await check("/mcp off falso", "desativado");
+    expect(mcp()).toEqual([{ server: "falso", tools: 0, disabled: true }]);
     await b.next("commands", (e) => !e.items.some((i) => i.name.startsWith("/mcp:")));
     await check("/mcp on falso", "ativado");
     await b.next("commands", (e) => e.items.some((i) => i.name.startsWith("/mcp:")));

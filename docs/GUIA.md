@@ -67,7 +67,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Colar | `Ctrl+V`, ou botão direito dentro da caixa; imagem copiada vira anexo |
 | Usar o mouse do terminal | segure `Shift` |
 | Ver tudo o que as ferramentas fizeram | `/detalhes` |
-| Plano, tarefas, o que está ligado e comandos | `/painel` (`Esc` fecha) |
+| Plano, tarefas, o que está ligado, cada servidor MCP e comandos | `/painel` (`Esc` fecha) |
 | Responder a uma pergunta ou permissão | número da opção e `Enter`; só vale depois que a pergunta aparece e você para de digitar |
 
 Copiar e colar usam o `xclip` (`sudo apt install xclip`). Sem ele, a tela avisa, e `Shift` com o mouse ainda copia pelo terminal.

@@ -94,8 +94,8 @@ export type BridgeEvent =
       tasks: { id: string; type: string; description: string }[];
       tools: number;
       skills: number;
-      mcpActive: number;
-      mcpTotal: number;
+      /** Null while they are still connecting. */
+      mcp: { server: string; tools: number; error?: string; disabled?: boolean }[] | null;
     };
 
 export interface BridgeOptions {
@@ -266,8 +266,7 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
       tasks: state.backgroundTasks.map(({ id, type, description }) => ({ id, type, description })),
       tools: state.toolCount,
       skills: state.skillCount,
-      mcpActive: state.mcpActive ?? 0,
-      mcpTotal: state.mcpTotal ?? 0,
+      mcp: session.mcpStatus()?.map(({ server, tools, error, disabled }) => ({ server, tools, error, disabled })) ?? null,
     });
   };
 

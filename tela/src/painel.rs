@@ -15,8 +15,32 @@ pub struct Painel {
     pub tasks: Vec<Tarefa>,
     pub tools: u64,
     pub skills: u64,
-    pub mcp_active: u64,
-    pub mcp_total: u64,
+    /// Sem valor enquanto os servidores ainda estão conectando.
+    pub mcp: Option<Vec<Mcp>>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Mcp {
+    pub server: String,
+    pub tools: u64,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl Mcp {
+    pub fn falhou(&self) -> bool {
+        !self.disabled && self.error.is_some()
+    }
+}
+
+impl Painel {
+    /// "1 de 2"; sem valor se não há servidor nenhum.
+    pub fn resumo_mcp(&self) -> Option<String> {
+        let Some(l) = &self.mcp else { return Some("conectando".into()) };
+        let ativos = l.iter().filter(|s| !s.disabled && !s.falhou()).count();
+        (!l.is_empty()).then(|| format!("{ativos} de {}", l.len()))
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -94,11 +118,28 @@ pub fn linhas(p: &Painel, motor: Option<&Estado>, comandos: &[Comando], largura:
             },
         ));
     }
-    ligado.push(("/mcp", format!("{} de {} servidores, {} ferramentas ao todo", p.mcp_active, p.mcp_total, p.tools)));
-    ligado.push(("/skills", format!("{} carregadas", p.skills)));
+    ligado.push(("/skills", format!("{} carregadas, {} ferramentas ao todo", p.skills, p.tools)));
     for (c, v) in ligado {
         item(&mut out, &format!("{c:<14}"), Style::new().fg(CODIGO), &v, normal);
     }
+
+    titulo(&mut out, "Servidores MCP");
+    for s in p.mcp.iter().flatten() {
+        if s.disabled {
+            item(&mut out, "○ ", fraco, &format!("{}: desligado", s.server), fraco);
+        } else if let Some(e) = &s.error {
+            item(&mut out, "✗ ", Style::new().fg(ERRO), &format!("{}: {e}", s.server), normal);
+        } else {
+            let n = if s.tools == 1 { "ferramenta" } else { "ferramentas" };
+            item(&mut out, "✓ ", Style::new().fg(SUCESSO), &format!("{}: {} {n}", s.server, s.tools), normal);
+        }
+    }
+    let t = match &p.mcp {
+        None => "Conectando...",
+        Some(l) if l.is_empty() => "Nenhum configurado.",
+        Some(_) => "/mcp on <servidor> liga; /mcp off <servidor> desliga; /mcp <servidor> mostra os detalhes.",
+    };
+    item(&mut out, "", fraco, t, fraco);
 
     titulo(&mut out, "Comandos");
     let nomes = comandos.iter().map(|c| c.name.width()).max().unwrap_or(0).min(largura / 2);

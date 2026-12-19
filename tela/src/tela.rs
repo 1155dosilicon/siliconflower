@@ -307,6 +307,10 @@ fn rodape(b: &mut Buffer, app: &App, y: u16) {
     // livre = nada é perguntado antes de rodar; restrita = ações de risco pedem aprovação.
     // ("Permissões: desligadas" soava como nada permitido, quando é o contrário.)
     campos.insert(campos.len() - 1, ("Execução", if m.bypass { "livre" } else { "restrita" }));
+    // por último: numa janela estreita é ele que some, e não os tokens
+    let mcp = app.painel.resumo_mcp();
+    campos.extend(mcp.as_deref().map(|r| ("MCP", r)));
+    let mcp_falhou = app.painel.mcp.iter().flatten().any(|s| s.falhou());
     for (nome, valor) in campos {
         let w = (nome.width() + valor.width() + 2) as u16;
         let ini = if x == 0 { 0 } else { x + 2 };
@@ -314,7 +318,8 @@ fn rodape(b: &mut Buffer, app: &App, y: u16) {
             break;
         }
         let f = por(b, ini, y, &format!("{nome}: "), Style::new().fg(TEXTO_FRACO));
-        x = por(b, f, y, valor, Style::new().fg(TEXTO));
+        let cor = if nome == "MCP" && mcp_falhou { ERRO } else { TEXTO };
+        x = por(b, f, y, valor, Style::new().fg(cor));
     }
 }
 
@@ -640,7 +645,8 @@ mod tests {
         let mut a = App::default();
         for j in [
             r#"{"type":"panel","todos":[{"content":"ler 🌸 o código com calma","status":"completed"},{"content":"mudar","status":"in_progress"}],
-                "tasks":[{"id":"t1","type":"command","description":"npm run dev"}],"tools":40,"skills":3,"mcpActive":1,"mcpTotal":2}"#,
+                "tasks":[{"id":"t1","type":"command","description":"npm run dev"}],"tools":40,"skills":3,"mcp":[
+                {"server":"brave","tools":9},{"server":"ghidra","tools":0,"error":"não achei o java"},{"server":"anvil","tools":0,"disabled":true}]}"#,
             r#"{"type":"commands","items":[{"name":"/undo","hint":"desfaz o último turno"}]}"#,
             r#"{"type":"text","text":"🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸🌸"}"#,
         ] {
@@ -654,9 +660,20 @@ mod tests {
         }
         let ver = |a: &mut App, h| desenhar(a, 80, h, Instant::now()).content.iter().map(|c| c.symbol()).collect::<String>();
         let t = ver(&mut a, 60);
-        for s in ["✓ ler 🌸", "▸ mudar", "▸ t1 (command) npm run dev", "1 de 2 servidores, 40 ferramentas", "/undo", "Esc fecha"] {
+        for s in [
+            "✓ ler 🌸",
+            "▸ mudar",
+            "▸ t1 (command) npm run dev",
+            "40 ferramentas ao todo",
+            "✓ brave: 9 ferramentas",
+            "✗ ghidra: não achei o java",
+            "○ anvil: desligado",
+            "/undo",
+            "Esc fecha",
+        ] {
             assert!(t.contains(s), "{s}: {t}");
         }
+        assert_eq!(a.painel.resumo_mcp().as_deref(), Some("1 de 3"));
         // não cabe: rola até o fim e para nele
         assert!(ver(&mut a, 20).contains("mais "));
         for _ in 0..30 {

@@ -8,6 +8,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ### Alterado
 - **"Execução: livre" ou "restrita" no rodapé e no `/painel`**: "Permissões: desligadas" parecia dizer que nada era permitido (`tela/src/tela.rs`, `tela/src/painel.rs`).
+- **Servidores MCP à vista**: o `/painel` mostra cada um como ligado, desligado ou com erro, e o rodapé diz quantos estão ativos (`src/bridge.ts`, `tela/src/painel.rs`, `tela/src/tela.rs`).
 
 ### Corrigido
 - **`upgrade` pelo código-fonte**: a mensagem mandava instalar sem compilar, o que reinstalava a versão velha (`src/update.ts`).
