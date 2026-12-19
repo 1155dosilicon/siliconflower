@@ -151,14 +151,14 @@ describe("session with saved conversations", () => {
 
   test("a turn in progress blocks switching conversations", async () => {
     const dir = tempDir();
-    let release = () => {};
+    let release: (() => void) | undefined;
     const stream: any = async function* () {
       await new Promise<void>((resolve) => { release = resolve; });
       yield { type: "done", content: "fim", reasoning: "", messages: [{ role: "assistant", content: "fim" }] };
     };
     const session = new AgentSession(CONFIG, {}, { store: new ConversationStore(dir), stream });
     const turn = session.send("demorado");
-    await Bun.sleep(10);
+    while (!release) await Bun.sleep(1); // a fixed wait is too short on a busy machine
     session.newConversation();
     expect(await session.resumeConversation("x")).toBe(false);
     await session.deleteConversation("x");
@@ -170,13 +170,17 @@ describe("session with saved conversations", () => {
   test("closing in the middle of a turn saves it complete, without unanswered tool calls", async () => {
     const dir = tempDir();
     const store = new ConversationStore(dir);
+    let waiting = false;
     const stream: any = async function* (opts: { signal: AbortSignal }) {
       yield { type: "text", text: "parcial" };
-      await new Promise((_, reject) => opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("abort"), { name: "AbortError" }))));
+      await new Promise((_, reject) => {
+        opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("abort"), { name: "AbortError" })));
+        waiting = true;
+      });
     };
     const session = new AgentSession(CONFIG, {}, { store, stream });
     const turn = session.send("fechando");
-    await Bun.sleep(10);
+    while (!waiting) await Bun.sleep(1);
     await session.close();
     await turn;
     const [saved] = (await store.list()).items;
