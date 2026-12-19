@@ -270,6 +270,8 @@ const EXCERPT_MAX_LINE_CHARS = 500;
 const EXCERPT_MAX_CHARS = 6000;
 /** Below this share of oldText's (weighted) words, a stretch is a coincidence, not a candidate. */
 const EXCERPT_MIN_COVERAGE = 0.3;
+/** Taller than this, the runner-up costs more than it helps. */
+const EXCERPT_SECOND_MAX_HEIGHT = 10;
 
 const wordsOf = (text: string): string[] => text.match(/[\p{L}\p{N}_]+/gu) ?? [];
 
@@ -294,10 +296,10 @@ export function currentExcerpt(content: string, oldText: string): string {
   for (const word of wanted) total += weight(word);
 
   const height = Math.min(oldLines.length, fileLines.length);
-  const firstOld = normalizeLineWhitespace(oldLines[0]!);
   const inWindow = new Map<string, number>();
   let score = 0;
-  let best = { start: -1, score: 0 };
+  /** Weighted words of oldText in the window starting at each line. */
+  const scores: number[] = [];
   for (let end = 0; end < fileLines.length; end++) {
     for (const word of lineWords[end]!) {
       const count = inWindow.get(word) ?? 0;
@@ -306,34 +308,153 @@ export function currentExcerpt(content: string, oldText: string): string {
     }
     const start = end - height + 1;
     if (start < 0) continue;
-    // Windows shifted by a few lines often tie: prefer the one that begins as oldText does.
-    const aligned = firstOld && normalizeLineWhitespace(fileLines[start]!) === firstOld ? total * 0.05 : 0;
-    if (score + aligned > best.score + 1e-9) best = { start, score: score + aligned };
+    scores.push(score);
     for (const word of lineWords[start]!) {
       const count = inWindow.get(word)! - 1;
       inWindow.set(word, count);
       if (count === 0) score -= weight(word);
     }
   }
-  if (best.start < 0 || best.score < total * EXCERPT_MIN_COVERAGE) return reread;
 
-  const from = Math.max(0, best.start - EXCERPT_CONTEXT_LINES);
-  const to = Math.min(fileLines.length, best.start + height + EXCERPT_CONTEXT_LINES);
-  const shown: string[] = [];
-  let size = 0;
-  for (let i = from; i < to && shown.length < EXCERPT_MAX_LINES; i++) {
-    const line = fileLines[i]!;
-    const entry = `${i + 1}: ${line.length > EXCERPT_MAX_LINE_CHARS ? `${line.slice(0, EXCERPT_MAX_LINE_CHARS)}... [linha cortada]` : line}`;
-    if (shown.length > 0 && size + entry.length > EXCERPT_MAX_CHARS) break;
-    shown.push(entry);
-    size += entry.length + 1;
+  const flatOld = oldLines.slice(0, height).map(normalizeLineWhitespace);
+  const flatFile = fileLines.map(normalizeLineWhitespace);
+  const pick = (min: number, allowed: (start: number) => boolean) => {
+    let top = 0;
+    scores.forEach((value, start) => {
+      if (value > top && allowed(start)) top = value;
+    });
+    let best = { start: -1, equalLines: -1 };
+    if (top < min) return best;
+    // Windows shifted by a few lines tie: the right one has its lines where oldText has them.
+    scores.forEach((value, start) => {
+      if (value < top - total * 0.05 || !allowed(start)) return;
+      let equalLines = 0;
+      for (let i = 0; i < height; i++) if (flatOld[i] && flatOld[i] === flatFile[start + i]) equalLines++;
+      const ahead = equalLines - best.equalLines || value - (scores[best.start] ?? 0);
+      if (ahead > 1e-9) best = { start, equalLines };
+    });
+    return best;
+  };
+
+  const best = pick(total * EXCERPT_MIN_COVERAGE, () => true);
+  if (best.start < 0) return reread;
+
+  const show = (start: number, maxChars: number) => {
+    const from = Math.max(0, start - EXCERPT_CONTEXT_LINES);
+    const to = Math.min(fileLines.length, start + height + EXCERPT_CONTEXT_LINES);
+    const shown: string[] = [];
+    let size = 0;
+    for (let i = from; i < to && shown.length < EXCERPT_MAX_LINES; i++) {
+      const line = fileLines[i]!;
+      const entry = `${i + 1}: ${line.length > EXCERPT_MAX_LINE_CHARS ? `${line.slice(0, EXCERPT_MAX_LINE_CHARS)}... [linha cortada]` : line}`;
+      if (shown.length > 0 && size + entry.length > maxChars) break;
+      shown.push(entry);
+      size += entry.length + 1;
+    }
+    const next = from + shown.length;
+    const more = next < to ? `\n... [continua: read_file com offset=${next + 1}]` : "";
+    return { lines: `linhas ${from + 1} a ${next}`, text: shown.join("\n") + more, size };
+  };
+  const first = show(best.start, EXCERPT_MAX_CHARS);
+  let result =
+    `\nO trecho mais parecido está assim agora (${first.lines}; o número e os dois-pontos não fazem parte do arquivo). ` +
+    `Se for este, copie o oldText daqui:\n${first.text}`;
+
+  // Few of oldText's lines there: the words alone may point at the wrong place, so the runner-up goes along.
+  const there = new Set(flatFile.slice(best.start, best.start + height + EXCERPT_CONTEXT_LINES));
+  const known = flatOld.filter((line) => line && there.has(line)).length;
+  if (height <= EXCERPT_SECOND_MAX_HEIGHT && known < height / 2) {
+    const apart = height + EXCERPT_CONTEXT_LINES;
+    const min = Math.max(total * EXCERPT_MIN_COVERAGE, scores[best.start]! * 0.5);
+    const other = pick(min, (start) => Math.abs(start - best.start) >= apart);
+    if (other.start >= 0) {
+      const second = show(other.start, EXCERPT_MAX_CHARS - first.size);
+      result += `\nOutro trecho parecido (${second.lines}):\n${second.text}`;
+    }
   }
-  const next = from + shown.length;
-  return (
-    `\nO trecho mais parecido está assim agora (linhas ${from + 1} a ${next}; o número e os dois-pontos não fazem parte do arquivo). ` +
-    `Se for este, copie o oldText daqui:\n${shown.join("\n")}` +
-    (next < to ? `\n... [continua: read_file com offset=${next + 1}]` : "")
-  );
+  return result;
+}
+
+const indentOf = (line: string): string => /^[ \t]*/.exec(line)![0];
+
+/**
+ * When oldText's indentation is off by the same amount on every line, newText's is off too:
+ * shifts it to match the file. With an uneven difference newText stays as written.
+ */
+function reindent(newLines: string[], oldLines: string[], fileLines: string[]): string[] {
+  const pairs = oldLines.map((line, i) => [indentOf(line), indentOf(fileLines[i]!)] as const).filter((_, i) => oldLines[i]!.trim());
+  const [firstOld, firstFile] = pairs[0]!;
+  const shift = firstFile.length - firstOld.length;
+  const extra = shift > 0 ? firstFile.slice(0, shift) : firstOld.slice(0, -shift);
+  const even = pairs.every(([old, file]) => (shift > 0 ? extra + old === file : extra + file === old));
+  if (shift === 0 || !even) return newLines;
+  const indented = pairs.every(([old]) => old);
+  return newLines.map((line) => {
+    // A line at the margin, when oldText had none there, is meant to be at the margin.
+    if (!line.trim() || (indented && !indentOf(line))) return line;
+    if (shift > 0) return extra + line;
+    return line.startsWith(extra) ? line.slice(extra.length) : line.trimStart();
+  });
+}
+
+/**
+ * Replaces the whole lines that equal oldText except for spacing. `lines` has where they begin
+ * (1-based); `content` is missing when there is none, or several without replaceAll.
+ * Lines outside the replaced stretch keep their own endings.
+ */
+export function editIgnoringSpacing(
+  original: string,
+  oldText: string,
+  newText: string,
+  replaceAll = false
+): { lines: number[]; content?: string } {
+  if (!oldText.trim()) return { lines: [] };
+  const origLines = normalizeNewlines(original).split("\n");
+  const oldLines = normalizeNewlines(oldText).split("\n");
+  const flatOld = oldLines.map(normalizeLineWhitespace);
+  const flatOrig = origLines.map(normalizeLineWhitespace);
+  const height = oldLines.length;
+
+  const found: number[] = [];
+  for (let i = 0; i <= origLines.length - height; i++) {
+    if (!flatOld.every((line, j) => line === flatOrig[i + j])) continue;
+    found.push(i);
+    i += height - 1; // skip past this block so matches don't overlap
+  }
+  const lines = found.map((i) => i + 1);
+  if (found.length === 0 || (found.length > 1 && !replaceAll)) return { lines };
+
+  // Each line keeps its own ending ("" on a last line without one).
+  const endings: string[] = [];
+  let pos = 0;
+  for (const line of origLines) {
+    pos += line.length;
+    const ending = original.startsWith("\r\n", pos) ? "\r\n" : original[pos] === "\n" ? "\n" : "";
+    endings.push(ending);
+    pos += ending.length;
+  }
+  const fileEol = dominantEol(original);
+  const newLines = normalizeNewlines(newText).split("\n");
+  const joinLines = (from: number, to: number) => {
+    let text = "";
+    for (let i = from; i < to; i++) text += origLines[i]! + endings[i]!;
+    return text;
+  };
+  let content = "";
+  let cursor = 0;
+  for (const idx of found) {
+    content += joinLines(cursor, idx);
+    const last = idx + height - 1;
+    const blockEol = (endings.slice(idx, last).find(Boolean) ?? endings[last]) || fileEol;
+    // The block ends as the replaced one did: with its line ending, or none at the end of the file.
+    content += reindent(newLines, oldLines, origLines.slice(idx, idx + height)).join(blockEol) + endings[last]!;
+    cursor = idx + height;
+  }
+  return { lines, content: content + joinLines(cursor, origLines.length) };
+}
+
+export function ambiguousSpacingMessage(path: string, lines: number[]): string {
+  return `oldText corresponde a ${lines.length} trechos diferentes em ${path} (linhas: ${lines.join(", ")}) apenas com espaçamento flexível — ambíguo. Forneça mais contexto em oldText para identificar um único trecho`;
 }
 
 /**
@@ -416,80 +537,26 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
     }
 
     // Strategy 3: Fuzzy Line-by-Line Whitespace Matching
-    // Each line keeps its own ending ("" on a last line without one).
-    const origLines = normOriginal.split("\n");
-    const endings: string[] = [];
-    {
-      let pos = 0;
-      for (const line of origLines) {
-        pos += line.length;
-        const ending = originalRaw.startsWith("\r\n", pos) ? "\r\n" : originalRaw[pos] === "\n" ? "\n" : "";
-        endings.push(ending);
-        pos += ending.length;
-      }
+    const { lines, content } = editIgnoringSpacing(originalRaw, oldText, newText, replaceAll);
+    if (content !== undefined) {
+      await writeFile(path, content, "utf8");
+      await fileStates?.remember(path, content).catch(() => {});
+      await log("info", `smartEditFile (fuzzy_whitespace): ${path}`);
+      return {
+        result:
+          lines.length > 1
+            ? `Editado (correspondência flexível de espaçamento, ${lines.length} ocorrências): ${path}`
+            : `Editado (correspondência flexível de espaçamento): ${path}`,
+        isError: false,
+        matchType: "fuzzy_whitespace",
+        diff: unifiedDiff(originalRaw, content, path),
+      };
     }
-    const oldLines = normOld.split("\n");
-
-    if (oldLines.length > 0) {
-      const targetLength = oldLines.length;
-      const normOldLines = oldLines.map(normalizeLineWhitespace);
-
-      const foundIndexes: number[] = [];
-      for (let i = 0; i <= origLines.length - targetLength; i++) {
-        let match = true;
-        for (let j = 0; j < targetLength; j++) {
-          if (normalizeLineWhitespace(origLines[i + j]) !== normOldLines[j]) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          foundIndexes.push(i);
-          i += targetLength - 1; // skip past this block so matches don't overlap
-        }
-      }
-
-      if (foundIndexes.length > 1 && !replaceAll) {
-        return {
-          result: `oldText corresponde a ${foundIndexes.length} trechos diferentes em ${path} (linhas: ${foundIndexes
-            .map((i) => i + 1)
-            .join(", ")}) apenas com espaçamento flexível — ambíguo. Forneça mais contexto em oldText para identificar um único trecho, ou use replaceAll: true se a intenção é editar todas as ocorrências.`,
-          isError: true,
-        };
-      }
-
-      if (foundIndexes.length > 0) {
-        const newLines = normalizeNewlines(newText).split("\n");
-        const joinLines = (from: number, to: number) => {
-          let text = "";
-          for (let i = from; i < to; i++) text += origLines[i] + endings[i];
-          return text;
-        };
-        let finalContent = "";
-        let cursor = 0;
-        for (const idx of foundIndexes) {
-          finalContent += joinLines(cursor, idx);
-          const last = idx + targetLength - 1;
-          const blockEol = (endings.slice(idx, last).find(Boolean) ?? endings[last]) || fileEol;
-          // The block ends as the replaced one did: with its line ending, or none at the end of the file.
-          finalContent += newLines.join(blockEol) + endings[last];
-          cursor = idx + targetLength;
-        }
-        finalContent += joinLines(cursor, origLines.length);
-
-        await writeFile(path, finalContent, "utf8");
-        await fileStates?.remember(path, finalContent).catch(() => {});
-        await log("info", `smartEditFile (fuzzy_whitespace): ${path}`);
-        return {
-          result:
-            foundIndexes.length > 1
-              ? `Editado (correspondência flexível de espaçamento, ${foundIndexes.length} ocorrências): ${path}`
-              : `Editado (correspondência flexível de espaçamento): ${path}`,
-          isError: false,
-          matchType: "fuzzy_whitespace",
-          diff: unifiedDiff(originalRaw, finalContent, path),
-        };
-      }
+    if (lines.length > 1) {
+      return {
+        result: `${ambiguousSpacingMessage(path, lines)}, ou use replaceAll: true se a intenção é editar todas as ocorrências.`,
+        isError: true,
+      };
     }
 
     return { result: `oldText não encontrado em ${path}.${currentExcerpt(originalRaw, oldText)}`, isError: true };

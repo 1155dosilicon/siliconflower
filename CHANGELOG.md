@@ -6,6 +6,11 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **`apply_patch` aceita diferença só de espaçamento**, como o `edit_file` já fazia, e avisa em qual bloco; um espaço a mais no `oldText` derrubava a chamada inteira. Com mais de um trecho possível, continua dando erro (`src/services/smart-edit.ts`, `src/tools.ts`).
+- **Indentação errada por igual no `oldText` é corrigida também no `newText`**; antes o texto novo entrava deslocado (`src/services/smart-edit.ts`).
+- **O trecho mostrado quando a edição falha é o certo**: entre lugares empatados, vence o que tem as linhas na mesma posição, e antes a função procurada podia sair cortada; na dúvida, aparece também o segundo lugar parecido (`src/services/smart-edit.ts`).
+
 ## [0.25.2] - 2026-12-19
 
 ### Corrigido

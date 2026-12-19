@@ -13,7 +13,7 @@ import { runSubagentTask, sendSubagentMessage, type SubagentRegistry } from "./s
 import { defaultBackgroundTasks, type BackgroundTasks } from "./services/background-tasks.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
-import { currentExcerpt, smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
+import { ambiguousSpacingMessage, currentExcerpt, editIgnoringSpacing, smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
 import {
   defaultDiagnosticsStore,
   diagnosticsFeedback,
@@ -439,7 +439,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "apply_patch",
     description:
-      "Aplica vários blocos oldText/newText a um arquivo, em ordem. Cada bloco troca a primeira ocorrência exata (só a quebra de linha é ajustada). Se um bloco falhar, nada é gravado. Não aceita formato diff. Quando há LSP/MCP ativo e surgem novos erros no arquivo, diagnósticos pós-edição são anexados automaticamente ao retorno.",
+      "Aplica vários blocos oldText/newText a um arquivo, em ordem. Cada bloco troca a primeira ocorrência exata; sem ela, ignora diferenças de quebra de linha e de espaços, e dá erro se isso deixar o trecho ambíguo. Se um bloco falhar, nada é gravado. Não aceita formato diff. Quando há LSP/MCP ativo e surgem novos erros no arquivo, diagnósticos pós-edição são anexados automaticamente ao retorno.",
     inputSchema: {
       type: "object",
       properties: {
@@ -477,6 +477,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const useCRLF = content.includes("\r\n");
         // Match against the file's own line-ending style and keep it in the replacement.
         const toFileEol = (s: string) => (useCRLF ? s.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n") : s);
+        const spaced: number[] = [];
         for (let i = 0; i < changes.length; i++) {
           const { oldText, newText } = changes[i];
           const rawOld = String(oldText ?? "");
@@ -485,6 +486,17 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
             return { result: `Erro no bloco ${i + 1}: oldText não pode ser vazio`, isError: true };
           }
           if (!content.includes(oldTextStr)) {
+            // Only when the file never had it as written: otherwise an earlier block changed that
+            // stretch, and the same words elsewhere are another place.
+            const flexible = original.includes(oldTextStr) ? { lines: [] } : editIgnoringSpacing(content, rawOld, String(newText ?? ""));
+            if (flexible.content !== undefined) {
+              content = flexible.content;
+              spaced.push(i + 1);
+              continue;
+            }
+            if (flexible.lines.length > 1) {
+              return { result: `Erro no bloco ${i + 1}: ${ambiguousSpacingMessage(path, flexible.lines)}. Nada foi gravado.`, isError: true };
+            }
             // Nothing was written: the excerpt is of the file on disk, not of the blocks applied so far.
             const hint = original.includes(oldTextStr)
               ? "\nO trecho existe no arquivo, mas um bloco anterior desta chamada já o mudou. Junte os dois blocos ou ajuste o oldText. Nada foi gravado."
@@ -499,7 +511,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         await store.remember(path, content).catch(() => {});
         await log("info", `apply_patch: ${path} (${changes.length} alterações)`);
         const diff = unifiedDiff(original, content, path);
-        const base = `Patch aplicado com sucesso em ${path} (${changes.length} alterações).`;
+        const base = `Patch aplicado com sucesso em ${path} (${changes.length} alterações).${
+          spaced.length ? ` No oldText ${spaced.length > 1 ? "dos blocos" : "do bloco"} ${spaced.join(", ")}, o espaçamento estava diferente do arquivo: confira a indentação no diff.` : ""
+        }`;
         return { result: diff ? `${base}\n\nDiff:\n${diff}` : base, isError: false };
       } catch (e) {
         return { result: `Erro ao aplicar patch em ${path}: ${String(e)}`, isError: true };

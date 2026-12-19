@@ -190,7 +190,7 @@ Os schemas em `src/tools.ts` são a fonte de verdade; esta tabela só indica ond
 | `read_media` | `tools.ts` + `services/media.ts` | Veja "Mídia" abaixo |
 | `delete_path` | `tools.ts` | Exige `confirm: true`; protege raízes de disco, a pasta do usuário, o cwd e as pastas acima deles |
 | `edit_file` | `services/smart-edit.ts` | Correspondência exata → quebras de linha normalizadas → espaços flexíveis (erro se ambíguo); preserva CRLF; stale check por `mtime`/hash contra a última leitura/escrita e mini-diff unificado no retorno |
-| `apply_patch` | `tools.ts` | Vários blocos, gravação única; preserva CRLF; stale check e mini-diff unificado no retorno |
+| `apply_patch` | `tools.ts` | Vários blocos, gravação única; preserva CRLF; sem trecho exato, ignora o espaçamento se o trecho for um só; stale check e mini-diff unificado no retorno |
 | `search_files` | `glob-util.ts` | No máximo 1000 resultados, 200 exibidos com aviso; não entra nas pastas bloqueadas, nem com `includeHidden` |
 | `grep_content` | `grep.ts` | Usa `rg --json` quando instalado (respeitando `.gitignore`) com fallback JS que também aplica `.gitignore`; `contextLines`, `caseSensitive` e `filesOnly`; ignora `IGNORED_SOURCE_DIRS`, pastas ocultas e bloqueadas, binários e arquivos acima de 2 MB; para em 200 ocorrências e avisa; recusa regex com repetição aninhada, como `(a+)+`, que travaria o agente, e testa só os 2 mil primeiros caracteres de cada linha no fallback |
 | `repo_map`, `find_symbol` | `services/repomap.ts` | Extração por regex: TS/JS, Python, Go, Rust e C/C++ (`.c`, `.h`, `.cc`, `.cpp`, `.hpp`); não entram nas pastas bloqueadas; `find_symbol` exige um nome |

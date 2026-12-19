@@ -102,6 +102,43 @@ describe("tools", () => {
     }
   });
 
+  test("apply_patch aceita diferença só de espaçamento, se o trecho for um só", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf_patch_"));
+    const path = join(dir, "a.md");
+    const source = "# Itens\r\n1. um\r\n    fim.\r\n2. dois\r\n  igual\r\n3. três\r\n    igual\r\n";
+    try {
+      writeFileSync(path, source);
+      const ok = await runBuiltin("apply_patch", { path, changes: [
+        { oldText: "# Itens", newText: "# Lista" },
+        { oldText: "     fim.", newText: "     fim.\n     mais." },
+      ] });
+      expect(ok.isError).toBe(false);
+      expect(ok.result).toContain("No oldText do bloco 2, o espaçamento estava diferente");
+      expect(readFileSync(path, "utf8")).toBe(source.replace("# Itens", "# Lista").replace("    fim.", "    fim.\r\n    mais."));
+
+      const other = join(dir, "b.md");
+      writeFileSync(other, source);
+      const ambiguous = await runBuiltin("apply_patch", { path: other, changes: [
+        { oldText: "1. um", newText: "1. uma" },
+        { oldText: "      igual", newText: "x" },
+      ] });
+      expect(ambiguous.isError).toBe(true);
+      expect(ambiguous.result).toContain("2 trechos diferentes");
+      expect(ambiguous.result).toContain("(linhas: 5, 7)");
+
+      // Um bloco anterior levou o trecho: o mesmo texto com outro espaçamento é outro lugar.
+      const taken = await runBuiltin("apply_patch", { path: other, changes: [
+        { oldText: "2. dois\n  igual", newText: "2. dois" },
+        { oldText: "2. dois\n  igual", newText: "x" },
+      ] });
+      expect(taken.isError).toBe(true);
+      expect(taken.result).toContain("um bloco anterior desta chamada já o mudou");
+      expect(readFileSync(other, "utf8")).toBe(source);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("apply_patch rejects empty oldText in changes", async () => {
     const res = await runBuiltin("apply_patch", { path: "package.json", changes: [{ oldText: "", newText: "foo" }] });
     expect(res.isError).toBe(true);

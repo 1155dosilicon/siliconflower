@@ -61,6 +61,26 @@ describe("smart edit service", () => {
     expect(content).toContain("100");
   });
 
+  test("indentação errada por igual no oldText é corrigida também no newText", async () => {
+    const run = async (initial: string, oldText: string, newText: string) => {
+      await writeFile(testFile, initial, "utf8");
+      const res = await smartEditFile({ path: testFile, oldText, newText });
+      expect(res.matchType).toBe("fuzzy_whitespace");
+      return readFile(testFile, "utf8");
+    };
+    const python = "class A:\n    def f(self):\n        return 1\n";
+    // Sem a indentação do arquivo.
+    expect(await run(python, "def f(self):\n    return 2 - 1".replace("2 - 1", "1"), "def f(self):\n    x = 1\n\n    return x")).toBe(
+      "class A:\n    def f(self):\n        x = 1\n\n        return x\n"
+    );
+    // Com um espaço a mais; a linha na margem continua na margem.
+    expect(await run("19. item\n    fim do item.\n", "     fim do item.", "     fim do item.\n20. outro\n     resto.")).toBe(
+      "19. item\n    fim do item.\n20. outro\n    resto.\n"
+    );
+    // Diferença desigual: não há como saber, fica como o modelo escreveu.
+    expect(await run("- a\n  b\n", "- a\nb", "- a\nc")).toBe("- a\nc\n");
+  });
+
   test("rejects when oldText is not found in file", async () => {
     const initial = "hello world\n";
     await writeFile(testFile, initial, "utf8");
@@ -103,6 +123,49 @@ describe("smart edit service", () => {
       expect(second.result).toContain("\n48: fn falha_devolve_diagnosticos() {\n");
       expect(second.result).not.toContain("test_cache_dir");
       expect(await readFile(testFile, "utf8")).toBe(source);
+    });
+
+    test("janelas empatadas: mostra a função certa inteira, não a vizinha parecida", async () => {
+      const flag = (name: string, doc: string) => [
+        `/// ${doc}`,
+        `fn ${name}_flag(args: &Value) -> Result<bool, String> {`,
+        `    match args.get("${name}") {`,
+        "        None => Ok(false),",
+        "        Some(v) => v",
+        "            .as_bool()",
+        `            .ok_or_else(|| "Parâmetro '${name}' deve ser booleano.".to_string()),`,
+        "    }",
+        "}",
+        "",
+      ];
+      const file = [...flag("single", "Valida `single`: booleano."), ...flag("json", "Valida `json` de `zig_doctor`."), "fn fim() {}", ""];
+      await writeFile(testFile, file.join("\n"), "utf8");
+      const res = await edit(["/// Lê o parâmetro opcional json do zig_doctor.", "/// Ausente = false.", ...flag("json", "").slice(1, 9)].join("\n"));
+      expect(res.isError).toBe(true);
+      for (let i = 10; i < 19; i++) expect(res.result).toContain(`\n${i + 1}: ${file[i]}`);
+      expect(res.result).not.toContain("fn single_flag");
+      expect(res.result).not.toContain("Outro trecho parecido");
+    });
+
+    test("sem linha igual, mostra também o segundo lugar parecido", async () => {
+      const file = [
+        "fn usage() {",
+        '    eprintln!("Uso: anvil-zig <comando>");',
+        '    eprintln!("  search <nome>        Procura declarações pub pelo nome exato");',
+        '    eprintln!("  fmt <arquivo.zig>    Formata o arquivo no lugar");',
+        "}",
+        ...Array.from({ length: 30 }, (_, i) => `fn outra_${i}() { assert!(true); }`),
+        '        Some("search") => {',
+        '            eprintln!("Uso: anvil-zig search <nome>");',
+        "        }",
+        "",
+      ];
+      await writeFile(testFile, file.join("\n"), "utf8");
+      const res = await edit('    eprintln!("  anvil-zig search <nome>");');
+      expect(res.isError).toBe(true);
+      expect(res.result).toContain(`\n37: ${file[36]}`);
+      expect(res.result).toContain("\nOutro trecho parecido (linhas 1 a ");
+      expect(res.result).toContain(`\n3: ${file[2]}`);
     });
 
     test("sem nada parecido, manda reler em vez de sugerir um trecho qualquer", async () => {
