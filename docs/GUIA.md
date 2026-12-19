@@ -64,7 +64,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | :--- | :--- |
 | Rolar | rodinha, `PgUp`/`PgDn` ou arrastar a barrinha da direita |
 | Copiar | arraste o mouse (dois cliques: palavra; três: linha); `/copiar` copia a última resposta e `/copiar codigo`, o último código |
-| Colar | `Ctrl+V` ou botão direito; imagem copiada vira anexo |
+| Colar | `Ctrl+V`, ou botão direito dentro da caixa; imagem copiada vira anexo |
 | Usar o mouse do terminal | segure `Shift` |
 | Ver tudo o que as ferramentas fizeram | `/detalhes` |
 | Plano, tarefas, o que está ligado e comandos | `/painel` (`Esc` fecha) |

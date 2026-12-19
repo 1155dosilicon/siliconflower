@@ -8,6 +8,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ### Corrigido
 - **`upgrade` pelo código-fonte**: a mensagem mandava instalar sem compilar, o que reinstalava a versão velha (`src/update.ts`).
+- **Mouse na tela nova**: a marca some ao copiar, e o botão direito só cola dentro da caixa de mensagem; fora dela, apenas desmarca (`tela/src/app.rs`).
 
 ## [0.24.1] - 2026-12-18
 

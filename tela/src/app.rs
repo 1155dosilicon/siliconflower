@@ -272,6 +272,8 @@ pub struct App {
     puxar: Option<Instant>,
     /// Último clique (hora, lugar, quantos seguidos): dois pegam a palavra, três a linha.
     clique: Option<(Instant, Position, u8)>,
+    /// Até quando um Ctrl+C ainda é de quem acabou de marcar com o mouse, e não para cancelar.
+    copiou: Option<Instant>,
     pub pedidos: Vec<Pedido>,
     pub menu: Option<Menu>,
     /// Entrada em que o menu foi fechado com Esc: não reabre até ela mudar.
@@ -363,7 +365,7 @@ impl App {
 
     /// Texto colado pelo próprio terminal (Ctrl+Shift+V).
     pub fn colar(&mut self, s: &str) {
-        self.selecao = None; // senão o próximo Ctrl+C ainda seria dela
+        (self.selecao, self.copiou) = (None, None); // senão o próximo Ctrl+C ainda seria da cópia
         self.mexeu(Instant::now());
         self.inserir(&limpar(s));
         self.editou();
@@ -536,7 +538,7 @@ impl App {
             return; // tecla de antes de a pergunta aceitar resposta, que só agora foi lida
         }
         self.mexeu(agora);
-        self.selecao = None;
+        (self.selecao, self.copiou) = (None, None);
         self.aviso = None;
         let (antes, cursor) = (self.entrada.len(), self.cursor);
         let mut lembrou = false;
@@ -650,7 +652,9 @@ impl App {
                     self.estender(p);
                 }
             }
-            MouseEventKind::Down(MouseButton::Right) => self.pedidos.push(Pedido::Colar(Area::Copia)),
+            MouseEventKind::Down(MouseButton::Right) if self.lugar.caixa.contains(p) => self.pedidos.push(Pedido::Colar(Area::Copia)),
+            // fora da caixa ele só desmarca: colar dali punha texto na mensagem sem ninguém pedir
+            MouseEventKind::Down(MouseButton::Right) => (self.selecao, self.arrasto, self.puxar) = (None, None, None),
             MouseEventKind::Down(MouseButton::Middle) => self.pedidos.push(Pedido::Colar(Area::Selecao)),
             MouseEventKind::Down(MouseButton::Left) => self.desceu(p, agora),
             MouseEventKind::Drag(MouseButton::Left) => match self.arrasto {
@@ -669,6 +673,10 @@ impl App {
                     && self.selecao.is_some()
                 {
                     self.copiar_selecao(agora);
+                    // o aviso já diz que copiou; a marca presa pedia mais um clique
+                    if self.selecao.take().is_some() {
+                        self.copiou = Some(agora + AVISO_DURA);
+                    }
                 } else {
                     return false;
                 }
@@ -742,6 +750,7 @@ impl App {
         let ate = self.ponto(onde, p);
         // sem sair do lugar é só um clique
         if ate != de || self.selecao.is_some() {
+            self.clique = None; // arrastou: o clique seguinte não é o segundo de um duplo
             self.selecao = Some(Selecao { onde, de, ate });
         }
     }
@@ -841,6 +850,10 @@ impl App {
     }
 
     fn ctrl_c(&mut self, agora: Instant) {
+        if self.copiou.take().is_some_and(|t| agora < t) {
+            self.aviso = None; // já está copiado; o próximo cancela
+            return;
+        }
         if self.selecao.is_some() {
             self.copiar_selecao(agora);
             self.selecao = None;
@@ -1357,9 +1370,9 @@ Rolar
   Rodinha, PgUp e PgDn, ou arraste a barrinha da direita.
 
 Copiar e colar
-  Arraste o mouse: o que fica marcado já está copiado. Dois cliques pegam a palavra, três a linha.
+  Arraste o mouse: ao soltar, o que estava marcado já está copiado. Dois cliques pegam a palavra, três a linha.
   /copiar copia a última resposta inteira; /copiar codigo, só o último código.
-  Ctrl+V ou botão direito colam. Imagem copiada vira anexo.
+  Ctrl+V cola, e o botão direito dentro da caixa também. Imagem copiada vira anexo.
   Com Shift apertado, o mouse volta a ser o do terminal.
 
 Perguntas e permissões

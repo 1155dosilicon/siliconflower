@@ -486,12 +486,12 @@ mod tests {
         let y = (a.lugar.inicios[0] - a.lugar.topo) as u16;
         mouse(&mut a, DESCE, 2 + 4, y);
         mouse(&mut a, ARRASTA, 2 + 20, y); // a segunda coluna do emoji
-        mouse(&mut a, SOLTA, 2 + 20, y);
         assert_eq!(a.texto_selecionado(), "frase com ação 🌸");
-        assert_eq!(a.pedidos, [crate::app::Pedido::Copiar("frase com ação 🌸".into())]);
         let b = desenhar(&mut a, 60, 60, Instant::now());
         let marcado: String = (0..60).filter(|x| b[(*x, y)].modifier.contains(Modifier::REVERSED)).map(|x| b[(x, y)].symbol()).collect();
         assert_eq!(marcado.trim_end(), "frase com ação 🌸");
+        mouse(&mut a, SOLTA, 2 + 20, y);
+        assert_eq!(a.pedidos, [crate::app::Pedido::Copiar("frase com ação 🌸".into())]);
         // dois cliques: a palavra; três: a linha
         for (n, t) in [(1, ""), (2, "ação"), (3, "uma frase com ação 🌸 aqui")] {
             mouse(&mut a, DESCE, 2 + 15, y);
@@ -505,6 +505,53 @@ mod tests {
         // mudar a largura desfaz
         desenhar(&mut a, 50, 60, Instant::now());
         assert!(a.selecao.is_none());
+    }
+
+    #[test]
+    fn depois_de_copiar_nada_fica_marcado() {
+        let mut a = com_resposta("uma frase com ação aqui", 60);
+        let y = (a.lugar.inicios[0] - a.lugar.topo) as u16;
+        mouse(&mut a, DESCE, 2 + 4, y);
+        mouse(&mut a, ARRASTA, 2 + 8, y);
+        mouse(&mut a, SOLTA, 2 + 8, y);
+        assert_eq!(a.pedidos, [crate::app::Pedido::Copiar("frase".into())]);
+        assert!(a.selecao.is_none());
+        // o clique logo depois, no mesmo lugar de onde se arrastou, não é um clique duplo
+        mouse(&mut a, DESCE, 2 + 4, y);
+        mouse(&mut a, SOLTA, 2 + 4, y);
+        assert_eq!(a.pedidos.len(), 1);
+    }
+
+    #[test]
+    fn o_botao_direito_so_cola_dentro_da_caixa() {
+        use crate::{app::Pedido, transferencia::Area};
+        let direito = MouseEventKind::Down(MouseButton::Right);
+        let mut a = com_resposta("uma frase com ação aqui", 60);
+        let y = (a.lugar.inicios[0] - a.lugar.topo) as u16;
+        mouse(&mut a, DESCE, 2 + 4, y);
+        mouse(&mut a, ARRASTA, 2 + 8, y);
+        mouse(&mut a, direito, 2 + 4, y);
+        assert_eq!((a.pedidos.len(), a.selecao.is_none()), (0, true));
+        let c = a.lugar.caixa;
+        mouse(&mut a, direito, c.x, c.y);
+        assert_eq!(a.pedidos, [Pedido::Colar(Area::Copia)]);
+    }
+
+    /// Quem marca e aperta Ctrl+C por costume não pode perder a resposta nem o que escreveu.
+    #[test]
+    fn o_ctrl_c_logo_depois_de_copiar_nao_apaga_nada() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut a = com_resposta("uma frase com ação aqui", 60);
+        a.colar("rascunho");
+        let y = (a.lugar.inicios[0] - a.lugar.topo) as u16;
+        mouse(&mut a, DESCE, 2 + 4, y);
+        mouse(&mut a, ARRASTA, 2 + 8, y);
+        mouse(&mut a, SOLTA, 2 + 8, y);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        a.tecla(ctrl_c, Instant::now());
+        assert_eq!((a.entrada.as_str(), a.pedidos.len()), ("rascunho", 1));
+        a.tecla(ctrl_c, Instant::now());
+        assert_eq!(a.entrada, "");
     }
 
     #[test]

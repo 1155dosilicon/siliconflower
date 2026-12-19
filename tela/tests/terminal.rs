@@ -362,9 +362,17 @@ TARGETS) [ -f {p}/imagem ] && echo image/png || echo UTF8_STRING;;\nimage/png) c
         t.espera(|_| std::fs::read_to_string(pasta.join(area)).is_ok_and(|s| s == esperado), area);
     }
 
-    // botão direito cola na caixa, e o Ctrl+V também
+    // a marca some ao copiar
+    t.espera(|t| !t.celulas().iter().any(|c| c.starts_with(&format!("{},", a - 1)) && c.ends_with("true")), "desmarcar");
+
+    // o botão direito na conversa não cola; na caixa cola, e o Ctrl+V também
     evento(2, 10, 10, 'M');
     evento(2, 10, 10, 'm');
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!t.diz(&["capture-pane", "-p"]).contains("│ +  return Math.min"));
+    let caixa = t.diz(&["capture-pane", "-p"]).lines().position(|l| l.starts_with('╭')).unwrap() + 2;
+    evento(2, 10, caixa, 'M');
+    evento(2, 10, caixa, 'm');
     t.espera(|t| t.diz(&["capture-pane", "-p"]).contains("│ +  return Math.min"), "colar");
     t.tecla("C-c");
     std::fs::write(pasta.join("clipboard"), "cola ação").unwrap();
