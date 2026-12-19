@@ -6,6 +6,9 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **"Execução: livre" ou "restrita" no rodapé e no `/painel`**: "Permissões: desligadas" parecia dizer que nada era permitido (`tela/src/tela.rs`, `tela/src/painel.rs`).
+
 ### Corrigido
 - **`upgrade` pelo código-fonte**: a mensagem mandava instalar sem compilar, o que reinstalava a versão velha (`src/update.ts`).
 - **Mouse na tela nova**: a marca some ao copiar, e o botão direito só cola dentro da caixa de mensagem; fora dela, apenas desmarca (`tela/src/app.rs`).

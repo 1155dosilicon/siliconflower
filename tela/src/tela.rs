@@ -304,9 +304,9 @@ fn rodape(b: &mut Buffer, app: &App, y: u16) {
     if let Some(a) = &m.agent {
         campos.insert(1, ("Agente", a));
     }
-    if m.bypass {
-        campos.insert(0, ("Permissões", "desligadas"));
-    }
+    // livre = nada é perguntado antes de rodar; restrita = ações de risco pedem aprovação.
+    // ("Permissões: desligadas" soava como nada permitido, quando é o contrário.)
+    campos.insert(campos.len() - 1, ("Execução", if m.bypass { "livre" } else { "restrita" }));
     for (nome, valor) in campos {
         let w = (nome.width() + valor.width() + 2) as u16;
         let ini = if x == 0 { 0 } else { x + 2 };

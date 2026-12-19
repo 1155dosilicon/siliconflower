@@ -85,7 +85,14 @@ pub fn linhas(p: &Painel, motor: Option<&Estado>, comandos: &[Comando], largura:
         ligado.push(("/reasoning", m.reasoning.clone()));
         ligado.push(("/mode", m.mode.clone()));
         ligado.push(("/agent", m.agent.clone().unwrap_or("nenhum".into())));
-        ligado.push(("/permissions", if m.bypass { "desligadas: nada é perguntado".into() } else { "ligadas".into() }));
+        ligado.push((
+            "/permissions",
+            if m.bypass {
+                "execução livre: o agente não pergunta nada".into()
+            } else {
+                "execução restrita: ações de risco pedem aprovação".into()
+            },
+        ));
     }
     ligado.push(("/mcp", format!("{} de {} servidores, {} ferramentas ao todo", p.mcp_active, p.mcp_total, p.tools)));
     ligado.push(("/skills", format!("{} carregadas", p.skills)));

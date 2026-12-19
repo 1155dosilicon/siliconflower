@@ -15,7 +15,7 @@ pub const ERRO: Color = Color::Rgb(255, 107, 128);
 pub const CODIGO: Color = Color::Rgb(177, 185, 249);
 /// Perguntas e permissões.
 pub const PERGUNTA: Color = CODIGO;
-/// Borda da caixa no modo plano, e com as permissões desligadas.
+/// Borda da caixa no modo plano, e com a execução livre.
 pub const PLANO: Color = Color::Rgb(72, 150, 140);
 pub const LIBERADO: Color = Color::Rgb(175, 135, 255);
 /// Texto sobre os fundos do diff, que são escuros em qualquer tema.
