@@ -238,8 +238,9 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
         "/help": "executa um prompt MCP",
         "/mode plano": "Modo: plano",
         "/mode programação": "Modo: programação",
-        "/model": "Modelo atual: fake-model",
-        "/reasoning": "Raciocínio atual",
+        "/model": "Modelo: setas escolhem",
+        "/mode": "Modo: setas escolhem",
+        "/reasoning": "Raciocínio: setas escolhem",
         "/agent": "Nenhum agente",
         "/permissions": "Regras de permissão efetivas",
         "/hooks": "Hooks efetivos",
@@ -285,6 +286,9 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       await s.sees("Modo: plano");
       const before = /Raciocínio: \S+/.exec(s.text())![0];
       s.tmux("send-keys", "C-t");
+      await s.sees("Raciocínio: setas escolhem");
+      s.tmux("send-keys", "Down");
+      s.tmux("send-keys", "Enter");
       for (let i = 0; i < 200 && s.text().includes(before); i++) await Bun.sleep(25);
       const after = /Raciocínio: \S+/.exec(s.text())![0];
       expect(after).not.toBe(before);
@@ -339,7 +343,10 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       expect(s.text()).not.toContain("guardei");
       s.type("/conversations");
       await s.sees("1. lembre do abacaxi");
-      s.type("/resume 1");
+      s.type("/resume");
+      await s.sees("Conversas: setas escolhem");
+      await s.sees(/› lembre do abacaxi +\d\d\//);
+      s.tmux("send-keys", "Enter");
       await s.sees("Conversa reaberta");
       await s.sees("● guardei o abacaxi");
     }), 40_000);

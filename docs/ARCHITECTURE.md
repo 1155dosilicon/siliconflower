@@ -61,7 +61,7 @@ O histórico só é compactado (`compressHistory`) quando passa do orçamento de
 É a tela padrão do binário, e outro processo.
 
 - **Abertura**: o `build.ts` a compila com a libc dentro e a embute no binário. `siliconflower` (`src/screen.ts`) a grava em `~/.siliconflower/bin/siliconflower-tela-<hash>`, conferindo o conteúdo a cada abertura, testa se ela roda neste processador (`checkScreen`) e usa `execve`: o processo vira a tela, e sinais, `Ctrl+Z` e terminal chegam direto nela. Se algo falhar antes disso, abre a tela anterior com um aviso.
-- **Ligação com o motor**: ela abre `siliconflower bridge` (`src/bridge.ts`), que serve uma `AgentSession` por JSON, uma mensagem por linha: comandos no stdin (`send`, `steer`, `cancel`, `answer`, `command`, `cycle`) e eventos no stdout.
+- **Ligação com o motor**: ela abre `siliconflower bridge` (`src/bridge.ts`), que serve uma `AgentSession` por JSON, uma mensagem por linha: comandos no stdin (`send`, `steer`, `cancel`, `answer`, `command`, `cycle`, `set`, `list_conversations`) e eventos no stdout.
 - **Comandos**: os `/` rodam no motor, e a tela só mostra o que eles escrevem. `/ajuda`, `/copiar`, `/detalhes`, `/painel`, `/clear` e `/sair` são da tela. No meio de uma resposta só rodam os de consulta (`worksDuringTurn`).
 - **Quedas**: um processo pequeno fica entre os dois (`tela/src/motor.rs`, `cuidar`). Se o motor for morto, encerra os comandos que sobraram; se a tela for morta, dá 8 s para o motor salvar e sair. O motor religado recebe `--restore` com modelo, raciocínio, modo, agente e permissões que valiam: sem isso, o modo `plano` se perderia.
 - **Perguntas**: só aceitam resposta com o número delas, e a tela só deixa responder depois de mostrá-las e de 500 ms sem teclas.

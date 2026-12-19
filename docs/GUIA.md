@@ -83,13 +83,13 @@ Valem nas duas telas.
 | Enviar / quebrar linha | `Enter` / `Alt+Enter` (na tela nova, também `Ctrl+J` ou `\` no fim da linha e `Enter`) |
 | Ajustar o rumo durante a resposta | digite e tecle `Enter` (entra no próximo passo do turno) |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
-| Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode [prog\|sistema\|plano]` |
+| Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab`, `/mode` (abre a lista; na tela antiga, passa ao próximo) ou `/mode <prog\|sistema\|plano>` |
 | Desfazer o último turno / ver o diff acumulado | `/undo` / `/diff` |
-| Alternar raciocínio | `Ctrl+T` ou `/reasoning [nível]` |
+| Escolher o raciocínio | `Ctrl+T` ou `/reasoning` (abre a lista de níveis do modelo: setas, `Enter`, `Esc`; na tela antiga, passa ao próximo) / `/reasoning <nível>` (troca direto) |
 | Autocompletar arquivo ou comando | digite `@` ou `/` no prompt e use `Tab` (aceita a sugestão), `↑`/`↓` (escolhe na lista) ou `Esc` (fecha); a lista de `@arquivo` respeita o `.gitignore` |
-| Trocar o modelo / o agente | `/model [id]` (sem argumento, mostra o atual, os perfis e os testados) / `/agent [nome\|off]` |
+| Trocar o modelo / o agente | `/model` (abre a lista dos testados; na tela antiga, só mostra o atual, os perfis e os testados) ou `/model <id>` / `/agent [nome\|off]` |
 | Comandos próprios / custo | `/commands` (lista os comandos `/` customizados), `/<nome> [argumentos]` e `/cost` (tokens e custo em dinheiro do turno e da sessão) |
-| Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
+| Conversas salvas | `/resume` (abre a lista, da mais nova para a mais antiga; na tela antiga, use o número de `/conversations`) ou `/resume <n\|id>`, `/conversations`, `/new`, `/compact` |
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
 | Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos dos nove eventos, origem e quais podem bloquear) |
 | Tarefas em background | `/tasks` (lista comandos e subagentes com id, tipo, status, tempo e descrição), `/tasks <id>` (detalhe com cwd e últimas linhas de saída) e `/tasks stop <id\|all>` (encerra a árvore de processos) |
@@ -196,7 +196,7 @@ Exemplo completo do `config.json`:
   - Em DeepSeek e GLM, `medium` vira `high`.
 - **Cache**: cada passo reenvia o histórico inteiro com o raciocínio integral, e a compactação descarta turnos antigos inteiros em vez de encurtá-lo, para o cache da Alibaba continuar valendo.
 - **Perfis (`modelProfiles`)**: `main`, `subagent` e `compaction`; os dois últimos herdam `main`, que herda `model`. O resumo de compactação e os subagentes usam o modelo do perfil, então dá para usar um modelo barato para resumir/explorar sem trocar o principal.
-- **`/model`**: sem argumento mostra o modelo atual, os perfis resolvidos e os modelos testados; com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
+- **`/model`**: sem argumento abre a lista dos modelos testados, com o atual e os perfis marcados (durante uma resposta, e na tela antiga, só mostra essas informações); com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
 
 ### Permissões e hooks bloqueantes
 

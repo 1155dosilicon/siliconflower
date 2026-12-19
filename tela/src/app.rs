@@ -4,8 +4,8 @@ use crate::diff;
 use crate::ferramenta::Ferramenta;
 use crate::linha::{Linha, copiar, dobrar, recorte};
 use crate::markdown;
-use crate::menu::{self, Menu, Tipo};
-use crate::motor::{Atalho, Comando, Envia, Estado, Item, Recebe};
+use crate::menu::{self, Escolha, Menu, Tipo};
+use crate::motor::{Atalho, Comando, Envia, Estado, Item, Opcao, Recebe};
 use crate::painel::Painel;
 use crate::tema::{ERRO, MARCA, PERGUNTA, TEXTO, TEXTO_FRACO};
 use crate::texto::{largura, limpar, limpar_com_tab, quebrar, revelar};
@@ -278,6 +278,8 @@ pub struct App {
     pub menu: Option<Menu>,
     /// Entrada em que o menu foi fechado com Esc: não reabre até ela mudar.
     menu_fechado: Option<(String, usize)>,
+    /// O `/resume` pediu a lista, e nenhuma tecla veio depois.
+    quer_conversas: bool,
     arquivos: Vec<String>,
     arquivos_em: Option<Instant>,
     enviados: Vec<String>,
@@ -394,7 +396,10 @@ impl App {
 
     pub fn arquivos(&mut self, a: Vec<String>) {
         self.arquivos = a;
-        self.atualizar_menu();
+        // a lista chega sozinha: não fecha uma escolha aberta
+        if !self.escolhendo() {
+            self.atualizar_menu();
+        }
     }
 
     fn inserir(&mut self, s: &str) {
@@ -429,6 +434,11 @@ impl App {
     pub fn todos_os_comandos(&self) -> Vec<Comando> {
         let da_tela = DA_TELA.iter().map(|(n, d)| Comando { name: n.to_string(), hint: d.to_string(), ..Default::default() });
         self.comandos.iter().cloned().chain(da_tela).collect()
+    }
+
+    /// O menu aberto é de escolher um valor, não de completar a entrada.
+    fn escolhendo(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| matches!(m.tipo, Tipo::Escolha(_)))
     }
 
     fn fechar_menu(&mut self) {
@@ -529,6 +539,7 @@ impl App {
     }
 
     pub fn tecla(&mut self, k: KeyEvent, agora: Instant) {
+        self.quer_conversas = false;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         if ctrl && k.code == KeyCode::Char('c') {
@@ -541,7 +552,7 @@ impl App {
         (self.selecao, self.copiou) = (None, None);
         self.aviso = None;
         let (antes, cursor) = (self.entrada.len(), self.cursor);
-        let mut lembrou = false;
+        let (mut lembrou, escolhia) = (false, self.escolhendo());
         match k.code {
             KeyCode::Char('v') if ctrl => self.pedidos.push(Pedido::Colar(Area::Copia)),
             KeyCode::Char('d') if ctrl && self.entrada.is_empty() => self.sair = true,
@@ -575,11 +586,12 @@ impl App {
                 }
                 lembrou = true;
             }
+            KeyCode::Tab if self.escolhendo() => self.escolher(agora),
             KeyCode::Tab => {
                 self.aceitar();
             }
-            KeyCode::BackTab => self.alternar("mode", agora),
-            KeyCode::Char('t') if ctrl => self.alternar("reasoning", agora),
+            KeyCode::BackTab => self.alternar_modo(agora),
+            KeyCode::Char('t') if ctrl => self.abrir_escolha(Escolha::Raciocinio, agora),
             KeyCode::Char('l') if ctrl => {
                 self.limpar_conversa();
             }
@@ -589,10 +601,14 @@ impl App {
                 self.cancelar();
                 self.pedir_cancelamento(); // insistir também vale
             }
+            KeyCode::Enter if self.escolhendo() => self.escolher(agora),
             KeyCode::Enter => self.enter(!k.modifiers.is_empty(), agora),
             KeyCode::PageUp => self.rolar(self.pagina(), false),
             KeyCode::PageDown => self.rolar(self.pagina(), true),
             _ => {}
+        }
+        if !escolhia && self.escolhendo() {
+            return; // o `/reasoning` esvaziou a caixa e abriu a lista: refazer o menu a fecharia
         }
         if !lembrou && self.entrada.len() != antes {
             self.editou();
@@ -946,6 +962,11 @@ impl App {
                 }
                 return;
             }
+            ("/reasoning", "") => return self.abrir_escolha(Escolha::Raciocinio, agora),
+            ("/resume", "") => return self.abrir_escolha(Escolha::Conversa, agora),
+            ("/mode", "") => return self.abrir_escolha(Escolha::Modo, agora),
+            // durante uma resposta não dá para trocar, mas o motor ainda diz qual é
+            ("/model", "") if self.turno.is_none() => return self.abrir_escolha(Escolha::Modelo, agora),
             _ if do_motor || minusculo.starts_with("/mcp:") => return self.ao_comando(texto, agora),
             ("/longa", _) => (resposta_longa(), 12),
             ("/exemplo", n) => match n.parse::<usize>().ok().and_then(|n| EXEMPLOS.get(n.wrapping_sub(1))) {
@@ -988,12 +1009,86 @@ impl App {
         pode
     }
 
-    fn alternar(&mut self, what: &'static str, agora: Instant) {
+    fn alternar_modo(&mut self, agora: Instant) {
         if self.turno.is_some() {
-            let o_que = if what == "mode" { "o modo" } else { "o raciocínio" };
-            return self.avisar(format!("Espere a resposta acabar para trocar {o_que}"), agora);
+            return self.avisar("Espere a resposta acabar para trocar o modo", agora);
         }
-        self.pedir(Envia::Cycle { what });
+        if self.escolhendo() {
+            self.menu = None; // o "atual" da lista deixaria de valer
+        }
+        self.pedir(Envia::Cycle { what: "mode" });
+    }
+
+    /// Abre a lista de valores; se já é ela que está aberta, desce um.
+    fn abrir_escolha(&mut self, qual: Escolha, agora: Instant) {
+        if let Some(m) = self.menu.as_mut().filter(|m| m.tipo == Tipo::Escolha(qual)) {
+            return m.mover(true);
+        }
+        if self.recusar_troca(qual, agora) {
+            return;
+        }
+        let aviso = match &self.motor {
+            Some(_) if qual == Escolha::Conversa => {
+                self.quer_conversas = true;
+                return self.pedir(Envia::ListConversations);
+            }
+            Some(e) => match qual.opcoes(e) {
+                (opcoes, vale) if opcoes.len() > 1 => {
+                    self.menu = Some(menu::escolher(qual, opcoes, vale));
+                    return;
+                }
+                _ => format!("Este modelo não deixa trocar {}", qual.nome()),
+            },
+            None => format!("Espere o motor ligar para trocar {}", qual.nome()),
+        };
+        self.avisar(aviso, agora);
+    }
+
+    /// Com uma resposta ou uma pergunta em andamento não se troca nada: avisa.
+    fn recusar_troca(&mut self, qual: Escolha, agora: Instant) -> bool {
+        let antes = match () {
+            _ if self.turno.is_some() => "Espere a resposta acabar para",
+            _ if self.pergunta.is_some() => "Responda à pergunta antes de",
+            _ => return false,
+        };
+        self.avisar(format!("{antes} trocar {}", qual.nome()), agora);
+        true
+    }
+
+    /// As conversas que o `/resume` pediu. Quem já voltou a digitar não quer mais a lista.
+    fn chegaram_conversas(&mut self, opcoes: Vec<Opcao>, agora: Instant) {
+        if !std::mem::take(&mut self.quer_conversas) || self.recusar_troca(Escolha::Conversa, agora) {
+            return;
+        }
+        let vale = self.motor.as_ref().and_then(|e| e.conversation.as_deref()).unwrap_or("");
+        if opcoes.iter().any(|o| o.value != vale) {
+            self.menu = Some(menu::escolher(Escolha::Conversa, &opcoes, vale));
+        } else {
+            let outra = if opcoes.is_empty() { "" } else { "outra " };
+            self.avisar(format!("Nenhuma {outra}conversa salva neste projeto"), agora);
+        }
+    }
+
+    /// Confirma o valor marcado na lista.
+    fn escolher(&mut self, agora: Instant) {
+        let Some(mut m) = self.menu.take() else { return };
+        let Tipo::Escolha(qual) = m.tipo else { return };
+        // uma tarefa que terminou pode ter começado uma resposta com a lista aberta
+        if self.turno.is_some() {
+            self.recusar_troca(qual, agora);
+            return;
+        }
+        let value = std::mem::take(&mut m.itens[m.atual].valor);
+        if self.motor.as_ref().is_none_or(|e| qual.opcoes(e).1 == value) {
+            return;
+        }
+        let what = match qual {
+            Escolha::Raciocinio => "reasoning",
+            Escolha::Modelo => "model",
+            Escolha::Modo => "mode",
+            Escolha::Conversa => return self.mandar(format!("/resume {value}"), agora),
+        };
+        self.pedir(Envia::Set { what, value });
     }
 
     fn comando_copiar(&mut self, o: &str, agora: Instant) {
@@ -1175,6 +1270,7 @@ impl App {
                     }
                 }
             }
+            Recebe::Conversations { items } => self.chegaram_conversas(items, agora),
             Recebe::CommandOutput { id, text, diff } => {
                 if !text.trim().is_empty() || diff.is_some() {
                     self.por(Mensagem { comando: Some(id), diff: diff.map(|d| limpar_com_tab(&d)), ..Mensagem::nova(Autor::Saida, text) });
@@ -1364,7 +1460,8 @@ Escrever
 
 Comandos
   / mostra todos, e /help explica cada um. /painel abre a janelinha; Esc fecha.
-  Shift+Tab troca o modo. Ctrl+T troca o raciocínio. Ctrl+L limpa a tela.
+  Shift+Tab troca o modo. Ctrl+T escolhe o raciocínio. Ctrl+L limpa a tela.
+  /model, /mode, /reasoning e /resume (as conversas salvas) abrem a lista para escolher.
 
 Rolar
   Rodinha, PgUp e PgDn, ou arraste a barrinha da direita.
@@ -1905,11 +2002,168 @@ mod tests {
     }
 
     #[test]
-    fn trocar_modo_e_raciocinio() {
+    fn escolher_o_raciocinio() {
+        let estado = |niveis: &str| {
+            format!(
+                r#"{{"type":"state","ready":true,"model":"m","reasoning":"med","level":"medium","choices":{{"reasoning":[{niveis}],"model":[],"mode":[]}},
+                "mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":null}}"#
+            )
+        };
+        let tres = r#"{"value":"none","label":"off"},{"value":"medium","label":"med"},{"value":"max","label":"max"}"#;
+        let max = || Envia::Set { what: "reasoning", value: "max".into() };
+        let mut a = App::default();
+        ctrl(&mut a, 't');
+        assert!(a.menu.is_none() && a.aviso().unwrap().contains("motor ligar"));
+        chega(&mut a, &estado(r#"{"value":"none","label":"off"}"#));
+        ctrl(&mut a, 't');
+        assert!(a.menu.is_none() && a.aviso().unwrap().contains("não deixa"));
+        chega(&mut a, &estado(tres));
+
+        // abre no atual, e o que estava escrito fica
+        a.colar("rascunho\\");
+        ctrl(&mut a, 't');
+        let m = a.menu.as_ref().unwrap();
+        assert_eq!((m.atual, &*m.itens[1].rotulo, &*m.itens[1].dica, &*m.itens[0].dica), (1, "med", "atual", ""));
+        a.arquivos(vec!["x".into()]);
+        tecla(&mut a, KeyCode::Down);
+        tecla(&mut a, KeyCode::Enter);
+        assert_eq!(pedidos(&mut a), [max()]);
+        assert!(a.menu.is_none() && a.entrada == "rascunho\\" && a.conversa.is_empty());
+
+        // Esc sai sem trocar; confirmar o que já vale também não pede nada
+        for fim in [KeyCode::Esc, KeyCode::Enter] {
+            ctrl(&mut a, 't');
+            tecla(&mut a, fim);
+            assert!(a.menu.is_none() && pedidos(&mut a).is_empty() && a.entrada == "rascunho\\");
+        }
+        // escrever fecha a lista
+        ctrl(&mut a, 't');
+        tecla(&mut a, KeyCode::Char('x'));
+        assert!(a.menu.is_none() && a.entrada == "rascunho\\x");
+
+        // pelo comando, a mesma lista; com o nível, vai direto
+        tecla(&mut a, KeyCode::Esc);
+        (a.entrada, a.cursor) = (String::new(), 0);
+        "/reasoning".chars().for_each(|c| tecla(&mut a, KeyCode::Char(c)));
+        tecla(&mut a, KeyCode::Enter);
+        assert!(a.entrada.is_empty() && a.escolhendo());
+        ctrl(&mut a, 't'); // aberta, desce um
+        tecla(&mut a, KeyCode::Tab);
+        assert_eq!(pedidos(&mut a), [max()]);
+        a.mandar("/reasoning max".into(), Instant::now());
+        assert!(matches!(&pedidos(&mut a)[..], [Envia::Command { .. }]));
+
+        // uma resposta começou sozinha com a lista aberta
+        ctrl(&mut a, 't');
+        chega(&mut a, r#"{"type":"turn_start"}"#);
+        tecla(&mut a, KeyCode::Down);
+        tecla(&mut a, KeyCode::Enter);
+        assert!(a.menu.is_none() && pedidos(&mut a).is_empty() && a.aviso().unwrap().contains("o raciocínio"));
+        ctrl(&mut a, 't');
+        assert!(a.menu.is_none());
+    }
+
+    #[test]
+    fn escolher_o_modelo_e_o_modo() {
+        let mut a = App::default();
+        chega(
+            &mut a,
+            r#"{"type":"state","ready":true,"model":"m","reasoning":"high","level":"high","choices":{
+                "reasoning":[{"value":"none","label":"off"},{"value":"high","label":"high"}],
+                "model":[{"value":"m","label":"m"},{"value":"n","label":"n","hint":"perfil: subagentes"}],
+                "mode":[{"value":"sistema","label":"sistema"},{"value":"plano","label":"plano","hint":"somente leitura"}]},
+                "mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":null}"#,
+        );
+        let dicas = |a: &App| a.menu.as_ref().unwrap().itens.iter().map(|i| i.dica.clone()).collect::<Vec<_>>();
+        let escreve = |a: &mut App, t: &str| {
+            t.chars().for_each(|c| tecla(a, KeyCode::Char(c)));
+            tecla(a, KeyCode::Enter);
+        };
+        escreve(&mut a, "/model");
+        assert_eq!(dicas(&a), ["atual", "perfil: subagentes"]);
+        tecla(&mut a, KeyCode::Down);
+        tecla(&mut a, KeyCode::Enter);
+        assert_eq!(pedidos(&mut a), [Envia::Set { what: "model", value: "n".into() }]);
+        escreve(&mut a, "/mode");
+        assert_eq!((a.menu.as_ref().unwrap().atual, dicas(&a)), (1, vec!["".into(), "atual · somente leitura".into()]));
+        tecla(&mut a, KeyCode::Up);
+        tecla(&mut a, KeyCode::Enter);
+        assert_eq!(pedidos(&mut a), [Envia::Set { what: "mode", value: "sistema".into() }]);
+
+        // com outra lista aberta: Ctrl+T passa para a do raciocínio, e Shift+Tab fecha e alterna
+        escreve(&mut a, "/mode");
+        ctrl(&mut a, 't');
+        assert_eq!(a.menu.as_ref().unwrap().tipo, Tipo::Escolha(Escolha::Raciocinio));
+        tecla(&mut a, KeyCode::BackTab);
+        assert!(a.menu.is_none());
+        assert_eq!(pedidos(&mut a), [Envia::Cycle { what: "mode" }]);
+
+        // durante uma resposta, /model só mostra qual é, e /mode espera
+        chega(&mut a, r#"{"type":"turn_start"}"#);
+        escreve(&mut a, "/model");
+        assert!(a.menu.is_none() && matches!(&pedidos(&mut a)[..], [Envia::Command { .. }]));
+        escreve(&mut a, "/mode");
+        assert!(a.menu.is_none() && pedidos(&mut a).is_empty() && a.aviso().unwrap().contains("o modo"));
+    }
+
+    #[test]
+    fn escolher_a_conversa() {
+        let estado = |c: &str| {
+            format!(
+                r#"{{"type":"state","ready":true,"model":"m","reasoning":"","mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":{c}}}"#
+            )
+        };
+        const SALVAS: &str = r#"{"type":"conversations","items":[{"value":"b2","label":"igual","hint":"hoje"},{"value":"a1","label":"igual\n\u202e","hint":"ontem"}]}"#;
+        let mut a = App::default();
+        chega(&mut a, &estado(r#""b2""#));
+        chega(&mut a, SALVAS); // sem pedir, não abre
+        assert!(a.menu.is_none());
+
+        // dois títulos iguais: vai a que foi marcada
+        em(&mut a, Instant::now(), "/resume\n");
+        assert_eq!(pedidos(&mut a), [Envia::ListConversations]);
+        chega(&mut a, SALVAS);
+        let m = a.menu.as_ref().unwrap();
+        assert_eq!((m.atual, &*m.itens[0].dica, &*m.itens[1].dica), (0, "atual · hoje", "ontem"));
+        assert!(!m.itens[1].rotulo.contains(['\n', '\u{202e}']));
+        tecla(&mut a, KeyCode::Down);
+        tecla(&mut a, KeyCode::Enter);
+        assert!(matches!(&pedidos(&mut a)[..], [Envia::Command { text, .. }] if text == "/resume a1"));
+
+        // a atual não se reabre, e quem voltou a digitar não quer mais a lista
+        a.mandar("/resume".into(), Instant::now());
+        chega(&mut a, SALVAS);
+        tecla(&mut a, KeyCode::Enter);
+        assert_eq!(pedidos(&mut a), [Envia::ListConversations]);
+        a.mandar("/resume".into(), Instant::now());
+        tecla(&mut a, KeyCode::Char('x'));
+        chega(&mut a, SALVAS);
+        assert!(a.menu.is_none() && a.entrada == "x");
+
+        // sem outra para abrir, diz
+        for (itens, diz) in [("", "Nenhuma conversa"), (r#"{"value":"b2","label":"x"}"#, "Nenhuma outra")] {
+            a.mandar("/resume".into(), Instant::now());
+            chega(&mut a, &format!(r#"{{"type":"conversations","items":[{itens}]}}"#));
+            assert!(a.menu.is_none() && a.aviso().unwrap().contains(diz));
+        }
+        // uma só, mas não é a atual
+        chega(&mut a, &estado("null"));
+        a.mandar("/resume".into(), Instant::now());
+        chega(&mut a, r#"{"type":"conversations","items":[{"value":"b2","label":"x"}]}"#);
+        assert!(a.menu.is_some());
+        tecla(&mut a, KeyCode::Esc);
+
+        pedidos(&mut a);
+        chega(&mut a, r#"{"type":"turn_start"}"#);
+        a.mandar("/resume".into(), Instant::now());
+        assert!(pedidos(&mut a).is_empty() && a.aviso().unwrap().contains("trocar a conversa"));
+    }
+
+    #[test]
+    fn trocar_modo() {
         let mut a = App::default();
         tecla(&mut a, KeyCode::BackTab);
-        ctrl(&mut a, 't');
-        assert_eq!(pedidos(&mut a), [Envia::Cycle { what: "mode" }, Envia::Cycle { what: "reasoning" }]);
+        assert_eq!(pedidos(&mut a), [Envia::Cycle { what: "mode" }]);
         a.mandar("oi".into(), Instant::now());
         pedidos(&mut a);
         tecla(&mut a, KeyCode::BackTab);

@@ -1,14 +1,18 @@
 //! Menus de `/comando` e `@arquivo` acima da caixa de digitação. A ordem das
 //! sugestões é a mesma da tela antiga (`src/services/completion.ts`).
-use crate::motor::{Argumento, Comando};
+use crate::motor::{Argumento, Comando, Estado, Opcao};
+use crate::texto::revelar;
 use std::ops::Range;
 use std::path::Path;
 
 pub const A_VISTA: usize = 8;
 const MAX_ARQUIVOS: usize = 20_000;
 
+#[derive(Default)]
 pub struct Item {
     pub rotulo: String,
+    /// O que se manda ao motor, numa lista de escolher.
+    pub valor: String,
     pub dica: String,
     /// Letras digitadas, dentro do rótulo.
     pub acha: Range<usize>,
@@ -20,6 +24,8 @@ pub enum Tipo {
     Arquivo,
     /// De um prompt de MCP: `nome=`.
     Argumento,
+    /// De um valor: não mexe no que está escrito na caixa.
+    Escolha(Escolha),
 }
 
 pub struct Menu {
@@ -66,13 +72,14 @@ pub fn abrir(texto: &str, cursor: usize, comandos: &[Comando], arquivos: &[Strin
         // começa igual primeiro; depois, quem tem as letras no meio
         let mut achados: Vec<_> = comandos.iter().filter_map(|c| Some((achar(&c.name, q, 1)?, c))).collect();
         achados.sort_by_key(|(r, c)| (r.start > 1, r.end - r.start + 1 < c.name.len()));
-        let item = |(acha, c): (_, &Comando)| Item { rotulo: c.name.clone(), dica: c.hint.clone(), acha };
+        let item = |(acha, c): (_, &Comando)| Item { rotulo: c.name.clone(), dica: c.hint.clone(), acha, ..Default::default() };
         (Tipo::Comando, achados.into_iter().map(item).collect::<Vec<_>>())
     } else if antes.starts_with("/mcp:") && ini > 0 {
         let nome = antes.split([' ', '\n']).next()?;
         let c = comandos.iter().find(|c| c.name == nome)?;
         let comeca = |a: &&Argumento| !palavra.contains('=') && a.name.to_lowercase().starts_with(&palavra.to_lowercase());
-        let item = |a: &Argumento| Item { rotulo: format!("{}=", a.name), dica: a.hint.clone(), acha: 0..palavra.len() };
+        let item =
+            |a: &Argumento| Item { rotulo: format!("{}=", a.name), dica: a.hint.clone(), acha: 0..palavra.len(), ..Default::default() };
         (Tipo::Argumento, c.args.iter().filter(comeca).map(item).collect())
     } else {
         let q = palavra.strip_prefix('@')?;
@@ -80,9 +87,61 @@ pub fn abrir(texto: &str, cursor: usize, comandos: &[Comando], arquivos: &[Strin
         let mut achados: Vec<_> = arquivos.iter().filter_map(|a| Some((nota(a, q)?, a))).collect();
         achados.sort_by(|((na, _), a), ((nb, _), b)| na.cmp(nb).then(a.len().cmp(&b.len())).then(a.cmp(b)));
         achados.truncate(50);
-        (Tipo::Arquivo, achados.into_iter().map(|((_, acha), a)| Item { rotulo: a.clone(), dica: String::new(), acha }).collect())
+        (Tipo::Arquivo, achados.into_iter().map(|((_, acha), a)| Item { rotulo: a.clone(), acha, ..Default::default() }).collect())
     };
     (!itens.is_empty()).then_some(Menu { tipo, troca: ini..cursor, itens, atual: 0 })
+}
+
+/// O que se escolhe numa lista.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Escolha {
+    Raciocinio,
+    Modelo,
+    Modo,
+    Conversa,
+}
+
+impl Escolha {
+    pub fn titulo(self) -> &'static str {
+        match self {
+            Escolha::Raciocinio => "Raciocínio",
+            Escolha::Modelo => "Modelo",
+            Escolha::Modo => "Modo",
+            Escolha::Conversa => "Conversas",
+        }
+    }
+
+    /// No meio de uma frase.
+    pub fn nome(self) -> &'static str {
+        match self {
+            Escolha::Raciocinio => "o raciocínio",
+            Escolha::Modelo => "o modelo",
+            Escolha::Modo => "o modo",
+            Escolha::Conversa => "a conversa",
+        }
+    }
+
+    /// As opções que vêm com o estado, e a que está valendo. As conversas só vêm quando pedidas.
+    pub fn opcoes(self, e: &Estado) -> (&[Opcao], &str) {
+        match self {
+            Escolha::Raciocinio => (&e.choices.reasoning, &e.level),
+            Escolha::Modelo => (&e.choices.model, &e.model),
+            Escolha::Modo => (&e.choices.mode, &e.mode),
+            Escolha::Conversa => (&[], e.conversation.as_deref().unwrap_or("")),
+        }
+    }
+}
+
+/// A lista, já no valor atual.
+pub fn escolher(qual: Escolha, opcoes: &[Opcao], vale: &str) -> Menu {
+    let item = |o: &Opcao| {
+        let atual = if o.value == vale { "atual" } else { "" };
+        let dica = [atual, &o.hint].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        // o título de uma conversa é texto de quem escreveu
+        Item { rotulo: revelar(&o.label).replace('\n', " "), valor: o.value.clone(), dica, acha: 0..0 }
+    };
+    let atual = opcoes.iter().position(|o| o.value == vale).unwrap_or(0);
+    Menu { tipo: Tipo::Escolha(qual), troca: 0..0, itens: opcoes.iter().map(item).collect(), atual }
 }
 
 /// Quanto menor, melhor: caminho igual, começo do caminho, começo do nome, meio.
@@ -200,7 +259,7 @@ mod tests {
     #[test]
     fn o_item_atual_fica_a_vista() {
         let mut m = Menu { tipo: Tipo::Comando, troca: 0..0, itens: Vec::new(), atual: 0 };
-        m.itens.extend((0..20).map(|_| Item { rotulo: String::new(), dica: String::new(), acha: 0..0 }));
+        m.itens.extend((0..20).map(|_| Item::default()));
         m.mover(false);
         assert_eq!((m.atual, m.topo()), (19, 12));
         m.mover(true);

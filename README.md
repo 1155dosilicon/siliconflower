@@ -82,13 +82,13 @@ bun start                # roda sem compilar, com a tela anterior
 | Ver as teclas / o painel | `/ajuda` / `/painel` (plano, tarefas e o que está ligado) |
 | Ajustar o rumo durante a resposta | digite e tecle `Enter` |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
-| Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode` |
-| Alternar raciocínio | `Ctrl+T` ou `/reasoning` |
+| Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab` ou `/mode` (abre a lista) |
+| Escolher o raciocínio | `Ctrl+T` ou `/reasoning` (abre a lista de níveis do modelo) |
 | Autocompletar arquivo ou comando | digite `@` ou `/` e use `Tab` (aceita) / `↑` `↓` (escolhe) / `Esc` (fecha) |
-| Trocar o modelo / o agente | `/model [id]` / `/agent [nome\|off]` |
+| Trocar o modelo / o agente | `/model` (abre a lista) ou `/model <id>` / `/agent [nome\|off]` |
 | Comandos próprios / custo | `/commands`, `/<nome> [argumentos]` / `/cost` |
 | Desfazer o último turno / ver o diff | `/undo` / `/diff` |
-| Conversas salvas | `/conversations`, `/resume <n\|id>`, `/new`, `/compact` |
+| Conversas salvas | `/resume` (abre a lista) ou `/resume <n\|id>`, `/conversations`, `/new`, `/compact` |
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
 | Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` |
 | Tarefas em background | `/tasks` (lista comandos e subagentes), `/tasks <id>` (detalhe e últimas linhas) e `/tasks stop <id\|all>` |

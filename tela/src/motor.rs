@@ -30,6 +30,8 @@ pub enum Envia {
     Answer { id: u64, text: String },
     Command { id: u64, text: String, files: Vec<PathBuf>, columns: u16 },
     Cycle { what: &'static str },
+    Set { what: &'static str, value: String },
+    ListConversations,
 }
 
 /// Um comando que o motor (ou a tela) oferece.
@@ -74,6 +76,23 @@ pub enum Item {
     },
 }
 
+/// Um valor das listas de escolher.
+#[derive(Deserialize, Debug, Clone)]
+pub struct Opcao {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Opcoes {
+    /// Os níveis que o modelo aceita.
+    pub reasoning: Vec<Opcao>,
+    pub model: Vec<Opcao>,
+    pub mode: Vec<Opcao>,
+}
+
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Estado {
     pub ready: bool,
@@ -82,6 +101,8 @@ pub struct Estado {
     /// Como o `/reasoning` aceita; `reasoning` é como se mostra.
     #[serde(default)]
     pub level: String,
+    #[serde(default)]
+    pub choices: Box<Opcoes>,
     pub mode: String,
     pub agent: Option<String>,
     pub bypass: bool,
@@ -157,6 +178,10 @@ pub enum Recebe {
     },
     Commands {
         items: Vec<Comando>,
+    },
+    /// As salvas, da mais nova para a mais antiga.
+    Conversations {
+        items: Vec<Opcao>,
     },
     CommandOutput {
         id: u64,
@@ -406,6 +431,8 @@ mod tests {
         let m = Envia::Send { text: "a\nção".into(), files: vec!["/x.png".into()] };
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"send","text":"a\nção","files":["/x.png"]}"#);
         assert_eq!(serde_json::to_string(&Envia::Cancel).unwrap(), r#"{"type":"cancel"}"#);
+        let m = Envia::Set { what: "reasoning", value: "max".into() };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"set","what":"reasoning","value":"max"}"#);
         let ler = |s: &str| serde_json::from_str::<Recebe>(s).unwrap();
         assert!(matches!(ler(r#"{"type":"question","id":3,"question":"?"}"#), Recebe::Question { id: 3, .. }));
         assert!(matches!(

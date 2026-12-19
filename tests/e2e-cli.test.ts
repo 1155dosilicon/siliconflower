@@ -194,7 +194,7 @@ describe("Fase 7 — CLI real em PTY", () => {
     await new Promise((resolve) => setTimeout(resolve, 400)); // file index refresh
 
     pty.send("/mod");
-    await pty.waitFor(/alterna o modo/, 10_000);
+    await pty.waitFor(/troca o modo/, 10_000);
     pty.send("\t");
     await pty.waitFor(/\/mode /, 10_000);
 
@@ -207,7 +207,7 @@ describe("Fase 7 — CLI real em PTY", () => {
 
     pty.send("\x03");
     pty.send("/mo");
-    await pty.waitFor(/alterna o modo/, 10_000);
+    await pty.waitFor(/troca o modo/, 10_000);
     pty.send("\x1b"); // Esc closes the suggestion popup
     pty.send("\x03"); // clears the line without leaving
     await exitPty(pty);

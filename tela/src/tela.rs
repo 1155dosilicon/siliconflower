@@ -3,7 +3,7 @@
 use crate::app::{App, Autor, Onde};
 use crate::linha::recorte;
 use crate::logo::logo;
-use crate::menu::{A_VISTA, Menu};
+use crate::menu::{A_VISTA, Menu, Tipo};
 use crate::painel;
 use crate::tema::*;
 use crate::texto::{largura as larg_de, quebrar};
@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Widget};
 use std::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Recuo do texto da conversa, onde fica o símbolo de quem falou.
@@ -226,19 +227,41 @@ fn menu(b: &mut Buffer, m: &Menu, y_caixa: u16) {
     let area = Rect::new(0, y_caixa - cabem as u16 - 2, b.area.width, cabem as u16 + 2);
     ratatui::widgets::Clear.render(area, b);
     let conta = format!(" {} de {} ", m.atual + 1, m.itens.len());
-    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDA)).title_bottom(conta).render(area, b);
+    let mut moldura = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDA)).title_bottom(conta);
+    if let Tipo::Escolha(qual) = m.tipo {
+        moldura = moldura.title_top(format!(" {}: setas escolhem, Enter confirma, Esc sai ", qual.titulo()));
+    }
+    moldura.render(area, b);
     let dentro = area.width as usize - 4;
-    let nomes = m.itens.iter().map(|i| i.rotulo.width()).max().unwrap_or(0).min(dentro);
+    let mut nomes = m.itens.iter().map(|i| i.rotulo.width()).max().unwrap_or(0).min(dentro);
+    let escolha = matches!(m.tipo, Tipo::Escolha(_));
+    if escolha {
+        // título comprido não empurra a data para fora
+        let dicas = m.itens.iter().map(|i| i.dica.width() + 2).max().unwrap_or(0);
+        nomes = nomes.min(dentro.saturating_sub(dicas).max(dentro / 2));
+    }
     for (i, item) in m.itens.iter().enumerate().skip(topo).take(cabem) {
         let y = area.y + 1 + (i - topo) as u16;
         let st = if i == m.atual { Style::new().fg(CODIGO).add_modifier(Modifier::BOLD) } else { Style::new().fg(TEXTO) };
         por(b, 1, y, if i == m.atual { "›" } else { " " }, st);
         // caminho que não cabe perde o começo: o nome do arquivo é o que importa
         let mut ini = 0;
+        if escolha && item.rotulo.width() > nomes {
+            let (mut fim, mut larg) = (0, 1);
+            for g in item.rotulo.graphemes(true) {
+                larg += g.width();
+                if larg > nomes {
+                    break;
+                }
+                fim += g.len();
+            }
+            por(b, 3, y, &format!("{}…", &item.rotulo[..fim]), st);
+            ini = item.rotulo.len();
+        }
         while item.rotulo[ini..].width() > dentro.saturating_sub(usize::from(ini > 0)) {
             ini += item.rotulo[ini..].chars().next().map_or(1, char::len_utf8);
         }
-        let mut x = if ini > 0 { por(b, 3, y, "…", st) } else { 3 };
+        let mut x = if ini > 0 && !escolha { por(b, 3, y, "…", st) } else { 3 };
         let acha = item.acha.start.max(ini)..item.acha.end.max(ini);
         let letras = st.fg(MARCA).add_modifier(Modifier::BOLD);
         for (r, st) in [(ini..acha.start, st), (acha.clone(), letras), (acha.end..item.rotulo.len(), st)] {
@@ -638,6 +661,47 @@ mod tests {
         let b = desenhar(&mut a, 80, 24, Instant::now());
         let t: String = b.content.iter().map(|c| c.symbol()).collect();
         assert!(t.contains("› /ajuda") && t.contains(" 1 de 5 "));
+    }
+
+    #[test]
+    fn a_lista_do_raciocinio_em_qualquer_tamanho() {
+        let mut a = App::default();
+        let niveis = ["off", "low", "med", "high", "max", "ultra"].map(|n| format!(r#"{{"value":"{n}","label":"{n}"}}"#)).join(",");
+        let e = format!(
+            r#"{{"type":"state","ready":true,"model":"m","reasoning":"high","level":"high","choices":{{"reasoning":[{niveis}],"model":[],"mode":[]}},"mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":null}}"#
+        );
+        a.do_motor(serde_json::from_str(&e).unwrap(), Instant::now());
+        a.mandar("/reasoning".into(), Instant::now());
+        for w in 1..90 {
+            for h in 1..40 {
+                desenhar(&mut a, w, h, Instant::now());
+            }
+        }
+        let t: String = desenhar(&mut a, 80, 24, Instant::now()).content.iter().map(|c| c.symbol()).collect();
+        for s in ["Raciocínio: setas escolhem", "  off ", "› high   atual", "  ultra ", " 4 de 6 "] {
+            assert!(t.contains(s), "{s}: {t}");
+        }
+    }
+
+    #[test]
+    fn titulo_comprido_nao_esconde_a_data() {
+        let mut a = App::default();
+        for j in [
+            r#"{"type":"state","ready":true,"model":"m","reasoning":"","mode":"plano","agent":null,"bypass":false,"tokens":"1","conversation":null}"#.to_string(),
+            format!(r#"{{"type":"conversations","items":[{{"value":"a","label":"começo {}","hint":"18/12/2026, 22:10"}},{{"value":"b","label":"curta"}}]}}"#, "🌸 ".repeat(60)),
+        ] {
+            a.mandar("/resume".into(), Instant::now());
+            a.do_motor(serde_json::from_str(&j).unwrap(), Instant::now());
+        }
+        for w in 1..90 {
+            for h in 1..40 {
+                desenhar(&mut a, w, h, Instant::now());
+            }
+        }
+        let t: String = desenhar(&mut a, 80, 24, Instant::now()).content.iter().map(|c| c.symbol()).collect();
+        for s in ["Conversas: setas", "› começo 🌸", "…", "18/12/2026, 22:10", "  curta "] {
+            assert!(t.contains(s), "{s}: {t}");
+        }
     }
 
     #[test]

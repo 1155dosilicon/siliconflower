@@ -29,9 +29,9 @@ export interface SlashCommandContext {
 /** Slash commands offered by the prompt autocomplete (`@arquivo` and `/comando`). */
 export const SLASH_COMMANDS: { name: string; hint: string }[] = [
   { name: "/help", hint: "lista os comandos" },
-  { name: "/mode", hint: "alterna o modo (prog|sistema|plano)" },
+  { name: "/mode", hint: "troca o modo (prog|sistema|plano)" },
   { name: "/model", hint: "mostra ou troca o modelo" },
-  { name: "/reasoning", hint: "alterna o nível de raciocínio" },
+  { name: "/reasoning", hint: "troca o nível de raciocínio" },
   { name: "/agent", hint: "lista ou troca o agente customizado" },
   { name: "/permissions", hint: "regras efetivas (allow|ask|deny|remove|reset|bypass)" },
   { name: "/hooks", hint: "hooks efetivos por evento e origem" },
@@ -257,7 +257,7 @@ export async function handleSlashCommand(raw: string, ctx: SlashCommandContext):
         s.bold(s.blue("Comandos disponíveis:")),
         ...helpRow(`${s.cyan("/mode")} [prog|sistema|plano]`, `alterna o modo (atalho: ${s.yellow("Shift+Tab")})`, ctx.columns),
         ...helpRow(`${s.cyan("/model")} [id]`, `mostra ou troca o modelo em tempo real`, ctx.columns),
-        ...helpRow(`${s.cyan("/reasoning")} [nível]`, `alterna o raciocínio (atalho: ${s.yellow("Ctrl+T")})`, ctx.columns),
+        ...helpRow(`${s.cyan("/reasoning")} [nível]`, `troca o raciocínio (atalho: ${s.yellow("Ctrl+T")})`, ctx.columns),
         ...helpRow(`${s.cyan("/agent")} [nome|off]`, `ativa um agente de ~/.siliconflower/agents ou .siliconflower/agents`, ctx.columns),
         ...helpRow(`${s.cyan("/commands")}`, `lista comandos / customizados (~/.siliconflower/commands e .siliconflower/commands)`, ctx.columns),
         ...helpRow(`${s.cyan("/cost")}`, `tokens e custo em dinheiro do turno e da sessão (preços no config.json)`, ctx.columns),

@@ -6,6 +6,10 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **`/resume` mostra as conversas salvas numa lista**, com a data e o número de mensagens; antes era preciso ver o número em `/conversations` e digitá-lo (`src/bridge.ts`, `tela/src/app.rs`).
+- **Raciocínio, modelo e modo numa lista**: `Ctrl+T` (ou `/reasoning`), `/model` e `/mode` mostram as opções, para escolher com as setas e `Enter`; antes era preciso passar por todas, ou escrever o nome do modelo (`tela/src/app.rs`, `tela/src/menu.rs`, `src/bridge.ts`).
+
 ## [0.24.2] - 2026-12-18
 
 ### Alterado

@@ -7,12 +7,13 @@ import { loadCommands } from "./commands.js";
 import { formatTokenCount } from "./context.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
 import { log } from "./logger.js";
-import { reasoningLabel } from "./reasoning.js";
+import { reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { readUploads } from "./run.js";
 import { ConversationStore, type ToolActivity } from "./services/conversations.js";
 import { AgentSession, type SessionDeps, type SessionOverrides, type SessionQuestion, type SessionState, type UIMessage } from "./session.js";
 import { REASONING_LEVELS, type AppConfig, type StreamEvent, type TodoItem } from "./types.js";
 import { MODES } from "./modes.js";
+import { CHAT_MODELS, isChatModel } from "./providers/catalog.js";
 import { passiveUpdateNotice } from "./update.js";
 
 /**
@@ -31,7 +32,30 @@ export type BridgeCommand =
   | { type: "answer"; id: number; text: string }
   /** A slash command; `id` comes back in what it writes. `columns` is the width to wrap at. */
   | { type: "command"; id: number; text: string; columns?: number; files?: string[] }
-  | { type: "cycle"; what: "mode" | "reasoning" };
+  | { type: "cycle"; what: "mode" }
+  | { type: "set"; what: keyof Choices; value: string }
+  /** Asks for the saved conversations: `conversations` comes back. */
+  | { type: "list_conversations" };
+
+/** One value of a list to choose from; `hint` goes beside it. */
+export interface Choice {
+  value: string;
+  label: string;
+  hint?: string;
+}
+
+export interface Choices {
+  /** The levels the current model takes. */
+  reasoning: Choice[];
+  model: Choice[];
+  mode: Choice[];
+}
+
+const MODE_HINTS: Record<(typeof MODES)[number], string> = {
+  programação: "foco em código",
+  sistema: "foco em scripts, serviços e configuração do Linux",
+  plano: "somente leitura: analisa e propõe, sem alterar nada",
+};
 
 export interface CommandItem {
   name: string;
@@ -65,6 +89,7 @@ export type BridgeEvent =
       reasoning: string;
       /** What `/reasoning` takes; `reasoning` is how it is shown. */
       level: string;
+      choices: Choices;
       mode: string;
       agent: string | null;
       bypass: boolean;
@@ -81,6 +106,8 @@ export type BridgeEvent =
   | Extract<StreamEvent, { type: "thinking" | "text" | "tool_call" | "tool_output" | "tool_progress" | "retry" | "compact" }>
   | { type: "error"; message: string }
   | { type: "note"; text: string }
+  /** The saved ones, newest first; `value` is the id `/resume` takes. */
+  | { type: "conversations"; items: Choice[] }
   /** What the interface offers after `/`. */
   | { type: "commands"; items: CommandItem[] }
   /** `text` may have colors (SGR sequences). */
@@ -246,6 +273,19 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
     lastSent.set(event.type, text);
     send(event);
   };
+  const choicesFor = ({ model }: SessionState): Choices => {
+    const { subagent, compaction } = session.config.modelProfiles ?? {};
+    // A model outside the tested ones can be in use: it goes first.
+    const models = CHAT_MODELS.includes(model) ? CHAT_MODELS : [model, ...CHAT_MODELS];
+    return {
+      reasoning: reasoningOptions(model).map((value) => ({ value, label: reasoningLabel(value, model) })),
+      model: models.map((value) => {
+        const roles = [value === subagent && "subagentes", value === compaction && "compactação"].filter(Boolean);
+        return { value, label: value, ...(roles.length ? { hint: `perfil: ${roles.join(", ")}` } : {}) };
+      }),
+      mode: MODES.map((value) => ({ value, label: value, hint: MODE_HINTS[value] })),
+    };
+  };
   const sendState = (state: SessionState) => {
     const event: BridgeEvent = {
       type: "state",
@@ -253,6 +293,7 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
       model: state.model,
       reasoning: reasoningLabel(state.reasoning, state.model),
       level: state.reasoning,
+      choices: choicesFor(state),
       mode: state.mode,
       agent: state.agent ?? null,
       bypass: Boolean(state.bypassPermissions),
@@ -275,7 +316,7 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
     sendChanged({
       type: "commands",
       items: [
-        ...SLASH_COMMANDS.map((c) => ({ ...c, ...(c.name === "/resume" ? { needsArgument: true } : {}) })),
+        ...SLASH_COMMANDS,
         ...custom.map((c) => ({
           name: `/${c.name}`,
           hint: c.description ?? "comando do usuário",
@@ -291,6 +332,19 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
           })),
         })),
       ],
+    });
+  };
+
+  const sendConversations = async () => {
+    try {
+      await session.loadConversations();
+    } catch (e) {
+      send({ type: "error", message: e instanceof Error ? e.message : String(e) });
+    }
+    const when = (date: string) => new Date(date).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+    send({
+      type: "conversations",
+      items: session.getState().conversations.map((c) => ({ value: c.id, label: c.title, hint: `${when(c.updatedAt)} · ${c.messageCount} msgs` })),
     });
   };
 
@@ -481,7 +535,18 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
       }
       case "cycle":
         if (command.what === "mode") session.cycleMode();
-        else session.cycleReasoning();
+        break;
+      case "set": {
+        const value = String(command.value ?? "");
+        const level = REASONING_LEVELS.find((l) => l === value);
+        const mode = MODES.find((m) => m === value);
+        if (command.what === "reasoning" && level) session.setReasoning(level);
+        else if (command.what === "mode" && mode) session.setMode(mode);
+        else if (command.what === "model" && isChatModel(value)) session.setModel(value);
+        break;
+      }
+      case "list_conversations":
+        void sendConversations();
         break;
       case "cancel":
         cancel();

@@ -292,7 +292,10 @@ describe("bridge: permissões", () => {
     await b.next("question_closed", (e) => e.id === q.id);
     b.send({ type: "answer", id: q.id, text: "S" });
     await b.next("turn_end", (e) => e.cancelled);
-    await b.next("note");
+    // The refusal of the late answer can come before or after the end of the turn.
+    const refused = () => b.events.some((e) => e.type === "note" && e.text.includes("chegou tarde"));
+    for (let i = 0; i < 500 && !refused(); i++) await Bun.sleep(10);
+    expect(refused()).toBe(true);
     expect(readdirSync(b.project)).toEqual([]);
   }, 30_000);
 
@@ -393,6 +396,9 @@ describe("bridge: comandos", () => {
     const saved = b.events.findLast((e) => e.type === "state")!.conversation!;
     await check("/new", "Nova conversa");
     expect(b.events.findLast((e) => e.type === "conversation")!.items).toEqual([]);
+    b.send({ type: "list_conversations" });
+    const kept = (await b.next("conversations")).items;
+    expect(kept).toEqual([{ value: saved, label: "mude a.txt", hint: expect.stringMatching(/^\d\d\/\d\d\/\d{4}, \d\d:\d\d · 2 msgs$/) }]);
     await check(`/resume ${saved}`, "Conversa reaberta");
     expect(b.events.findLast((e) => e.type === "conversation")!.items).toEqual([
       { type: "message", role: "user", text: "guarde" },
@@ -433,13 +439,29 @@ describe("bridge: comandos", () => {
     expect((await run(b, "/new")).text).toContain("Nova conversa");
   }, 30_000);
 
-  test("Shift+Tab e Ctrl+T: trocam o modo e o raciocínio", async () => {
+  test("Shift+Tab alterna o modo; as listas trocam raciocínio, modo e modelo", async () => {
     const b = await start([]);
     const first = await b.next("state", (s) => s.ready);
     b.send({ type: "cycle", what: "mode" });
     expect((await b.next("state", (s) => s.mode !== first.mode)).mode).toBe("sistema");
-    b.send({ type: "cycle", what: "reasoning" });
-    await b.next("state", (s) => s.level !== first.level);
+    const { reasoning, model, mode } = first.choices;
+    expect(reasoning.map((l) => l.value)).toContain(first.level);
+    const other = reasoning.find((l) => l.value !== first.level)!;
+    b.send({ type: "set", what: "reasoning", value: "inventado" });
+    b.send({ type: "set", what: "reasoning", value: other.value });
+    const changed = await b.next("state", (s) => s.level !== first.level);
+    expect(changed).toMatchObject({ level: other.value, reasoning: other.label });
+    expect(mode.map((m) => m.value)).toEqual(["programação", "sistema", "plano"]);
+    b.send({ type: "set", what: "mode", value: "plano" });
+    await b.next("state", (s) => s.mode === "plano");
+    // The one in use is not among the tested ones, and still is on the list.
+    expect(model[0]!.value).toBe("fake-model");
+    b.send({ type: "set", what: "model", value: "qwen-image-max" }); // does not chat
+    b.send({ type: "set", what: "model", value: "glm-5.4" });
+    const swapped = await b.next("state", (s) => s.model !== "fake-model");
+    expect(swapped.model).toBe("glm-5.4");
+    expect(swapped.choices.model.map((m) => m.value)).not.toContain("fake-model");
+    expect(swapped.choices.reasoning.map((l) => l.value)).not.toContain("none");
   }, 20_000);
 
   test("tarefa em segundo plano que termina avisa e acorda o modelo", async () => {
