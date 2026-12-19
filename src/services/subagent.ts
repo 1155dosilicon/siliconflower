@@ -378,7 +378,7 @@ export async function sendSubagentMessage(
   }
   if (session.running) {
     return {
-      result: `O subagente '${sessionId}' ainda está trabalhando. Espere ele terminar (manage_background_task com action='status') antes de mandar outra mensagem.`,
+      result: `O subagente '${sessionId}' ainda está trabalhando. Espere ele terminar (manage_background_task com action='wait') antes de mandar outra mensagem.`,
       isError: true,
     };
   }

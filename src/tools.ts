@@ -13,7 +13,7 @@ import { runSubagentTask, sendSubagentMessage, type SubagentRegistry } from "./s
 import { defaultBackgroundTasks, type BackgroundTasks } from "./services/background-tasks.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
-import { smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
+import { currentExcerpt, smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
 import {
   defaultDiagnosticsStore,
   diagnosticsFeedback,
@@ -46,6 +46,13 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
 const PKEXEC_TIMEOUT_MS = 120_000;
 const MAX_HOOK_OUTPUT_CHARS = 8000;
 const LIST_RESULT_PREVIEW_CHARS = 300;
+const DEFAULT_TASK_WAIT_MS = 300_000;
+const MAX_TASK_WAIT_MS = 600_000;
+
+/** An id from a previous process (a conversation continued by another `run`) is the usual case. */
+const taskNotFound = (id: string) =>
+  `Tarefa em background '${id}' não encontrada. As tarefas não passam de uma execução do siliconflower para outra: ` +
+  "se ela é de antes, já terminou ou foi encerrada. Não espere por ela; se ainda precisar do resultado, rode o comando de novo.";
 // Tools whose "file not found" error gets the similar paths of the project.
 const PATH_HINT_TOOLS = new Set(["read_file", "read_media", "list_directory", "edit_file", "apply_patch", "file_info"]);
 // Tools whose result gets post-edit diagnostics appended.
@@ -73,6 +80,10 @@ export interface ToolContext {
   diagnostics?: DiagnosticsStore;
   /** Native LSP client (lazy) for post-edit diagnostics. */
   lsp?: LspManager;
+  /** Calls back when a message for the model is queued mid-turn, so a long wait can end. Returns the unsubscribe function. */
+  onSteering?: (listener: () => void) => () => void;
+  /** Nobody starts a new turn when a background task ends (`run`, `ask`): it dies with the answer. */
+  tasksEndWithTurn?: boolean;
 }
 
 export interface BuiltinTool {
@@ -474,7 +485,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
             return { result: `Erro no bloco ${i + 1}: oldText não pode ser vazio`, isError: true };
           }
           if (!content.includes(oldTextStr)) {
-            return { result: `Erro no bloco ${i + 1}: oldText não encontrado em ${path}`, isError: true };
+            // Nothing was written: the excerpt is of the file on disk, not of the blocks applied so far.
+            const hint = original.includes(oldTextStr)
+              ? "\nO trecho existe no arquivo, mas um bloco anterior desta chamada já o mudou. Junte os dois blocos ou ajuste o oldText. Nada foi gravado."
+              : currentExcerpt(original, rawOld);
+            return { result: `Erro no bloco ${i + 1}: oldText não encontrado em ${path}${hint}`, isError: true };
           }
           const idx = content.indexOf(oldTextStr);
           const newTextStr = toFileEol(String(newText ?? ""));
@@ -632,16 +647,17 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "manage_background_task",
-    description: "Gerencia tarefas rodando em background (subagentes ou comandos). Permite listar, verificar status e detalhes ou encerrar um processo. O status de uma tarefa ainda em execução traz em partialOutput o progresso/saída acumulada até o momento (os últimos 16 mil caracteres).",
+    description: "Gerencia tarefas rodando em background (subagentes ou comandos). Permite listar, verificar status e detalhes, esperar o término ou encerrar um processo. Para esperar, use 'wait' em vez de sleep com consultas repetidas: ele volta assim que a tarefa termina, já com o resultado. O status de uma tarefa ainda em execução traz em partialOutput o progresso/saída acumulada até o momento (os últimos 16 mil caracteres).",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["list", "status", "kill"],
-          description: "Ação a realizar: 'list' (todas as tarefas), 'status' (detalhes por ID) ou 'kill' (encerrar por ID)",
+          enum: ["list", "status", "wait", "kill"],
+          description: "Ação a realizar: 'list' (todas as tarefas), 'status' (detalhes por ID), 'wait' (espera terminar e devolve os detalhes) ou 'kill' (encerrar por ID)",
         },
-        taskId: { type: "string", description: "ID da tarefa em background (necessário para 'status' e 'kill')" },
+        taskId: { type: "string", description: "ID da tarefa em background (necessário para 'status', 'wait' e 'kill')" },
+        timeout: { type: "number", description: "Só para 'wait': espera máxima em ms (padrão: 300000; máximo: 600000). Se acabar antes da tarefa, ela continua rodando" },
       },
       required: ["action"],
     },
@@ -663,10 +679,17 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         return { result: JSON.stringify(summary, null, 2), isError: false };
       }
 
-      if (action === "status") {
-        if (!taskId) return { result: "Parâmetro 'taskId' obrigatório para ação 'status'.", isError: true };
-        const task = tasks.get(taskId);
-        if (!task) return { result: `Tarefa em background '${taskId}' não encontrada.`, isError: true };
+      if (action === "status" || action === "wait") {
+        if (!taskId) return { result: `Parâmetro 'taskId' obrigatório para ação '${action}'.`, isError: true };
+        const rawTimeout = Number(a.timeout);
+        const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0
+          ? Math.min(Math.max(1_000, rawTimeout), MAX_TASK_WAIT_MS)
+          : DEFAULT_TASK_WAIT_MS;
+        const task = action === "wait"
+          ? await tasks.wait(taskId, timeout, ctx?.signal, ctx?.onSteering)
+          : tasks.get(taskId);
+        if (!task) return { result: taskNotFound(taskId), isError: true };
+        if (action === "wait" && ctx?.signal?.aborted) return cancelled("Espera da tarefa em background");
         // While it runs, `result` is what the command has printed so far (its newest part).
         // The elapsed time makes each check differ: waiting on a silent build is not a loop.
         const shown = task.status === "running"
@@ -1381,7 +1404,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (a.runInBackground) {
         const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000);
         return {
-          result: `Comando iniciado em background! [Task ID: ${taskId}]\nComando: ${cmd}\nUse 'manage_background_task' com action='status' e taskId='${taskId}' para verificar resultados.`,
+          result: `Comando iniciado em background! [Task ID: ${taskId}]\nComando: ${cmd}\nUse 'manage_background_task' com action='status' e taskId='${taskId}' para verificar resultados, ou action='wait' para esperar o término.${
+            ctx?.tasksEndWithTurn ? "\nNesta execução, a tarefa é encerrada quando você der a resposta final: se precisa do resultado, espere antes de responder." : ""
+          }`,
           isError: false,
         };
       }

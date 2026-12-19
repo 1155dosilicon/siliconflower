@@ -40,6 +40,8 @@ export class BackgroundTasks {
   private readonly tasks = new Map<string, BackgroundTaskRecord>();
   private readonly changeListeners = new Set<() => void>();
   private readonly settleListeners = new Set<(task: BackgroundTaskView) => void>();
+  /** Calls of `wait` still pending, by task id. */
+  private readonly waiters = new Map<string, Set<() => void>>();
 
   /** Called when a task starts, ends or is killed. Returns the unsubscribe function. */
   onChange(listener: () => void): () => void {
@@ -66,7 +68,56 @@ export class BackgroundTasks {
     }
   }
 
+  /** Wakes whoever waits for this task. Returns whether somebody did. */
+  private releaseWaiters(id: string): boolean {
+    const waiting = this.waiters.get(id);
+    if (!waiting?.size) return false;
+    this.waiters.delete(id);
+    for (const release of waiting) release();
+    return true;
+  }
+
+  /**
+   * Waits until the task ends, up to `ms`. Ends early when `signal` aborts or `interrupt`
+   * (which subscribes a callback and returns the unsubscribe function) calls back. Returns
+   * the task as it is then, or undefined when the id is unknown.
+   */
+  async wait(
+    id: string,
+    ms: number,
+    signal?: AbortSignal,
+    interrupt?: (listener: () => void) => () => void
+  ): Promise<BackgroundTaskView | undefined> {
+    const task = this.tasks.get(id);
+    if (!task) return undefined;
+    if (task.status === "running" && !signal?.aborted) {
+      await new Promise<void>((resolve) => {
+        const waiting = this.waiters.get(id) ?? new Set<() => void>();
+        this.waiters.set(id, waiting);
+        let unsubscribe: (() => void) | undefined;
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          waiting.delete(finish);
+          signal?.removeEventListener("abort", finish);
+          unsubscribe?.();
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        waiting.add(finish);
+        signal?.addEventListener("abort", finish, { once: true });
+        unsubscribe = interrupt?.(finish);
+        if (finished) unsubscribe?.();
+      });
+    }
+    return viewOf(task);
+  }
+
   private notifySettled(task: BackgroundTaskRecord): void {
+    // Whoever waits gets the result from `wait`: announcing it too would send it twice.
+    if (this.releaseWaiters(task.id)) return;
     const view = viewOf(task);
     for (const listener of this.settleListeners) {
       try {
@@ -213,6 +264,7 @@ export class BackgroundTasks {
       task.status = "killed";
       task.completedAt = new Date().toISOString();
       task.result = "(Processo em background interrompido ao fechar o aplicativo)";
+      this.releaseWaiters(task.id);
     }
     this.notifyChange();
     await Promise.allSettled(kills);
@@ -242,6 +294,7 @@ export class BackgroundTasks {
     task.completedAt = new Date().toISOString();
     const partial = task.result ? `\n${task.result}` : "";
     task.result = `(Processo em background interrompido pelo usuário)${partial}`;
+    this.releaseWaiters(id);
     this.pruneFinishedTasks();
     this.notifyChange();
 

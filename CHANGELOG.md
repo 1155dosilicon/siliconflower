@@ -6,6 +6,15 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **Edição que não acha o trecho mostra como ele está agora**: `edit_file` e `apply_patch` devolvem as linhas atuais mais parecidas com o `oldText`; antes diziam só "não encontrado", e o modelo tentava de novo às cegas, quase sempre logo depois de uma compactação (`src/services/smart-edit.ts`, `src/tools.ts`).
+- **O log guarda uma tarefa longa inteira**: o limite subiu de 200 KB para 5 MB; antes sobravam só as últimas 500 linhas (`src/logger.ts`).
+- **Tarefa em background de outra execução**: a mensagem diz que ela não existe mais e que não adianta esperar; antes era só "não encontrada", e o modelo esperava por ela depois de um `run --continue` (`src/tools.ts`).
+- **`run` não encerra tarefa em silêncio**: o modelo é avisado, ao iniciar uma, de que ela acaba com a resposta final, e o que ainda rodava aparece no stderr (`src/tools.ts`, `src/run.ts`).
+
+### Adicionado
+- **Esperar uma tarefa em background**: `manage_background_task` com `wait` volta assim que ela termina, já com o resultado; antes o modelo repetia `sleep` e consultas, e cada volta reenviava a conversa inteira (`src/services/background-tasks.ts`, `src/tools.ts`).
+
 ## [0.25.1] - 2026-12-19
 
 ### Corrigido

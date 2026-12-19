@@ -117,6 +117,7 @@ program
       const session = new AgentSession(resolved.config, resolved.overrides, {
         store,
         interactive,
+        tasksEndWithTurn: true,
         ...(interactive ? { confirmProjectMcp: confirmProjectMcpAtTerminal } : {}),
       });
       const err = (text: string) => void process.stderr.write(text);

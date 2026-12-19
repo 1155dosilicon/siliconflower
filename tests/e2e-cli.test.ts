@@ -257,6 +257,21 @@ describe("Fase 7 — CLI real em PTY", () => {
 });
 
 describe("Fase 7 — fluxos sem TTY", () => {
+  test("run avisa o modelo e o usuário da tarefa em background que acaba com a resposta", async () => {
+    const dataDir = tempDir();
+    const project = tempDir();
+    writeConfig(dataDir);
+    const fake = await provider([
+      { kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: "sleep 47", runInBackground: true } }] },
+      { kind: "text", text: "deixei rodando" },
+    ]);
+    const res = await runCli(["run", "--json", "oi"], project, cliEnv(dataDir, fake.baseURL));
+    expect(JSON.parse(res.stdout).ok).toBe(true);
+    expect(JSON.stringify(fake.requests[1]!.messages)).toContain("encerrada quando você der a resposta final");
+    expect(res.stderr).toContain("foi encerrada: Comando: sleep 47");
+    expect(spawnSync("pgrep", ["-fx", "sleep 47"]).status).toBe(1);
+  }, 30_000);
+
   test("siliconflower run --json -q devolve uma linha de JSON válida contra o provedor falso", async () => {
     const dataDir = tempDir("sf-e2e-data-");
     const project = tempDir("sf-e2e-proj-");

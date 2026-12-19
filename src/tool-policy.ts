@@ -52,7 +52,7 @@ export function isToolAllowedInMode(
 ): boolean {
   if (mode !== "plano") return true;
   if (name === "manage_background_task") {
-    return args.action === "list" || args.action === "status";
+    return args.action === "list" || args.action === "status" || args.action === "wait";
   }
   if (name === "memory") return args.action === "recall";
   if (name === "artifact") return args.action === "read" || args.action === "list";

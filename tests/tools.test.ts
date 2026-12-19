@@ -3,6 +3,7 @@ import { builtinToolsAsMcp, isBuiltin, runBuiltin, BUILTIN_TOOLS } from "../src/
 import { parse } from "node:path";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 describe("tools", () => {
   test("isBuiltin recognizes builtin tools", () => {
@@ -72,6 +73,33 @@ describe("tools", () => {
     const res = await runBuiltin("edit_file", { path: "package.json", oldText: "", newText: "foo" });
     expect(res.isError).toBe(true);
     expect(res.result).toContain("oldText não pode ser vazio");
+  });
+
+  test("apply_patch que não acha o bloco mostra o trecho atual e não grava nada", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf_patch_"));
+    const path = join(dir, "a.ts");
+    const source = "const limite = 120;\nconst nome = 'b';\nexport function roda() {\n  return limite;\n}\n";
+    try {
+      writeFileSync(path, source);
+      const wrong = await runBuiltin("apply_patch", { path, changes: [
+        { oldText: "const nome = 'b';", newText: "const nome = 'c';" },
+        { oldText: "export function roda() {\n  return 120;\n}", newText: "x" },
+      ] });
+      expect(wrong.isError).toBe(true);
+      expect(wrong.result).toStartWith("Erro no bloco 2: oldText não encontrado");
+      expect(wrong.result).toContain("\n2: const nome = 'b';\n");
+      expect(wrong.result).toContain("\n4:   return limite;\n");
+
+      const overlap = await runBuiltin("apply_patch", { path, changes: [
+        { oldText: "const limite = 120;", newText: "const limite = 600;" },
+        { oldText: "const limite = 120;\nconst nome", newText: "x" },
+      ] });
+      expect(overlap.isError).toBe(true);
+      expect(overlap.result).toContain("um bloco anterior desta chamada já o mudou");
+      expect(readFileSync(path, "utf8")).toBe(source);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("apply_patch rejects empty oldText in changes", async () => {

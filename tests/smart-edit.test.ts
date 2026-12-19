@@ -73,4 +73,55 @@ describe("smart edit service", () => {
     expect(res.isError).toBe(true);
     expect(res.result).toContain("não encontrado");
   });
+
+  describe("trecho atual no erro", () => {
+    const source = [
+      "use std::path::PathBuf;",
+      "",
+      "fn test_cache_dir() -> PathBuf {",
+      '    std::env::temp_dir().join("cache-novo")',
+      "}",
+      "",
+      ...Array.from({ length: 40 }, (_, i) => `fn outra_${i}() { assert!(true); }`),
+      "#[test]",
+      "fn falha_devolve_diagnosticos() {",
+      "    let projeto = make_project();",
+      "    assert_eq!(projeto.status(), 1);",
+      "}",
+      "",
+    ].join("\n");
+    const edit = (oldText: string) => smartEditFile({ path: testFile, oldText, newText: "x" });
+
+    test("mostra as linhas de hoje quando o oldText é de memória", async () => {
+      await writeFile(testFile, source, "utf8");
+      const first = await edit('fn test_cache_dir() -> PathBuf {\n    std::env::temp_dir().join("cache-antigo")\n}');
+      expect(first.isError).toBe(true);
+      expect(first.result).toContain('\n4:     std::env::temp_dir().join("cache-novo")\n');
+      expect(first.result.split("\n")[0]).toBe(`oldText não encontrado em ${testFile}.`);
+
+      const second = await edit("#[test]\nfn falha_devolve_diagnosticos() {\n    let p = outro_nome();\n    assert!(p.falhou());\n}");
+      expect(second.result).toContain("\n48: fn falha_devolve_diagnosticos() {\n");
+      expect(second.result).not.toContain("test_cache_dir");
+      expect(await readFile(testFile, "utf8")).toBe(source);
+    });
+
+    test("sem nada parecido, manda reler em vez de sugerir um trecho qualquer", async () => {
+      await writeFile(testFile, source, "utf8");
+      for (const oldText of ["palavras totalmente alheias ao conteúdo", "})];"]) {
+        const res = await edit(oldText);
+        expect(res.isError).toBe(true);
+        expect(res.result).toContain("read_file");
+        expect(res.result).not.toContain("mais parecido está");
+      }
+    });
+
+    test("o trecho tem tamanho limitado e diz onde continuar", async () => {
+      const long = Array.from({ length: 400 }, (_, i) => `linha ${i} ${"palavra ".repeat(100)}`).join("\n");
+      await writeFile(testFile, long, "utf8");
+      const res = await edit(long.replace("linha 200 ", "linha trocada "));
+      expect(res.isError).toBe(true);
+      expect(res.result.length).toBeLessThan(7000);
+      expect(res.result).toMatch(/continua: read_file com offset=\d+/);
+    });
+  });
 });

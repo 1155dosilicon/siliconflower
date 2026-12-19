@@ -4,7 +4,10 @@ import { ensureDir, getGlobalDataDir } from "./fs-util.js";
 
 const LOG_DIR = join(getGlobalDataDir(), "logs");
 const LOG_FILE = join(LOG_DIR, "siliconflower.log");
-const MAX_BYTES = 200 * 1024; // 200 KB (~1,500 lines max)
+/** A long task writes about 200 KB an hour: this keeps days of it, so its beginning can still be read. */
+const MAX_BYTES = 5 * 1024 * 1024;
+/** What a rotation keeps: the most recent lines, up to this size. */
+const KEEP_BYTES = MAX_BYTES / 2;
 
 export type LogLevel = "info" | "tool" | "warn" | "error" | "ok";
 
@@ -27,11 +30,12 @@ async function rotateIfNeeded() {
   try {
     const st = await stat(LOG_FILE).catch(() => null);
     if (st && st.size > MAX_BYTES) {
-      const old = await readFile(LOG_FILE, "utf8").catch(() => "");
-      const lines = old.split("\n").filter(Boolean);
-      // Keep last 500 lines during rotation
-      const trimmed = lines.slice(-500).join("\n") + "\n";
-      await writeFile(LOG_FILE, trimmed, "utf8");
+      const old = await readFile(LOG_FILE).catch(() => null);
+      if (!old) return;
+      const tail = old.subarray(Math.max(0, old.length - KEEP_BYTES));
+      // The cut falls in the middle of a line: start at the next one.
+      const trimmed = tail.subarray(tail.indexOf(10) + 1);
+      await writeFile(LOG_FILE, trimmed);
     }
   } catch {
     /* rotation best-effort */

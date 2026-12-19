@@ -436,6 +436,7 @@ async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<As
     const session = new AgentSession(config, overrides, {
       store,
       interactive: false,
+      tasksEndWithTurn: true,
       cwd: req.cwd,
       runtime: hold.runtime,
       ...(deps.stream ? { stream: deps.stream } : {}),

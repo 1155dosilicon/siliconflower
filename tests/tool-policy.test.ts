@@ -10,6 +10,7 @@ describe("tool policy", () => {
     expect(isToolAllowedInMode("plano", "artifact", { action: "read" })).toBe(true);
     expect(isToolAllowedInMode("plano", "memory", { action: "recall" })).toBe(true);
     expect(isToolAllowedInMode("plano", "manage_background_task", { action: "status" })).toBe(true);
+    expect(isToolAllowedInMode("plano", "manage_background_task", { action: "wait" })).toBe(true);
   });
 
   test("plan mode blocks the actions that change memories and artifacts", () => {

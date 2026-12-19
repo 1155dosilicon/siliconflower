@@ -203,6 +203,12 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
   }
 
   const state = session.getState();
+  // Whoever calls runTurn closes the session next, and these go with it.
+  if (!options.quiet) {
+    for (const task of state.backgroundTasks) {
+      io.err(`Aviso: ainda rodava em background e foi encerrada: ${oneLine(redact(task.description), TOOL_LINE_CHARS)}\n`);
+    }
+  }
   const added = state.messages.slice(before);
   const reply = redact(added.length && added[added.length - 1]!.role === "assistant" ? added[added.length - 1]!.content : "");
   const cancelled = state.status === "cancelado";

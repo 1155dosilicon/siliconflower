@@ -142,7 +142,7 @@ Um `hooks.json` dentro do repositório (`<raiz>/.siliconflower/hooks.json`, lido
 
 ## Modo `plano` e MCP
 
-**Modo `plano`**: `tool-policy.ts` define uma allowlist fechada, só com leitura, busca, web, perguntas e `todowrite`. Ferramentas com `action` entram só nas ações de leitura: `manage_background_task` (`list`, `status`), `memory` (`recall`) e `artifact` (`read`, `list`). Ferramentas MCP entram **somente** quando o servidor declara `annotations.readOnlyHint: true` (e não `destructiveHint: true`), como consultas `lsp_*`. Fica bloqueado:
+**Modo `plano`**: `tool-policy.ts` define uma allowlist fechada, só com leitura, busca, web, perguntas e `todowrite`. Ferramentas com `action` entram só nas ações de leitura: `manage_background_task` (`list`, `status`, `wait`), `memory` (`recall`) e `artifact` (`read`, `list`). Ferramentas MCP entram **somente** quando o servidor declara `annotations.readOnlyHint: true` (e não `destructiveHint: true`), como consultas `lsp_*`. Fica bloqueado:
 - qualquer ferramenta fora da lista;
 - MCP sem `readOnlyHint: true` ou marcado como destrutivo;
 - subagentes;
@@ -195,7 +195,7 @@ Os schemas em `src/tools.ts` são a fonte de verdade; esta tabela só indica ond
 | `grep_content` | `grep.ts` | Usa `rg --json` quando instalado (respeitando `.gitignore`) com fallback JS que também aplica `.gitignore`; `contextLines`, `caseSensitive` e `filesOnly`; ignora `IGNORED_SOURCE_DIRS`, pastas ocultas e bloqueadas, binários e arquivos acima de 2 MB; para em 200 ocorrências e avisa; recusa regex com repetição aninhada, como `(a+)+`, que travaria o agente, e testa só os 2 mil primeiros caracteres de cada linha no fallback |
 | `repo_map`, `find_symbol` | `services/repomap.ts` | Extração por regex: TS/JS, Python, Go, Rust e C/C++ (`.c`, `.h`, `.cc`, `.cpp`, `.hpp`); não entram nas pastas bloqueadas; `find_symbol` exige um nome |
 | `execute_command` | `tools.ts` + `shell.ts` | Timeout de até 120 s; `runInBackground` cria tarefa com timeout de até 1 h |
-| `manage_background_task` | `services/background-tasks.ts` | `list`, `status`, `kill`; o `status` de um comando ainda rodando traz `partialOutput`, o que ele já imprimiu (últimos 16 mil caracteres), e `runningForSeconds`, para esperar um build silencioso não parecer loop ao `LoopGuard`; na CLI, `/tasks` oferece a mesma listagem/detalhe/parada para o usuário |
+| `manage_background_task` | `services/background-tasks.ts` | `list`, `status`, `wait`, `kill`; `wait` volta quando a tarefa termina (ou no limite, no cancelamento e quando chega uma mensagem ao turno) e então o aviso automático dela não é enviado; o `status` de um comando ainda rodando traz `partialOutput`, o que ele já imprimiu (últimos 16 mil caracteres), e `runningForSeconds`, para esperar um build silencioso não parecer loop ao `LoopGuard`; na CLI, `/tasks` oferece a mesma listagem/detalhe/parada para o usuário |
 | `run_task`, `send_subagent_message` | `services/subagent.ts` | Sem timeout fixo, cancelável; subagentes não têm `run_task`, `send_subagent_message` nem `todowrite`, herdam os servidores MCP conectados e um nível de raciocínio apropriado ao papel (`research` usa `low` quando disponível; demais papéis herdam da sessão); recebem o contexto do projeto e instruções MCP (`buildSubagentPrompt`), e `research` e `plan` ficam restritos a leitura (incluindo apenas MCPs `readOnlyHint: true`); `run_task` aceita `agent` (agente customizado: prompt, modelo, raciocínio, `mode: plano` somente leitura, permissões mescladas e filtro de MCP, mutuamente exclusivo com `role`), e o prompt de sistema lista os agentes disponíveis; `send_subagent_message` recusa um subagente ainda em execução e reaplica o agente da sessão |
 | `ask_question` | `tools.ts` + `session.ts` | Pausa e espera a resposta na interface; sem interface, pede ao modelo que repasse a pergunta |
 | `todowrite` | `todo.ts` | Checklist da sessão |
@@ -203,7 +203,7 @@ Os schemas em `src/tools.ts` são a fonte de verdade; esta tabela só indica ond
 | `artifact` | `services/artifact.ts` | `create`, `read`, `list`, `delete`; mudar o tipo remove o arquivo antigo |
 | `enter_worktree`, `exit_worktree`, `list_worktrees` | `services/worktree.ts` | `<raiz>/.worktrees/<branch>` + `.git/info/exclude`; não muda o cwd |
 | `web_fetch`, `web_search` | `services/web.ts` | Bloqueio de SSRF (inclui IPv6 que embute IPv4); `maxChars` limita o Markdown, não o HTML |
-| `read_logs` | `logger.ts` | Log de 200 KB, mantendo as últimas 500 linhas |
+| `read_logs` | `logger.ts` | Log de até 5 MB; ao passar disso, ficam os 2,5 MB mais recentes |
 | `show_hooks` | `core/hooks.ts` | Somente leitura |
 | `read_skill` | `skills.ts` | Skills em `~/.siliconflower/skills/*.md`, `~/.siliconflower/skills/<nome>/SKILL.md` e `<projeto>/.agents/skills/<nome>/SKILL.md`; YAML frontmatter (`name`/`description`) e sobrescrita do usuário pelo projeto |
 | `mcp_list_resources`, `mcp_read_resource` | `tools.ts` + `mcp.ts` | Somente leitura; listam e leem `resources` MCP (`anvil://skills/*`), imagens viram mídia |

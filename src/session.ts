@@ -164,6 +164,8 @@ export interface SessionDeps {
    * to put the question in its final answer, and the turn stops at `askAfterSteps`, as in subagents.
    */
   interactive?: boolean;
+  /** The process closes after the answer (`run`, `ask`): background tasks die with it, and the model is told so. */
+  tasksEndWithTurn?: boolean;
   /** Explicit approval of the project `.mcp.json`; without it an untrusted file is skipped. */
   confirmProjectMcp?: (proposal: ProjectMcpProposal) => Promise<boolean> | boolean;
   /** Working directory of the session (default: process.cwd()). */
@@ -249,6 +251,7 @@ export class AgentSession {
   private readonly activityListeners = new Set<(activity: ToolActivity) => void>();
   private readonly store: ConversationStore | undefined;
   private readonly interactive: boolean;
+  private readonly tasksEndWithTurn: boolean;
   private readonly confirmProjectMcp: ((proposal: ProjectMcpProposal) => Promise<boolean> | boolean) | undefined;
   private activities: ToolActivity[] = [];
   private nextActivityKey = 1;
@@ -293,6 +296,8 @@ export class AgentSession {
   private turnSnapshots: { before: SnapshotInfo; recovered?: boolean }[] = [];
   /** Messages sent while a turn is running, injected at the next step (steering). */
   private steering: string[] = [];
+  /** Tools that end a wait when a message is queued (see ToolContext.onSteering). */
+  private readonly steeringListeners = new Set<() => void>();
   /** Token and money totals for /cost and `run --json`. */
   private sessionCost = { totals: { input: 0, output: 0, cached: 0 } as TokenTotals, money: undefined as MoneyCost | undefined };
   private turnCost = { totals: { input: 0, output: 0, cached: 0 } as TokenTotals, money: undefined as MoneyCost | undefined };
@@ -314,6 +319,7 @@ export class AgentSession {
     this.runtime = deps.runtime ?? new WorkspaceRuntime(this.cwd);
     this.store = deps.store;
     this.interactive = deps.interactive ?? true;
+    this.tasksEndWithTurn = deps.tasksEndWithTurn ?? false;
     this.confirmProjectMcp = deps.confirmProjectMcp;
     this.snapshots = new SnapshotManager(this.cwd);
     const mode = overrides.mode ?? config.mode ?? "programação";
@@ -769,9 +775,14 @@ export class AgentSession {
     if (!(this.state.streaming || this.sending) || this.closed) return false;
     const cleanText = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").trim();
     if (!cleanText) return false;
-    this.steering.push(cleanText);
+    this.queueSteering(cleanText);
     this.patch({ messages: [...this.state.messages, { role: "user", content: cleanText, steering: true }] });
     return true;
+  }
+
+  private queueSteering(text: string): void {
+    this.steering.push(text);
+    for (const listener of [...this.steeringListeners]) listener();
   }
 
   /** Queued steering messages, drained by llm.ts at the next step. */
@@ -815,7 +826,7 @@ export class AgentSession {
       `resultado:\n${clip(output, 8000)}`;
     await log("info", `Wakeup de tarefa em background: ${task.id} (${task.status})`);
     if (this.state.streaming || this.sending) {
-      this.steering.push(text);
+      this.queueSteering(text);
       return;
     }
     if (this.wakeupListeners.size) {
@@ -1870,6 +1881,12 @@ export class AgentSession {
         fileStates: this.context.fileStates,
         diagnostics: this.context.diagnostics,
         lsp: this.runtime.lsp,
+        onSteering: (listener) => {
+          if (this.steering.length) listener();
+          this.steeringListeners.add(listener);
+          return () => this.steeringListeners.delete(listener);
+        },
+        tasksEndWithTurn: this.tasksEndWithTurn,
         ...(this.interactive ? { askUser: (q: string, options: string[] | undefined, signal?: AbortSignal) => this.askUser(q, options, signal) } : {}),
       });
     }

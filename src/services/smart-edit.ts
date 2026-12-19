@@ -264,6 +264,78 @@ function originalIndex(original: string, index: number): number {
   return o;
 }
 
+const EXCERPT_CONTEXT_LINES = 3;
+const EXCERPT_MAX_LINES = 60;
+const EXCERPT_MAX_LINE_CHARS = 500;
+const EXCERPT_MAX_CHARS = 6000;
+/** Below this share of oldText's (weighted) words, a stretch is a coincidence, not a candidate. */
+const EXCERPT_MIN_COVERAGE = 0.3;
+
+const wordsOf = (text: string): string[] => text.match(/[\p{L}\p{N}_]+/gu) ?? [];
+
+/**
+ * What the file has now where oldText was expected, to end the error of a failed edit. After a
+ * compaction the model edits from memory; with only "not found" it guesses again. Picks the
+ * stretch of the same height sharing the most words with oldText, rare words counting more.
+ * Starts on a new line: the first line of the error is what the loop detector compares.
+ */
+export function currentExcerpt(content: string, oldText: string): string {
+  const reread = "\nNenhum trecho parecido no arquivo. Leia-o de novo com read_file antes de editar.";
+  const fileLines = normalizeNewlines(content).split("\n");
+  const oldLines = normalizeNewlines(oldText).replace(/^\n+|\n+$/g, "").split("\n");
+  const wanted = new Set(wordsOf(oldText));
+  if (wanted.size === 0) return reread;
+
+  const lineWords = fileLines.map((line) => [...new Set(wordsOf(line))].filter((word) => wanted.has(word)));
+  const frequency = new Map<string, number>();
+  for (const words of lineWords) for (const word of words) frequency.set(word, (frequency.get(word) ?? 0) + 1);
+  const weight = (word: string) => Math.log(1 + fileLines.length / (frequency.get(word) ?? 1));
+  let total = 0;
+  for (const word of wanted) total += weight(word);
+
+  const height = Math.min(oldLines.length, fileLines.length);
+  const firstOld = normalizeLineWhitespace(oldLines[0]!);
+  const inWindow = new Map<string, number>();
+  let score = 0;
+  let best = { start: -1, score: 0 };
+  for (let end = 0; end < fileLines.length; end++) {
+    for (const word of lineWords[end]!) {
+      const count = inWindow.get(word) ?? 0;
+      if (count === 0) score += weight(word);
+      inWindow.set(word, count + 1);
+    }
+    const start = end - height + 1;
+    if (start < 0) continue;
+    // Windows shifted by a few lines often tie: prefer the one that begins as oldText does.
+    const aligned = firstOld && normalizeLineWhitespace(fileLines[start]!) === firstOld ? total * 0.05 : 0;
+    if (score + aligned > best.score + 1e-9) best = { start, score: score + aligned };
+    for (const word of lineWords[start]!) {
+      const count = inWindow.get(word)! - 1;
+      inWindow.set(word, count);
+      if (count === 0) score -= weight(word);
+    }
+  }
+  if (best.start < 0 || best.score < total * EXCERPT_MIN_COVERAGE) return reread;
+
+  const from = Math.max(0, best.start - EXCERPT_CONTEXT_LINES);
+  const to = Math.min(fileLines.length, best.start + height + EXCERPT_CONTEXT_LINES);
+  const shown: string[] = [];
+  let size = 0;
+  for (let i = from; i < to && shown.length < EXCERPT_MAX_LINES; i++) {
+    const line = fileLines[i]!;
+    const entry = `${i + 1}: ${line.length > EXCERPT_MAX_LINE_CHARS ? `${line.slice(0, EXCERPT_MAX_LINE_CHARS)}... [linha cortada]` : line}`;
+    if (shown.length > 0 && size + entry.length > EXCERPT_MAX_CHARS) break;
+    shown.push(entry);
+    size += entry.length + 1;
+  }
+  const next = from + shown.length;
+  return (
+    `\nO trecho mais parecido está assim agora (linhas ${from + 1} a ${next}; o número e os dois-pontos não fazem parte do arquivo). ` +
+    `Se for este, copie o oldText daqui:\n${shown.join("\n")}` +
+    (next < to ? `\n... [continua: read_file com offset=${next + 1}]` : "")
+  );
+}
+
 /**
  * Smart file edit function that handles exact, newline-normalized, and fuzzy whitespace matches.
  * Only the replaced stretch is rewritten: the line endings of the rest of the file stay as
@@ -420,19 +492,7 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
       }
     }
 
-    // Diagnostics if not found
-    const firstLineOld = oldLines[0] ? normalizeLineWhitespace(oldLines[0]) : "";
-    const candidateLines = origLines
-      .map((line, idx) => ({ line: normalizeLineWhitespace(line), index: idx + 1 }))
-      .filter((item) => item.line.length > 3 && (item.line.includes(firstLineOld) || firstLineOld.includes(item.line)))
-      .slice(0, 3);
-
-    let diagMsg = `oldText não encontrado em ${path}.`;
-    if (candidateLines.length > 0) {
-      diagMsg += ` Linhas semelhantes encontradas próximas às linhas: ${candidateLines.map((c) => c.index).join(", ")}.`;
-    }
-
-    return { result: diagMsg, isError: true };
+    return { result: `oldText não encontrado em ${path}.${currentExcerpt(originalRaw, oldText)}`, isError: true };
   } catch (e) {
     return { result: `Erro ao editar ${path}: ${String(e)}`, isError: true };
   }

@@ -281,7 +281,8 @@ describe("Fase 12 — B22 rotação do logger", () => {
     const original = await readFile(file, "utf8").catch(() => null);
     await mkdir(dirname(file), { recursive: true });
     const PREFILL_LINES = 100_000;
-    const tailStart = PREFILL_LINES - 500;
+    // 2,5 MB guardados, em linhas de pouco mais de 120 bytes.
+    const tailStart = PREFILL_LINES - 20_000;
     const prefill = Array.from({ length: PREFILL_LINES }, (_, i) => `[2020-01-01 00:00:00.000] INFO  prefill-${String(i).padStart(6, "0")} ${"x".repeat(80)}`).join("\n") + "\n";
     try {
       await writeFile(file, prefill, "utf8");
@@ -294,8 +295,13 @@ describe("Fase 12 — B22 rotação do logger", () => {
       await Promise.all(pending);
       const text = await readFile(file, "utf8");
       for (let i = 0; i < total; i++) expect(text).toContain(`concorrente-${i}`);
-      for (let i = tailStart; i < PREFILL_LINES; i++) expect(text).toContain(`prefill-${String(i).padStart(6, "0")}`);
-      expect(text.split("\n").filter(Boolean).length).toBe(500 + total);
+      const lines = text.split("\n").filter(Boolean);
+      const kept = lines.flatMap((line) => /prefill-(\d+)/.exec(line)?.[1] ?? []).map(Number);
+      expect(kept[0]).toBeLessThanOrEqual(tailStart);
+      expect(kept).toEqual(Array.from({ length: kept.length }, (_, i) => PREFILL_LINES - kept.length + i));
+      expect(lines.length).toBe(kept.length + total);
+      expect(lines[0]).toStartWith("[2020-01-01");
+      expect(Buffer.byteLength(text)).toBeLessThan(3 * 1024 * 1024);
     } finally {
       if (original === null) await rm(file, { force: true });
       else await writeFile(file, original, "utf8");
