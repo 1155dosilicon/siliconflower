@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-19
+
 ### Corrigido
 - **`/compact` resume quase toda a conversa** e mantém só os últimos pedidos; nos modelos de 1M ele guardava até ~320 mil tokens como recentes e resumia só o primeiro pedido, e sem provedor não reduzia nada (`src/context.ts`, `src/session.ts`).
 - **Resposta cortada não passa mais por sucesso**: se a conexão cai no meio do texto ou a saída atinge o limite, `run` e o MCP devolvem `ok: false` com o motivo em `error` e o texto parcial, e `onTurnEnd` recebe `error` (`src/llm.ts`, `src/run.ts`, `src/session.ts`).
