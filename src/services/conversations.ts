@@ -1,4 +1,4 @@
-import { mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { tempSiblingPath } from "../fs-util.js";
@@ -10,6 +10,9 @@ export const VALID_ID = /^[a-z0-9-]{1,64}$/;
 const HEADER_MAX_BYTES = 16 * 1024;
 const RENAME_ATTEMPTS = 5;
 const TITLE_MAX_CHARS = 80;
+/** A save takes milliseconds: a lock older than this was left by a process that died. */
+const LOCK_STALE_MS = 5000;
+const LOCK_RETRY_MS = 15;
 
 export interface ConversationSummary {
   id: string;
@@ -206,6 +209,30 @@ export class ConversationStore {
     return run;
   }
 
+  /**
+   * Runs `task` while no other process writes this conversation. Without it, two windows saving
+   * at the same moment both find the file unchanged, and the last one erases the other's turn.
+   */
+  private async locked<T>(target: string, task: () => Promise<T>): Promise<T> {
+    const lock = `${target}.lock`;
+    for (;;) {
+      try {
+        await (await open(lock, "wx")).close();
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const held = await stat(lock).catch(() => undefined);
+      if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await rm(lock, { force: true });
+      else await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    }
+    try {
+      return await task();
+    } finally {
+      await rm(lock, { force: true }).catch(() => {});
+    }
+  }
+
   /** Revision of the saved file (`rev`, or `updatedAt` in older files); undefined when there is none. */
   async stamp(id: string): Promise<string | undefined> {
     this.file(id); // validates the id
@@ -225,19 +252,21 @@ export class ConversationStore {
     let id = summary.id;
     await this.enqueue(async () => {
       await mkdir(this.dir, { recursive: true });
-      if (expected !== undefined) {
-        if (typeof expected !== "string") id = this.copies.get(expected) ?? id;
-        const header = await this.readHeader(`${id}.jsonl`);
-        const known = header && (typeof expected === "string" ? stampOf(header) === expected : expected.has(stampOf(header)));
-        if (header && !known) {
-          id = newConversationId();
-          if (typeof expected !== "string") this.copies.set(expected, id);
+      if (expected !== undefined && typeof expected !== "string") id = this.copies.get(expected) ?? id;
+      await this.locked(this.file(id), async () => {
+        if (expected !== undefined) {
+          const header = await this.readHeader(`${id}.jsonl`);
+          const known = header && (typeof expected === "string" ? stampOf(header) === expected : expected.has(stampOf(header)));
+          if (header && !known) {
+            id = newConversationId();
+            if (typeof expected !== "string") this.copies.set(expected, id);
+          }
         }
-      }
-      const target = this.file(id);
-      const temp = tempSiblingPath(target);
-      await writeFile(temp, `${JSON.stringify({ ...summary, id })}\n${JSON.stringify(body)}\n`, "utf8");
-      await this.replace(temp, target);
+        const target = this.file(id);
+        const temp = tempSiblingPath(target);
+        await writeFile(temp, `${JSON.stringify({ ...summary, id })}\n${JSON.stringify(body)}\n`, "utf8");
+        await this.replace(temp, target);
+      });
     });
     return id;
   }
@@ -245,7 +274,7 @@ export class ConversationStore {
   /** Changes only the title: the date stays, so the conversation keeps its place in the list. */
   async rename(id: string, title: string): Promise<void> {
     const target = this.file(id);
-    return this.enqueue(async () => {
+    return this.enqueue(() => this.locked(target, async () => {
       const text = await readFile(target, "utf8");
       const end = text.indexOf("\n");
       if (end === -1) throw new Error("arquivo de conversa incompleto");
@@ -254,7 +283,7 @@ export class ConversationStore {
       const temp = tempSiblingPath(target);
       await writeFile(temp, `${JSON.stringify({ ...header, title })}${text.slice(end)}`, "utf8");
       await this.replace(temp, target);
-    });
+    }));
   }
 
   /** An antivirus or indexer holding the old file makes the rename fail for a moment. */

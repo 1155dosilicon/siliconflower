@@ -15,6 +15,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Resumo do resumo não perde o fim**: numa nova compactação, o resumo anterior entra inteiro; antes era cortado em 4 mil caracteres e perdia as pendências (`src/context.ts`, `src/llm.ts`).
 - **Edição depois de compactar**: o resumo manda reler o trecho antes de editar, porque o modelo tentava editar de memória e errava (`src/context.ts`).
 - **Dado inválido no meio da resposta é pedido de novo**, como numa queda de conexão; antes encerrava o turno com erro (`src/llm.ts`).
+- **Duas janelas na mesma conversa não apagam mais uma à outra**: se as duas gravavam no mesmo instante, a mensagem de uma sumia sem aviso (`src/services/conversations.ts`).
 
 ## [0.25.0] - 2026-12-19
 

@@ -1,5 +1,5 @@
 import { describe, expect, test, afterAll, afterEach } from "bun:test";
-import { writeFile, readFile, rm, readdir, mkdir } from "node:fs/promises";
+import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -1131,6 +1131,36 @@ describe("two windows saving in the same millisecond", () => {
     await store.save({ id: "c", title: "t", updatedAt, messageCount: 1, rev: newRevision() }, body, seen);
     const savedAs = await store.save({ id: "c", title: "t", updatedAt, messageCount: 2, rev: newRevision() }, body, seen);
     expect(savedAs).not.toBe("c");
+  });
+
+  test("two windows saving at the same moment: one goes on as a copy, none is erased", async () => {
+    const dir = join(tmp, "same-moment");
+    const body = (content: string) => ({ history: [], messages: [{ role: "user" as const, content }], activities: [], todos: [] });
+    const summary = (id: string) => ({ id, title: "t", updatedAt: "2026-01-01T00:00:00.000Z", messageCount: 1, rev: newRevision() });
+    for (let round = 0; round < 20; round++) {
+      const id = `c${round}`;
+      const base = summary(id);
+      // One store per window: each has its own queue, like two processes.
+      const windows = [new ConversationStore(dir), new ConversationStore(dir)];
+      await windows[0]!.save(base, body("base"));
+      const ids = await Promise.all(windows.map((w, i) => w.save(summary(id), body(`janela ${i}`), new Set([base.rev]))));
+      expect(new Set(ids).size).toBe(2);
+      expect(ids).toContain(id);
+      for (const [i, saved] of ids.entries()) expect((await windows[0]!.load(saved)).messages[0]!.content).toBe(`janela ${i}`);
+    }
+    expect((await readdir(dir)).filter((name) => !name.endsWith(".jsonl"))).toEqual([]);
+  });
+
+  test("a lock left by a process that died does not stop the save", async () => {
+    const dir = join(tmp, "stale-lock");
+    await mkdir(dir, { recursive: true });
+    const lock = join(dir, "c.jsonl.lock");
+    await writeFile(lock, "");
+    await utimes(lock, new Date(0), new Date(0));
+    const store = new ConversationStore(dir);
+    const body = { history: [], messages: [], activities: [], todos: [] };
+    expect(await store.save({ id: "c", title: "t", updatedAt: "x", messageCount: 0 }, body)).toBe("c");
+    expect(existsSync(lock)).toBe(false);
   });
 
   test("files without rev still compare by updatedAt", async () => {
