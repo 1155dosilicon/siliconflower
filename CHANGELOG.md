@@ -6,6 +6,16 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **`/compact` resume quase toda a conversa** e mantém só os últimos pedidos; nos modelos de 1M ele guardava até ~320 mil tokens como recentes e resumia só o primeiro pedido, e sem provedor não reduzia nada (`src/context.ts`, `src/session.ts`).
+- **Resposta cortada não passa mais por sucesso**: se a conexão cai no meio do texto ou a saída atinge o limite, `run` e o MCP devolvem `ok: false` com o motivo em `error` e o texto parcial, e `onTurnEnd` recebe `error` (`src/llm.ts`, `src/run.ts`, `src/session.ts`).
+- **Resumo que falha não é repetido a cada mensagem**: no máximo um por turno, com espera de 1, 2, 4 e 8 turnos na mesma sessão; cancelar também interrompe o resumo (`src/session.ts`, `src/llm.ts`).
+- **Tarefa longa num pedido só também é resumida**: os passos antigos do pedido atual entram no resumo, e o pedido fica inteiro; antes eles eram só cortados. O limite de resumos por turno subiu de 8 para 100 (`src/context.ts`, `src/llm.ts`).
+- **Resumo do turno parado no limite voltou a ser escrito no Qwen**: o pedido levava `reasoning_effort` com o raciocínio desligado, e o provedor recusava com HTTP 400 (`src/llm.ts`).
+- **Resumo do resumo não perde o fim**: numa nova compactação, o resumo anterior entra inteiro; antes era cortado em 4 mil caracteres e perdia as pendências (`src/context.ts`, `src/llm.ts`).
+- **Edição depois de compactar**: o resumo manda reler o trecho antes de editar, porque o modelo tentava editar de memória e errava (`src/context.ts`).
+- **Dado inválido no meio da resposta é pedido de novo**, como numa queda de conexão; antes encerrava o turno com erro (`src/llm.ts`).
+
 ## [0.25.0] - 2026-12-19
 
 ### Alterado

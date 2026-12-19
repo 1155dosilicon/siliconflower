@@ -60,6 +60,23 @@ export const MIN_HISTORY_TOKENS = 20_000;
 export const SEMANTIC_COMPACTION_THRESHOLD = 0.8;
 /** Share of the effective history budget kept as recent turns after a semantic compaction. */
 export const SEMANTIC_KEEP_RECENT_SHARE = 0.4;
+/** `/compact` keeps this share of the current history, up to the token limit below. */
+export const MANUAL_KEEP_RECENT_SHARE = 0.2;
+export const MANUAL_KEEP_RECENT_TOKENS = 20_000;
+
+/** Tokens the automatic compaction keeps as recent turns. */
+function autoKeepRecentTokens(budgetTokens: number): number {
+  return Math.max(500, Math.floor(budgetTokens * SEMANTIC_KEEP_RECENT_SHARE));
+}
+
+/**
+ * Tokens `/compact` keeps as recent turns. It follows the size of the conversation, not of the
+ * window: 40% of a 1M window is more than most conversations, so only the first turn was summarized.
+ */
+export function manualKeepRecentTokens(messages: ChatMessage[], budgetTokens: number): number {
+  const share = Math.max(500, Math.floor(estimateMessagesTokens(messages) * MANUAL_KEEP_RECENT_SHARE));
+  return Math.min(autoKeepRecentTokens(budgetTokens), MANUAL_KEEP_RECENT_TOKENS, share);
+}
 
 /** Effective history budget: context budget minus system prompt and tool schemas. */
 export function historyBudgetTokens(
@@ -578,6 +595,30 @@ export interface CompactionSplit {
   cutIndex: number;
   oldMessages: ChatMessage[];
   recentMessages: ChatMessage[];
+  /**
+   * User messages of the current turn that come before the cut (the request and the adjustments
+   * sent while it ran): they go back word for word between the summary and the recent messages.
+   */
+  keptRequests: ChatMessage[];
+}
+
+/**
+ * Cuts inside a turn that alone exceeds the recent share: a long task is often one request with
+ * hundreds of steps, and without this its old steps were never summarized, only cut. The cut is
+ * always at the start of a step, so no tool call is separated from its results.
+ */
+function splitInsideTurn(messages: ChatMessage[], request: number, keepRecentTokens: number): CompactionSplit | undefined {
+  // The first step after the request is the earliest that can be summarized.
+  const steps: number[] = [];
+  for (let i = request + 1; i < messages.length; i++) if (messages[i]!.role === "assistant") steps.push(i);
+  if (steps.length < 2) return undefined;
+  const cut = steps.slice(1).find((i) => estimateMessagesTokens(messages.slice(i)) <= keepRecentTokens) ?? steps[steps.length - 1]!;
+  return {
+    cutIndex: cut,
+    oldMessages: messages.slice(0, cut),
+    recentMessages: messages.slice(cut),
+    keptRequests: messages.slice(request, cut).filter((m) => m.role === "user" && !isToolMediaMessage(m)),
+  };
 }
 
 /**
@@ -586,14 +627,21 @@ export interface CompactionSplit {
  * and never splits an assistant(tool_calls) -> tool(results) pair. Returns undefined when there
  * is nothing meaningfully older than the current turn to summarize.
  */
-export function splitHistoryForCompaction(messages: ChatMessage[], budgetTokens: number): CompactionSplit | undefined {
-  const keepRecentTokens = Math.max(500, Math.floor(budgetTokens * SEMANTIC_KEEP_RECENT_SHARE));
+export function splitHistoryForCompaction(
+  messages: ChatMessage[],
+  budgetTokens: number,
+  keepRecentTokens = autoKeepRecentTokens(budgetTokens)
+): CompactionSplit | undefined {
   const candidates: number[] = [];
+  // An adjustment sent while the turn runs (steering) belongs to its turn and starts no other.
+  let request = -1;
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
-    if (m.role === "user" && !isToolMediaMessage(m)) candidates.push(i);
+    if (m.role !== "user" || isToolMediaMessage(m)) continue;
+    candidates.push(i);
+    if (!m.steering) request = i;
   }
-  if (candidates.length < 2) return undefined;
+  if (!candidates.length) return undefined;
   let cut = -1;
   for (const i of candidates) {
     if (i === 0) continue;
@@ -602,12 +650,26 @@ export function splitHistoryForCompaction(messages: ChatMessage[], budgetTokens:
       break;
     }
   }
-  // The current turn alone exceeds the recent share: keep only it and summarize everything before.
-  if (cut === -1) cut = candidates[candidates.length - 1]!;
+  // The current turn alone exceeds the recent share: summarize its old steps too. With no step to
+  // summarize, keep the turn whole and summarize everything before it.
+  if (cut === -1) {
+    const inside = request >= 0 && estimateMessagesTokens(messages.slice(request)) > keepRecentTokens
+      ? splitInsideTurn(messages, request, keepRecentTokens)
+      : undefined;
+    if (inside) return inside;
+    cut = candidates[candidates.length - 1]!;
+  }
   if (cut <= 0) return undefined;
   const oldMessages = messages.slice(0, cut);
   if (oldMessages.length < 2) return undefined;
-  return { cutIndex: cut, oldMessages, recentMessages: messages.slice(cut) };
+  return { cutIndex: cut, oldMessages, recentMessages: messages.slice(cut), keptRequests: [] };
+}
+
+const SUMMARY_MARK = "[compactação semântica]";
+
+/** The summary left by an earlier compaction. */
+export function isSummaryMessage(message: ChatMessage): boolean {
+  return message.role === "user" && message.content.startsWith(SUMMARY_MARK);
 }
 
 function clipTranscript(text: string, maxChars: number): string {
@@ -619,7 +681,11 @@ export function buildCompactionTranscript(messages: ChatMessage[]): string {
   const parts: string[] = [];
   for (const m of messages) {
     if (m.role === "user") {
-      if (m.content.trim()) parts.push(`## usuário\n${clipTranscript(m.content, 4000)}`);
+      if (m.content.trim()) {
+        // The earlier summary goes whole: its last section is what is still to be done. What the
+        // user asked is clipped late, because it holds the rules of the task.
+        parts.push(isSummaryMessage(m) ? `## resumo anterior\n${m.content}` : `## usuário\n${clipTranscript(m.content, 12_000)}`);
+      }
     } else if (m.role === "assistant") {
       const bits: string[] = [];
       if (m.content.trim()) bits.push(clipTranscript(m.content, 4000));
@@ -647,9 +713,10 @@ export function buildSummaryMessage(summary: string, droppedMessages: number, pl
   return {
     role: "user",
     content:
-      `[compactação semântica] O começo desta conversa (${droppedMessages} mensagens) foi resumido para caber no contexto. ` +
+      `${SUMMARY_MARK} O começo desta conversa (${droppedMessages} mensagens) foi resumido para caber no contexto. ` +
       "Use o resumo abaixo como contexto do que já foi feito: não refaça o que está pronto e, se precisar de um detalhe " +
-      "descartado, leia o arquivo ou rode o comando de novo em vez de supor.\n\n" +
+      "descartado, leia o arquivo ou rode o comando de novo em vez de supor. Antes de editar um arquivo, leia de novo o " +
+      "trecho: o texto exato dele não está mais aqui.\n\n" +
       summary.trim() +
       planText,
   };

@@ -8,6 +8,8 @@ import {
   compressHistory,
   contextBudget,
   estimateTokens,
+  estimateMessagesTokens,
+  isSummaryMessage,
   needsSemanticCompaction,
   processToolOutput,
   splitHistoryForCompaction,
@@ -70,6 +72,10 @@ export interface ChatOptions {
   signal?: AbortSignal;
   /** Current plan (`todowrite`), carried into the compaction note so it survives a cut history. */
   plan?: TodoItem[];
+  /** False when a summary has just failed: only the deterministic compaction runs in this turn. */
+  semanticCompaction?: boolean;
+  /** The summary failed inside the turn, so the session waits before asking for another one. */
+  onSummaryFailed?: () => void;
   /**
    * Asked when the turn reaches a limit (`askAfterSteps`, `askAfterTokens`, `askAfterMinutes`)
    * or looks stuck in a loop: true goes on. Without it (subagents, `run` without a terminal),
@@ -152,7 +158,7 @@ export function outputBudget(model = "", thinking = true): number {
 /** How many read-only tool calls of one step run at the same time. */
 export const PARALLEL_TOOL_LIMIT = 6;
 /** How many semantic compactions one turn may trigger (protects against a runaway loop). */
-const MAX_SEMANTIC_COMPACTIONS_PER_TURN = 8;
+const MAX_SEMANTIC_COMPACTIONS_PER_TURN = 100;
 
 /**
  * Summarizes older messages into the structured report used by semantic compaction
@@ -179,7 +185,7 @@ const SUMMARY_INSTRUCTION = `Resuma a conversa abaixo como contexto para o agent
 ## Testes
 ## Pendências
 
-Liste caminhos de arquivo e comandos quando aparecerem na conversa. Destaque o que ainda falta fazer.`;
+Se houver um resumo anterior, junte-o ao novo sem perder decisões, regras nem pendências ainda abertas. Copie as regras e os valores exatos que o usuário definiu. Liste caminhos de arquivo e comandos quando aparecerem na conversa. Destaque o que ainda falta fazer.`;
 
 export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<string | undefined> {
   const { messages, signal } = opts;
@@ -190,7 +196,11 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
     const summaryTokens = Math.min(4096, Math.max(512, Math.floor(context * 0.2)));
     // Leave room for the instruction, the summary output and a safety margin.
     const inputBudget = Math.max(1000, Math.min(opts.inputBudget ?? 60_000, context - summaryTokens - 1500));
-    const bounded = compressHistory(messages, inputBudget, { plan: opts.plan });
+    // The earlier summary is all that is left of the older turns: it is never shortened or
+    // dropped to fit the rest.
+    const earlier = messages[0] && isSummaryMessage(messages[0]) ? [messages[0]] : [];
+    const room = Math.max(1000, inputBudget - estimateMessagesTokens(earlier));
+    const bounded = [...earlier, ...compressHistory(messages.slice(earlier.length), room, { plan: opts.plan })];
     const transcript = buildCompactionTranscript(bounded);
     const transcriptMessage = `${SUMMARY_INSTRUCTION}\n\n--- INÍCIO DA CONVERSA ---\n${transcript}\n--- FIM DA CONVERSA ---`;
     const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
@@ -345,7 +355,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   let finalThinking = "";
   // Semantic compaction (LLM summary) replaces older turns when the history nears the budget.
   // A failed summary falls back to the deterministic compressHistory for the rest of the turn.
-  let semanticFailed = false;
+  let semanticFailed = opts.semanticCompaction === false;
   let semanticCompacted = false;
   let semanticAttempts = 0;
   const doneEvent = (content: string, reasoningText: string): StreamEvent => ({
@@ -397,6 +407,13 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     );
     let summary = "";
     let failure = "";
+    // The summary does not need reasoning; a provider that cannot disable thinking
+    // (forced-thinking models) simply gets no flag.
+    const thinkingOff: Record<string, unknown> = sendThinking
+      ? { ...thinkingFieldsFor(config.model, "none", { includePreserve: false }) }
+      : {};
+    // Qwen refuses an effort together with thinking off (HTTP 400), and the summary was lost.
+    const sendEffort = supportsEffort && Boolean(effort) && Object.keys(thinkingOff).length === 0;
     // tool_choice "none" keeps the request equal to the earlier ones (prompt cache); a provider
     // that refuses it gets the request again without tools.
     for (let withTools = apiTools.length > 0; ; withTools = false) {
@@ -413,12 +430,8 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
               stream: true,
               max_completion_tokens: outputLimit,
               stream_options: { include_usage: true },
-              ...(supportsEffort && effort ? { reasoning_effort: "low" } : {}),
-              // The summary does not need reasoning; a provider that cannot disable thinking
-              // (forced-thinking models) simply gets no flag.
-              ...(sendThinking
-                ? thinkingFieldsFor(config.model, "none", { includePreserve: false })
-                : {}),
+              ...(sendEffort ? { reasoning_effort: "low" } : {}),
+              ...thinkingOff,
               ...(withTools ? { tools: apiTools, tool_choice: "none" } : {}),
             } as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
             { signal: controller.signal }
@@ -529,13 +542,16 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
           };
         }
         if (summary) {
-          history.splice(0, split.cutIndex, buildSummaryMessage(summary, split.oldMessages.length, plan));
+          history.splice(0, split.cutIndex, buildSummaryMessage(summary, split.oldMessages.length, plan), ...split.keptRequests);
           semanticCompacted = true;
           semanticAttempts++;
+          // A summary that frees nothing would be asked again on every step.
+          if (needsSemanticCompaction(history, historyBudget)) semanticFailed = true;
           void log("info", `LLM step ${step}: compactacao semantica (${split.oldMessages.length} mensagens resumidas)`);
           yield { type: "compact", mode: "semantic", dropped: split.oldMessages.length };
         } else {
           semanticFailed = true;
+          opts.onSummaryFailed?.();
         }
       }
     }
@@ -817,10 +833,12 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
           }
         }
       } catch (err) {
-        if (signal?.aborted || drops >= STREAM_DROP_RETRIES || !isConnectionDrop(err)) throw err;
+        // A line that is not JSON is a response damaged on the way, like a dropped connection.
+        const damaged = err instanceof SyntaxError;
+        if (signal?.aborted || drops >= STREAM_DROP_RETRIES || !(damaged || isConnectionDrop(err))) throw err;
         drops++;
-        void log("warn", `LLM step ${step}: conexão caiu no meio da resposta; repetindo o passo (${drops}/${STREAM_DROP_RETRIES}): ${describeApiError(err)}`);
-        yield { type: "retry", message: `⚠️ a conexão caiu; repetindo (${drops}/${STREAM_DROP_RETRIES})...` };
+        void log("warn", `LLM step ${step}: ${damaged ? "resposta inválida do provedor" : "conexão caiu no meio da resposta"}; repetindo o passo (${drops}/${STREAM_DROP_RETRIES}): ${describeApiError(err)}`);
+        yield { type: "retry", message: `⚠️ ${damaged ? "o provedor enviou uma resposta inválida" : "a conexão caiu"}; repetindo (${drops}/${STREAM_DROP_RETRIES})...` };
         await wait(STREAM_DROP_RETRY_DELAY_MS * drops, signal);
         throwIfAborted(signal);
         continue;
@@ -914,15 +932,18 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         turn.push(finalMsg);
         history.push(finalMsg);
       }
+      let incomplete: string | undefined;
       if (finishReason === "length") {
         const notice = `[Resposta cortada: atingiu o limite de ${outputLimit} tokens de saída. Envie "continue" para prosseguir.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
+        incomplete = notice.slice(1, -1);
       } else if (finishReason === null) {
         void log("warn", `LLM step ${step}: stream encerrado sem finish_reason`);
         const notice = `[Resposta interrompida: o provedor ou a conexão encerrou o stream antes do fim, e ela pode estar incompleta. Envie "continue" para prosseguir.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
+        incomplete = notice.slice(1, -1);
       } else if (finishReason === "insufficient_system_resource" || finishReason === "aborted") {
         // Finish reasons of the DeepSeek models: the generation was cut short by the
         // provider itself, and the text that came may be incomplete.
@@ -931,8 +952,9 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         const notice = `[Resposta interrompida: ${why}, e ela pode estar incompleta. Envie "continue" para prosseguir.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
+        incomplete = notice.slice(1, -1);
       }
-      yield doneEvent(finalContent, finalThinking);
+      yield { ...doneEvent(finalContent, finalThinking), ...(incomplete ? { incomplete } : {}) };
       return;
     }
 

@@ -172,7 +172,7 @@ Exemplo completo do `config.json`:
 
 `contextTokens` é quanto cada pedido pode usar (prompt, ferramentas e histórico); acima disso o histórico antigo é compactado. Quando ausente, o padrão segue o catálogo de modelos: 80% da janela documentada (800 mil em todos os modelos da lista testada, que têm 1M, menos o `auto`, com ~104 mil por não dizer qual modelo escolheu) e 90 mil para modelos desconhecidos. Um valor explícito no `config.json` sempre vence.
 
-- Ao atingir ~80% do orçamento efetivo (histórico, descontados prompt e ferramentas), o agente pede ao próprio modelo um resumo estruturado do começo da conversa (objetivo, decisões, arquivos modificados, testes, pendências) e mantém os turnos recentes. Se o provedor falhar nessa hora, a compactação determinística (`compressHistory`) assume. `/compact` força a compactação na hora.
+- Ao atingir ~80% do orçamento efetivo (histórico, descontados prompt e ferramentas), o agente pede ao próprio modelo um resumo estruturado do começo da conversa (objetivo, decisões, arquivos modificados, testes, pendências) e mantém os turnos recentes. Num pedido único e longo, resume os passos antigos dele e mantém o pedido inteiro. Se o provedor falhar nessa hora, a compactação determinística (`compressHistory`) assume. `/compact` compacta na hora, em qualquer tamanho de conversa: resume quase tudo e mantém só os últimos pedidos (até 20% da conversa, no máximo ~20 mil tokens; o último pedido sempre fica).
 - Os resultados que o modelo ainda não viu são os últimos a encolher: antes de cortá-los, turnos antigos inteiros são descartados para abrir espaço; se ainda não couberem, cada um mostra o começo e diz como ler o resto. O pedido atual e o par `tool_calls`→`tool` do passo nunca são descartados no meio.
 - O raciocínio preservado (Qwen, DeepSeek e GLM) nunca é encurtado. Só no último recurso, se uma única mensagem (com o raciocínio dela) já passar do orçamento, esse raciocínio é descartado; o mesmo vale no fallback determinístico de `/compact`.
 - O plano aberto (`todowrite`) entra na nota de compactação, então continua valendo depois de um histórico descartado.
@@ -320,6 +320,7 @@ siliconflower run --json -q "quantos testes existem?"           # uma linha de J
 - `--json` imprime no fim `{ok, cancelled, text, error, conversationId, tools, tokens, turnTokens, turnCost, cachedTokens, stopped}` (e também `turnCostMoney`, `sessionCost` e `currency` quando o modelo tem preço em `prices`):
   - `tokens` é o tamanho do último pedido e `turnTokens` o total bruto da resposta;
   - `turnCost` é o mesmo turno já ponderado como em `askAfterTokens`, e `cachedTokens` mostra quanto disso o provedor serviu do cache;
+  - se a resposta foi cortada (a conexão caiu ou a saída atingiu o limite), `ok` é `false`, `error` diz o motivo e `text` traz a parte que chegou.
   - `stopped` (`reason`: `steps`, `tokens`, `time` ou `loop`) aparece quando ela parou num limite, com `text` sendo o resumo.
 - `--max-steps`, `--max-tokens` e `--max-minutes` trocam os limites só nesta execução (`0` = sem limite).
 - Num terminal, as perguntas do agente (`ask_question` e o "continuar?" dos limites) aparecem para você responder; um número escolhe a opção. Sem terminal (script, pipe), o agente põe a pergunta na resposta final e, num limite, a resposta termina com o resumo, como nos subagentes.

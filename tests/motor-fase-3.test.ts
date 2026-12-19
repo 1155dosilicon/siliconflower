@@ -1,3 +1,4 @@
+import { runTurn } from "../src/run.js";
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -451,6 +452,107 @@ describe("Fase 3: compactação semântica", () => {
     await semanticSession.close();
     await fallbackSession.close();
     await cliSession.close();
+  });
+
+  test("/compact numa janela de 1M resume quase tudo e mantém só os últimos pedidos", async () => {
+    const run = async (summary: string | undefined) => {
+      let call = 0;
+      let summarized = 0;
+      const session = new AgentSession({ ...CONFIG, contextTokens: 800_000 }, {}, {
+        stream: async function* () {
+          const content = `RESPOSTA_${++call}. ${"x".repeat(14_000)}`;
+          yield { type: "done", content, reasoning: "", messages: [{ role: "assistant", content }] };
+        },
+        summarize: async (opts) => {
+          summarized = opts.messages.length;
+          return summary;
+        },
+      });
+      try {
+        for (let i = 1; i <= 20; i++) await session.send(`pedido ${i}`);
+        return { res: await session.compact(), summarized };
+      } finally {
+        await session.close();
+      }
+    };
+
+    const semantic = await run("## Objetivo\nRESUMO");
+    expect(semantic.res.method).toBe("semantic");
+    expect(semantic.summarized).toBeGreaterThanOrEqual(30); // of 40 messages
+    expect(semantic.summarized).toBeLessThan(40); // the last requests stay whole
+    expect(semantic.res.tokensAfter).toBeLessThan(semantic.res.tokensBefore * 0.3);
+
+    const fallback = await run(undefined);
+    expect(fallback.res.method).toBe("deterministic");
+    expect(fallback.res.tokensAfter).toBeLessThanOrEqual(fallback.res.tokensBefore * 0.6);
+  });
+
+  test("um resumo que falha não é pedido de novo a cada mensagem", async () => {
+    const tries: number[] = [];
+    let turn = 0;
+    const allowed: (boolean | undefined)[] = [];
+    const session = new AgentSession({ ...CONFIG, contextTokens: 8000 }, {}, {
+      stream: async function* (opts) {
+        allowed.push(opts.semanticCompaction);
+        const content = "x".repeat(40_000);
+        yield { type: "done", content, reasoning: "", messages: [{ role: "assistant", content }] };
+      },
+      summarize: async () => {
+        tries.push(turn);
+        return undefined;
+      },
+    });
+    try {
+      for (turn = 1; turn <= 9; turn++) await session.send(`pedido ${turn}`);
+      // Waits 1, then 2, then 4 turns.
+      expect(tries).toEqual([3, 5, 8]); // the history only nears the budget on turn 3
+      // Where it failed or is waiting, llm.ts does not ask again in the same turn.
+      expect(allowed).toEqual([true, true, ...Array(7).fill(false)]);
+      await session.compact();
+      expect(tries.length).toBe(4);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("resposta cortada: run devolve ok false, o motivo e o texto parcial", async () => {
+    const session = new AgentSession(CONFIG, {}, {
+      stream: async function* () {
+        const content = "metade\n\n[Resposta interrompida: caiu]";
+        yield { type: "done", content, reasoning: "", messages: [{ role: "assistant", content }], incomplete: "Resposta interrompida: caiu" };
+      },
+    });
+    let out = "";
+    try {
+      const result = await runTurn(session, { prompt: "oi" }, { out: (t) => { out += t; }, err: () => {} });
+      expect(result).toMatchObject({ ok: false, cancelled: false, error: "Resposta interrompida: caiu" });
+      expect(result.text).toContain("metade");
+      expect(out).toContain("metade");
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("num pedido único e longo, resume os passos antigos e mantém o pedido, os ajustes e os pares de ferramenta", () => {
+    const messages: ChatMessage[] = [{ role: "user", content: "PEDIDO" }];
+    for (let i = 0; i < 20; i++) {
+      messages.push({ role: "assistant", content: "", toolCalls: [{ id: `c${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }] });
+      messages.push({ role: "tool", toolCallId: `c${i}`, content: "x".repeat(5000) });
+      if (i === 3) messages.push({ role: "user", content: "AJUSTE", steering: true });
+    }
+    const split = splitHistoryForCompaction(messages, 20_000)!;
+    expect(split.keptRequests.map((m) => m.content)).toEqual(["PEDIDO", "AJUSTE"]);
+    expect(split.recentMessages[0]!.role).toBe("assistant");
+    expect(split.oldMessages.at(-1)!.role).toBe("tool");
+    expect(split.recentMessages.length).toBeGreaterThanOrEqual(2);
+    // The next compaction finds the same request again, now after the summary.
+    const next = [buildSummaryMessage("S", 10), ...split.keptRequests, ...messages.slice(1).filter((m) => !m.steering)];
+    expect(splitHistoryForCompaction(next, 20_000)!.keptRequests.map((m) => m.content)).toEqual(["PEDIDO", "AJUSTE"]);
+  });
+
+  test("o resumo anterior entra inteiro na compactação seguinte", () => {
+    const earlier = buildSummaryMessage(`${"a".repeat(9000)} PENDENCIA_FINAL`, 10);
+    expect(buildCompactionTranscript([earlier])).toContain("PENDENCIA_FINAL");
   });
 });
 

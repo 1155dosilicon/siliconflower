@@ -156,11 +156,22 @@ describe("a response cut off at the output limit", () => {
     expect(result.result).not.toContain("Corrija");
   });
 
+  test("a damaged line in the stream is requested again instead of ending the turn", async () => {
+    const { events } = await run([new Response("data: {isto nao e json\n\n", { headers: { "Content-Type": "text/event-stream" } }), sse([chunk({ content: "inteira" }, "stop")])]);
+    expect(events.some((e) => e.type === "retry" && e.message?.includes("resposta inválida"))).toBe(true);
+    expect(events.some((e) => e.type === "error")).toBe(false);
+    expect(events.find((e) => e.type === "done")!.content).toBe("inteira");
+  });
+
   test("warns when the text of the answer is interrupted, but not when it finished", async () => {
     const cut = await run([sse([chunk({ content: "metade" })])]);
     expect(cut.events.find((e) => e.type === "done")!.content).toContain("Resposta interrompida");
     const whole = await run([sse([chunk({ content: "inteira" }, "stop")])]);
     expect(whole.events.find((e) => e.type === "done")!.content).toBe("inteira");
+    expect(cut.events.find((e) => e.type === "done")!.incomplete).toContain("Resposta interrompida");
+    expect(whole.events.find((e) => e.type === "done")!.incomplete).toBeUndefined();
+    const long = await run([sse([chunk({ content: "metade" }, "length")])]);
+    expect(long.events.find((e) => e.type === "done")!.incomplete).toContain("Resposta cortada");
   });
 
   test("write_file reports bytes, not characters", async () => {

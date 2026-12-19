@@ -196,8 +196,9 @@ export type StreamEvent =
   | { type: "limit"; reason: LimitReason; steps: number; tokens: number; elapsedMs: number; detail?: string }
   /** `messages` holds the messages produced in this turn (tool calls, tool results, final answer).
    * `history`, when present, is the full API history after the turn (used when semantic compaction
-   * replaced the older turns during the turn). */
-  | { type: "done"; content: string; reasoning: string; messages?: ChatMessage[]; history?: ChatMessage[] };
+   * replaced the older turns during the turn). `incomplete` says why the final answer was cut off
+   * (connection closed, output limit): the text is kept, but the turn did not really finish. */
+  | { type: "done"; content: string; reasoning: string; messages?: ChatMessage[]; history?: ChatMessage[]; incomplete?: string };
 
 export interface McpToolAnnotations {
   title?: string;

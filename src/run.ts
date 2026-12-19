@@ -115,6 +115,7 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
   let turnCost = 0;
   let cachedTokens = 0;
   let stopped: RunStop | null = null;
+  let incomplete: string | null = null;
 
   const stopStream = session.onStreamEvent((ev) => {
     switch (ev.type) {
@@ -158,6 +159,9 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
         cachedTokens += cached;
         break;
       }
+      case "done":
+        incomplete = ev.incomplete ?? null;
+        break;
       case "limit":
         stopped = {
           reason: ev.reason,
@@ -202,7 +206,8 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
   const added = state.messages.slice(before);
   const reply = redact(added.length && added[added.length - 1]!.role === "assistant" ? added[added.length - 1]!.content : "");
   const cancelled = state.status === "cancelado";
-  const error = cancelled || !state.error ? null : redact(state.error);
+  const failure = state.error || incomplete;
+  const error = cancelled || !failure ? null : redact(failure);
   const costs = session.costSummary();
   const sessionMoney = costs.session.money;
   const turnMoney = costs.turn.money;
@@ -229,7 +234,7 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
     if (wroteText && !endsWithNewline) io.out("\n");
     // Nothing streamed (e.g. the "empty answer" note, or an error before any text).
     if (!wroteText && reply && result.ok) io.out(`${reply}\n`);
-  } else if (result.ok && reply) {
+  } else if ((result.ok || incomplete) && reply) {
     io.out(`${reply}\n`);
   }
   if (!options.json) {

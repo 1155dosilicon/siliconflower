@@ -37,6 +37,7 @@ import {
   estimateTokens,
   formatTokenCount,
   historyBudgetTokens,
+  manualKeepRecentTokens,
   needsSemanticCompaction,
   splitHistoryForCompaction,
 } from "./context.js";
@@ -859,19 +860,34 @@ export class AgentSession {
     return historyBudgetTokens(this.config.contextTokens, this.state.model, estimateTokens(prompt), this.toolSchemaTokens());
   }
 
+  /** Failed summaries in a row, and how many turns go by before the next automatic one. */
+  private summaryFailures = 0;
+  private summaryWaitTurns = 0;
+
+  /** Each try can cost a full request: wait 1, 2, 4 and then 8 turns. `/compact` never waits. */
+  private noteSummaryFailure(): void {
+    this.summaryWaitTurns = Math.min(8, 2 ** this.summaryFailures);
+    this.summaryFailures++;
+  }
+
   /**
    * Summarizes the older turns with the LLM and keeps the recent ones. Returns the summary and
    * how many messages were replaced, or undefined when there is nothing to summarize or the
    * provider failed (the caller falls back to the deterministic compaction).
    */
-  private async semanticCompact(budget: number): Promise<{ summary: string; dropped: number } | undefined> {
-    const split = splitHistoryForCompaction(this.history, budget);
+  private async semanticCompact(
+    budget: number,
+    keepRecentTokens?: number,
+    signal?: AbortSignal
+  ): Promise<{ summary: string; dropped: number } | undefined> {
+    const split = splitHistoryForCompaction(this.history, budget, keepRecentTokens);
     if (!split) return undefined;
     const summary = await this.summarize({
       config: this.runtimeConfig(undefined, "compaction"),
       messages: split.oldMessages,
       plan: this.context.todos.get(),
       inputBudget: Math.min(budget, 60_000),
+      ...(signal ? { signal } : {}),
       onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
         this.addUsageCost(promptTokens, completionTokens, cachedTokens);
         this.patch({
@@ -888,9 +904,14 @@ export class AgentSession {
         });
       },
     });
-    if (!summary) return undefined;
+    if (!summary) {
+      if (!signal?.aborted) this.noteSummaryFailure();
+      return undefined;
+    }
+    this.summaryFailures = 0;
+    this.summaryWaitTurns = 0;
     const replacement = buildSummaryMessage(summary, split.oldMessages.length, this.context.todos.get());
-    this.history = pruneMedia([replacement, ...split.recentMessages]);
+    this.history = pruneMedia([replacement, ...split.keptRequests, ...split.recentMessages]);
     await log("info", `Compactação semântica: ${split.oldMessages.length} mensagens resumidas; histórico agora com ${this.history.length}`);
     return { summary, dropped: split.oldMessages.length };
   }
@@ -925,7 +946,8 @@ export class AgentSession {
       };
     }
     const budget = this.effectiveHistoryBudget();
-    const semantic = await this.semanticCompact(budget);
+    const keepRecent = manualKeepRecentTokens(this.history, budget);
+    const semantic = await this.semanticCompact(budget, keepRecent);
     if (semantic) {
       const tokensAfter = estimateMessagesTokens(this.history);
       this.patch({});
@@ -941,7 +963,7 @@ export class AgentSession {
         detail: `Resumo por LLM de ${semantic.dropped} mensagens.`,
       };
     }
-    const split = splitHistoryForCompaction(this.history, budget);
+    const split = splitHistoryForCompaction(this.history, budget, keepRecent);
     if (!split) {
       return {
         compacted: false,
@@ -953,7 +975,10 @@ export class AgentSession {
         detail: "Não há turnos antigos suficientes para resumir (o turno atual é preservado).",
       };
     }
-    const target = Math.max(500, Math.floor(budget * 0.5));
+    // Without a summary, what is cut is lost: cut to half the budget, and to half the conversation
+    // only when it is already below that (half of a 1M window would cut nothing).
+    const halfBudget = Math.floor(budget * 0.5);
+    const target = Math.max(500, tokensBefore > halfBudget ? halfBudget : Math.floor(tokensBefore * 0.5));
     // The preserved reasoning is never shortened: whole turns are dropped instead, exactly like
     // the compaction inside the turn.
     const compressed = compressHistory(this.history, target, {
@@ -1515,6 +1540,8 @@ export class AgentSession {
     let hadError = false;
     let saving: Promise<void> | undefined;
     let assistantMsgAdded = false;
+    // The final answer was cut off: reported to onTurnEnd as "error".
+    let cutOff = false;
     // Set when llm.ts stopped the turn at a limit: reported to onTurnEnd as "limit".
     let limitReached = false;
     // Finished tool steps, kept even if the turn fails or is cancelled later: otherwise the
@@ -1545,8 +1572,11 @@ export class AgentSession {
       const historyBudget = this.effectiveHistoryBudget(systemPrompt);
       // Around 80% of the effective budget: summarize the older turns with the LLM before
       // calling the provider; compressHistory stays as the deterministic fallback in llm.ts.
-      if (needsSemanticCompaction(this.history, historyBudget)) {
-        const compacted = await this.semanticCompact(historyBudget);
+      const waiting = this.summaryWaitTurns > 0;
+      if (waiting) this.summaryWaitTurns--;
+      const failuresBefore = this.summaryFailures;
+      if (!waiting && needsSemanticCompaction(this.history, historyBudget)) {
+        const compacted = await this.semanticCompact(historyBudget, undefined, controller.signal);
         if (compacted) await this.fireOnCompact("semantic", compacted.dropped);
         this.patch({});
       }
@@ -1560,6 +1590,8 @@ export class AgentSession {
         signal: controller.signal,
         // Read at turn start: the plan is what survives a compaction, so it must be current.
         plan: this.context.todos.get(),
+        semanticCompaction: !waiting && this.summaryFailures <= failuresBefore,
+        onSummaryFailed: () => this.noteSummaryFailure(),
         executeTool: async (name, args) => {
           await (toolsReady ??= recordSnapshot().then(saveProgress));
           return this.executeTool(name, args);
@@ -1643,6 +1675,7 @@ export class AgentSession {
             await this.fireOnCompact(ev.mode, ev.dropped);
             break;
           case "done": {
+            if (ev.incomplete) cutOff = true;
             const final = ev.content?.trim() || accText.trim();
             const finalThinking = ev.reasoning?.trim() || accThinking.trim();
             // Nothing at all (no text, no tool step): without a note the turn would end in
@@ -1702,7 +1735,7 @@ export class AgentSession {
       saving = this.saveConversation();
       this.patch({ question: null, streaming: false, liveText: "" });
     }
-    const turnStatus: TurnEndStatus = controller.signal.aborted ? "cancelled" : hadError ? "error" : limitReached ? "limit" : "completed";
+    const turnStatus: TurnEndStatus = controller.signal.aborted ? "cancelled" : hadError || cutOff ? "error" : limitReached ? "limit" : "completed";
     const endHooks = await resolveHooks(this.config.hooks, this.cwd);
     if (endHooks?.onTurnEnd) await runHook("onTurnEnd", endHooks, { cwd: this.cwd, turnStatus }, undefined);
     await recordSnapshot();
