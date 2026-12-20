@@ -500,14 +500,18 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     throwIfAborted(signal);
     // Steering: messages typed while the turn runs enter the history before the next step.
     if (takeSteering) {
+      const injected: ChatMessage[] = [];
       for (const raw of takeSteering()) {
         const text = raw.trim();
         if (!text) continue;
         const steerMsg: ChatMessage = { role: "user", content: text, steering: true };
         history.push(steerMsg);
         turn.push(steerMsg);
+        injected.push(steerMsg);
         void log("info", `LLM step ${step}: ajuste do usuario injetado no turno: ${text.slice(0, 120)}`);
       }
+      // A turn cut later keeps only what came in `step` events.
+      if (injected.length) yield { type: "step", messages: injected };
     }
     // Semantic compaction: near 80% of the effective budget, let the model summarize the older
     // turns (goal, decisions, modified files, tests, pending work) and keep the recent ones.
@@ -899,17 +903,21 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       if (takeSteering) {
         const pendingSteer = takeSteering().map((t) => t.trim()).filter(Boolean);
         if (pendingSteer.length) {
+          const injected: ChatMessage[] = [];
           if (content || thinking) {
             const said: ChatMessage = { role: "assistant", content, ...(thinking ? { reasoning: thinking } : {}) };
             turn.push(said);
             history.push(said);
+            injected.push(said);
           }
           for (const text of pendingSteer) {
             const steerMsg: ChatMessage = { role: "user", content: text, steering: true };
             history.push(steerMsg);
             turn.push(steerMsg);
+            injected.push(steerMsg);
             void log("info", `LLM step ${step}: ajuste do usuario injetado no turno: ${text.slice(0, 120)}`);
           }
+          yield { type: "step", messages: injected };
           continue;
         }
       }
@@ -966,7 +974,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         id: c.id,
         type: "function" as const,
         // Broken JSON in the history can make a provider refuse every later request.
-        function: { name: c.name, arguments: parseToolArgs(c.args) ? c.args : "{}" },
+        function: { name: c.name, arguments: c.args && parseToolArgs(c.args) ? c.args : "{}" },
       })),
       // Stored so the next request sends back the same prefix.
       ...(keepReasoning ? { reasoning: thinking } : {}),

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { chmod, lstat, mkdir, rm, writeFile, symlink, rmdir } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { withoutSecrets } from "../shell.js";
 import { log } from "../logger.js";
@@ -142,11 +142,28 @@ export class SnapshotManager {
     if (!current) throw new Error("não foi possível capturar o estado atual do repositório");
     if (current.repoRoot !== snapshot.repoRoot) throw new Error("o snapshot é de outro repositório");
     const root = snapshot.repoRoot;
-    const diff = await runGit(["diff", "--name-status", "--no-renames", "-z", snapshot.tree, current.tree], { cwd: root });
-    if (diff.code !== 0) throw new Error(`git diff falhou: ${diff.stderr.trim()}`);
+    const changes = async (tree: string) => {
+      const diff = await runGit(["diff", "--name-status", "--no-renames", "-z", snapshot.tree, tree], { cwd: root });
+      if (diff.code !== 0) throw new Error(`git diff falhou: ${diff.stderr.trim()}`);
+      return parseNameStatus(diff.stdout);
+    };
     const restored: string[] = [];
     const deleted: string[] = [];
-    const entries = parseNameStatus(diff.stdout);
+    const entries = await changes(current.tree);
+    // The ignore rules go back first: under the rules of the turn, files that were ignored before
+    // it (.env, node_modules) look like files it created, and would be deleted.
+    const rules = entries.filter((e) => basename(e.path) === ".gitignore");
+    if (rules.length) {
+      await this.apply(rules, snapshot, restored, deleted);
+      const now = await this.capture();
+      if (!now) throw new Error("não foi possível capturar o estado atual do repositório");
+      await this.apply(await changes(now.tree), snapshot, restored, deleted);
+    } else await this.apply(entries, snapshot, restored, deleted);
+    return { restored, deleted };
+  }
+
+  private async apply(entries: { status: string; path: string }[], snapshot: SnapshotInfo, restored: string[], deleted: string[]): Promise<void> {
+    const root = snapshot.repoRoot;
     const insideRoot = (abs: string): boolean => abs !== root && abs.startsWith(`${root}${sep}`);
     const removePath = async (abs: string): Promise<void> => {
       // recursive: a path that was a file when the snapshot was taken may be a directory now.
@@ -172,7 +189,7 @@ export class SnapshotManager {
       const modeRes = await runGit(["ls-tree", "-z", snapshot.tree, "--", entry.path], { cwd: root });
       const line = modeRes.stdout.toString("utf8").split("\0")[0] ?? "";
       const mode = line.split(" ")[0] ?? "100644";
-      const blob = await runGit(["cat-file", "blob", `${snapshot.tree}:${entry.path}`], { cwd: root });
+      const blob = await runGit(["cat-file", "--filters", `${snapshot.tree}:${entry.path}`], { cwd: root });
       if (blob.code !== 0) continue;
       // Rebuild parent directories; a parent path may currently be a file (a snapshot directory
       // replaced by a file), so clear non-directory ancestors before mkdir.
@@ -186,7 +203,6 @@ export class SnapshotManager {
       }
       restored.push(entry.path);
     }
-    return { restored, deleted };
   }
 
   /** Paths that differ between the snapshot and the working tree. */

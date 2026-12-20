@@ -6,6 +6,18 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Corrigido
+- **`/undo` não apaga mais arquivos que já existiam** quando o turno tirou uma regra do `.gitignore`: um `.env` que era ignorado parecia criado pelo turno e era removido (`src/services/snapshot.ts`).
+- **`/undo` devolve o arquivo como estava no disco**, com os filtros do Git (fim de linha, LFS); antes gravava o conteúdo interno do Git, e CRLF virava LF (`src/services/snapshot.ts`).
+- **`/undo` de um turno sem ponto de restauração avisa e não altera nada**; antes gastava o ponto do turno anterior e voltava os arquivos de dois turnos (`src/session.ts`).
+- **`/undo` depois do `/compact` mantém o resumo da conversa**; antes podia apagar todo o histórico do modelo (`src/session.ts`, `src/context.ts`).
+- **`/undo` do único turno vale também para a conversa salva**; antes o turno desfeito voltava ao reabrir (`src/session.ts`).
+- **Cancelar enquanto o snapshot do turno é capturado impede a ferramenta de rodar**; antes ela ainda gravava o arquivo depois do Esc (`src/session.ts`).
+- **Cancelar durante os anexos ou o hook `onPromptSubmit` funciona** no `run`, no servidor MCP e na tela antiga; antes o cancelamento se perdia e o turno seguia (`src/session.ts`).
+- **Chamada de ferramenta sem argumentos volta ao provedor como `{}`**, e não como texto vazio, que não é JSON válido (`src/llm.ts`).
+- **Ajuste enviado durante o turno continua no histórico** se o turno é cancelado ou falha depois; antes aparecia na tela, mas o modelo não o recebia mais (`src/llm.ts`).
+- **A compactação mantém o pedido do turno** quando o corte cai num ajuste; antes só o ajuste ficava inteiro (`src/context.ts`).
+
 ## [0.25.3] - 2026-12-19
 
 ### Corrigido

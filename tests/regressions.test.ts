@@ -1,6 +1,6 @@
 import { describe, expect, test, afterAll, afterEach } from "bun:test";
 import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -14,6 +14,8 @@ import { askAfterSteps, configSecrets, DEFAULT_ASK_AFTER_STEPS, knownSecrets, no
 import { runTurn } from "../src/run.js";
 import { getGlobalDataDir, isPathBlocked } from "../src/fs-util.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact, getArtifactsDir } from "../src/services/artifact.js";
+import { SnapshotManager } from "../src/services/snapshot.js";
+import { splitHistoryForCompaction } from "../src/context.js";
 import { smartEditFile } from "../src/services/smart-edit.js";
 import { runBuiltin } from "../src/tools.js";
 import { extractSymbols, generateRepoMap } from "../src/services/repomap.js";
@@ -3526,5 +3528,214 @@ describe("erros do provedor", () => {
     const page = text({ status: 503, message: "503 <html><head><title>503 Service Unavailable</title></head><body><h1>x</h1></body></html>" });
     expect(page).toContain("503 Service Unavailable");
     expect(page).not.toContain("<");
+  });
+});
+
+describe("histórico, cancelamento e /undo entre turnos", () => {
+  const dirs: string[] = [];
+  const tempDir = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), "sf-loop-"));
+    dirs.push(dir);
+    return dir;
+  };
+  afterAll(() => {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+  const git = (cwd: string, ...args: string[]): string => {
+    const res = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+    return res.stdout.toString();
+  };
+  const repo = (files: Record<string, string> = { "a.txt": "a\n" }): string => {
+    const dir = tempDir();
+    git(dir, "init", "-q");
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "init");
+    return dir;
+  };
+  const configFor = (baseURL: string, extra: Partial<AppConfig> = {}): AppConfig =>
+    ({ baseURL, apiKey: "k", model: "fake", reasoning: "none", mode: "programação", mcpServers: {}, ...extra }) as unknown as AppConfig;
+  const historyOf = (session: AgentSession): ChatMessage[] => (session as unknown as { history: ChatMessage[] }).history;
+  const until = async (check: () => boolean) => {
+    for (let i = 0; i < 400 && !check(); i++) await Bun.sleep(10);
+    expect(check()).toBe(true);
+  };
+  const write = (path: string, content: string) => ({ kind: "tool_calls" as const, calls: [{ name: "write_file", arguments: { path, content } }] });
+
+  describe("histórico do próximo turno", () => {
+    test("chamada sem argumentos volta ao provedor como JSON válido", async () => {
+      const fake = await startFakeProvider([{ kind: "tool_calls", calls: [{ name: "list_directory", arguments: "" }] }, { kind: "text", text: "fim" }]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd: tempDir() });
+      try {
+        await session.send("liste");
+        const sent = fake.requests[1]!.messages as { tool_calls?: { function: { arguments: string } }[] }[];
+        const raw = sent.find((m) => m.tool_calls)!.tool_calls![0]!.function.arguments;
+        expect(raw).toBe("{}");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("ajuste já injetado continua no histórico se o turno é cancelado depois", async () => {
+      const cwd = tempDir();
+      const fake = await startFakeProvider([
+        { kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: "sleep 0.4" } }] },
+        { kind: "text", text: "lento ".repeat(100), chunks: 100, chunkDelayMs: 50 },
+        { kind: "text", text: "ok" },
+      ]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
+      try {
+        const turn = session.send("faça");
+        await until(() => session.getState().status.includes("execute_command"));
+        expect(session.steer("NÃO MEXA NO BANCO")).toBe(true);
+        await until(() => session.getState().liveText.includes("lento"));
+        expect(JSON.stringify(fake.requests[1]!.messages)).toContain("NÃO MEXA NO BANCO");
+        session.cancel();
+        await turn;
+        await session.send("continue");
+        expect(JSON.stringify(fake.requests.at(-1)!.messages)).toContain("NÃO MEXA NO BANCO");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("corte da compactação num ajuste preserva o pedido do turno", () => {
+      const messages: ChatMessage[] = [{ role: "user", content: "antigo" }, { role: "assistant", content: "ok" }, { role: "user", content: "PEDIDO" }];
+      for (let i = 0; i < 10; i++) {
+        messages.push({ role: "assistant", content: "", toolCalls: [{ id: `c${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }] });
+        messages.push({ role: "tool", toolCallId: `c${i}`, content: "x".repeat(8000) });
+        if (i === 8) messages.push({ role: "user", content: "AJUSTE", steering: true });
+      }
+      const split = splitHistoryForCompaction(messages, 20_000)!;
+      expect([...split.keptRequests, ...split.recentMessages].filter((m) => m.role === "user").map((m) => m.content)).toEqual(["PEDIDO", "AJUSTE"]);
+    });
+  });
+
+  describe("cancelar", () => {
+    test("durante a espera do snapshot, a ferramenta não roda", async () => {
+      const cwd = repo();
+      const fake = await startFakeProvider([write(join(cwd, "a.txt"), "depois do Esc\n")]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
+      const inner = session as unknown as { snapshots: SnapshotManager };
+      const capture = inner.snapshots.capture.bind(inner.snapshots);
+      inner.snapshots.capture = () => Bun.sleep(500).then(capture); // git lento num repositório grande
+      try {
+        const turn = session.send("edite");
+        await until(() => session.getState().status.includes("write_file"));
+        session.cancel();
+        await turn;
+        expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("a\n");
+        expect(historyOf(session).find((m) => m.role === "tool")!.content).toContain("cancelou");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("durante o hook onPromptSubmit, nada vai ao provedor", async () => {
+      const cwd = tempDir();
+      const fake = await startFakeProvider();
+      const session = new AgentSession(configFor(fake.baseURL, { hooks: { onPromptSubmit: "sleep 0.4" } }), {}, { cwd });
+      try {
+        const turn = session.send("oi");
+        await until(() => session.getState().streaming);
+        expect(session.cancel()).toBe(true);
+        await turn;
+        expect(fake.requests).toHaveLength(0);
+        expect(session.getState().status).toBe("cancelado");
+        expect(historyOf(session).at(-1)!.content).toContain("interrompido");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+  });
+
+  describe("/undo", () => {
+    test("depois do /compact não apaga o resumo dos turnos que ficaram", async () => {
+      const cwd = repo();
+      const fake = await startFakeProvider(["um", "dois", "três"].map((text) => ({ kind: "text" as const, text: text.repeat(400) })));
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd, summarize: async () => "RESUMO DE TUDO" });
+      try {
+        for (const text of ["p1", "p2", "p3"]) await session.send(text);
+        expect((await session.compact()).method).toBe("semantic");
+        expect((await session.undoLastTurn()).ok).toBe(true);
+        expect((await session.undoLastTurn()).ok).toBe(true);
+        expect(session.getState().messages.map((m) => m.content)[0]).toBe("p1");
+        expect(JSON.stringify(historyOf(session))).toContain("RESUMO DE TUDO");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("do único turno também vale para a conversa salva", async () => {
+      const cwd = repo();
+      const fake = await startFakeProvider([write(join(cwd, "novo.txt"), "x"), { kind: "text", text: "criei novo.txt" }]);
+      const store = join(tempDir(), "conversas");
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd, store: new ConversationStore(store) });
+      try {
+        await session.send("crie");
+        expect((await session.undoLastTurn()).ok).toBe(true);
+        const reopened = new AgentSession(configFor(fake.baseURL), {}, { cwd, store: new ConversationStore(store) });
+        await reopened.loadConversations({ resumeLatest: true });
+        expect(JSON.stringify(historyOf(reopened))).not.toContain("novo.txt");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("turno sem snapshot não gasta o ponto de restauração do anterior", async () => {
+      const cwd = repo();
+      const fake = await startFakeProvider([
+        { kind: "tool_calls", calls: [{ name: "write_file", arguments: { path: join(cwd, "a.txt"), content: "turno 1\n" } }, { name: "execute_command", arguments: { command: "git init -q sub && echo x > sub/x" } }] },
+        { kind: "text", text: "um" },
+        // sub/ sem commit: `git add -A` falha e este turno fica sem snapshot.
+        { kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: "cd sub && git add -A && git -c user.name=t -c user.email=t@t commit -qm x" } }] },
+        { kind: "text", text: "dois" },
+      ]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
+      try {
+        await session.send("turno um");
+        await session.send("turno dois");
+        const res = await session.undoLastTurn();
+        const keepsFirst = JSON.stringify(historyOf(session)).includes("turno 1");
+        const fileHasFirst = readFileSync(join(cwd, "a.txt"), "utf8") === "turno 1\n";
+        expect({ ok: res.ok, keepsFirst, fileHasFirst }).toEqual({ ok: false, keepsFirst: true, fileHasFirst: true });
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("turno que afrouxa o .gitignore não faz o /undo apagar o que já era ignorado", async () => {
+      const cwd = repo({ ".gitignore": ".env\n", "a.txt": "a\n" });
+      writeFileSync(join(cwd, ".env"), "SEGREDO=1\n");
+      const manager = new SnapshotManager(cwd);
+      const before = (await manager.capture())!;
+      writeFileSync(join(cwd, ".gitignore"), "dist\n");
+      writeFileSync(join(cwd, "novo.txt"), "novo\n");
+      const res = await manager.restore(before);
+      expect(existsSync(join(cwd, ".env"))).toBe(true);
+      expect(readFileSync(join(cwd, ".gitignore"), "utf8")).toBe(".env\n");
+      expect(existsSync(join(cwd, "novo.txt"))).toBe(false);
+      expect(res.deleted).toEqual(["novo.txt"]);
+    });
+
+    test("restaura o conteúdo do disco, com os filtros do Git (eol, LFS)", async () => {
+      const cwd = repo({ ".gitattributes": "*.bat text eol=crlf\n" });
+      writeFileSync(join(cwd, "x.bat"), "echo 1\r\necho 2\r\n");
+      git(cwd, "add", "-A");
+      git(cwd, "commit", "-qm", "bat");
+      const manager = new SnapshotManager(cwd);
+      const before = (await manager.capture())!;
+      writeFileSync(join(cwd, "x.bat"), "mudou\r\n");
+      await manager.restore(before);
+      expect(readFileSync(join(cwd, "x.bat"), "utf8")).toBe("echo 1\r\necho 2\r\n");
+    });
   });
 });

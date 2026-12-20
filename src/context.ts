@@ -662,7 +662,11 @@ export function splitHistoryForCompaction(
   if (cut <= 0) return undefined;
   const oldMessages = messages.slice(0, cut);
   if (oldMessages.length < 2) return undefined;
-  return { cutIndex: cut, oldMessages, recentMessages: messages.slice(cut), keptRequests: [] };
+  // A cut at an adjustment is inside a turn: its request goes back word for word too.
+  let start = cut;
+  while (start > 0 && messages[start]!.steering) start = candidates[candidates.indexOf(start) - 1] ?? 0;
+  const keptRequests = messages.slice(start, cut).filter((m) => m.role === "user" && !isToolMediaMessage(m));
+  return { cutIndex: cut, oldMessages, recentMessages: messages.slice(cut), keptRequests };
 }
 
 const SUMMARY_MARK = "[compactação semântica]";
@@ -670,6 +674,11 @@ const SUMMARY_MARK = "[compactação semântica]";
 /** The summary left by an earlier compaction. */
 export function isSummaryMessage(message: ChatMessage): boolean {
   return message.role === "user" && message.content.startsWith(SUMMARY_MARK);
+}
+
+/** A note that replaced older turns (summary or plain cut): it is not a request of the user. */
+export function isCompactionMessage(message: ChatMessage): boolean {
+  return isSummaryMessage(message) || (message.role === "user" && message.content.startsWith("[compactação] "));
 }
 
 function clipTranscript(text: string, maxChars: number): string {
