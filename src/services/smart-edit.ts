@@ -76,6 +76,8 @@ export interface EditOptions {
   replaceAll?: boolean;
   /** When given, refuses edits to a file changed externally since the last read/write. */
   fileStates?: FileStateStore;
+  /** Takes the known keys out of the excerpt shown when the edit fails, before its lines are cut. */
+  redact?: (text: string) => string;
 }
 
 export interface EditResult {
@@ -463,7 +465,7 @@ export function ambiguousSpacingMessage(path: string, lines: number[]): string {
  * they are, also in a file that mixes CRLF and LF.
  */
 export async function smartEditFile(options: EditOptions): Promise<EditResult> {
-  const { path, oldText, newText, replaceAll = false, fileStates } = options;
+  const { path, oldText, newText, replaceAll = false, fileStates, redact = (text: string) => text } = options;
 
   if (!oldText) {
     return { result: "oldText não pode ser vazio", isError: true };
@@ -559,7 +561,7 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
       };
     }
 
-    return { result: `oldText não encontrado em ${path}.${currentExcerpt(originalRaw, oldText)}`, isError: true };
+    return { result: `oldText não encontrado em ${path}.${currentExcerpt(redact(originalRaw), oldText)}`, isError: true };
   } catch (e) {
     return { result: `Erro ao editar ${path}: ${String(e)}`, isError: true };
   }

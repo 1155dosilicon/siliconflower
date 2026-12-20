@@ -49,7 +49,13 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
  */
 async function boundOutput(output: string, ctx: ToolContext | undefined, maxChars = MAX_TOOL_OUTPUT_CHARS): Promise<string> {
   if (output.length <= maxChars) return output;
-  return processToolOutput(redactKnownSecrets(output, await knownSecrets(ctx?.config ?? ({} as AppConfig))), maxChars);
+  return processToolOutput((await redactorOf(ctx))(output), maxChars);
+}
+
+/** Takes the known keys out of a text. Use it before any cut: half a key is no longer recognized. */
+async function redactorOf(ctx: ToolContext | undefined): Promise<(text: string) => string> {
+  const secrets = await knownSecrets(ctx?.config ?? ({} as AppConfig));
+  return (text) => redactKnownSecrets(text, secrets);
 }
 
 /** Time to type the password; once accepted, PKEXEC_RUN_TIMEOUT_MS applies. */
@@ -221,7 +227,7 @@ async function movePath(src: string, dst: string): Promise<void> {
 const READ_FILE_MAX_CHARS = 28_000;
 const READ_FILE_MAX_LINE_CHARS = 4_000;
 
-export async function readLineRange(path: string, offset: number, limit: number, maxChars = READ_FILE_MAX_CHARS): Promise<string> {
+export async function readLineRange(path: string, offset: number, limit: number, redact: (text: string) => string = (text) => text): Promise<string> {
   const stream = createReadStream(path, { encoding: "utf8" });
   const reader = createInterface({ input: stream, crlfDelay: Infinity });
   const lines: string[] = [];
@@ -229,14 +235,15 @@ export async function readLineRange(path: string, offset: number, limit: number,
   let size = 0;
   let note = "";
   try {
-    for await (const line of reader) {
+    for await (const raw of reader) {
       lineNumber++;
       if (lineNumber < offset) continue;
+      const line = raw.length > READ_FILE_MAX_LINE_CHARS ? redact(raw) : raw;
       const shown = line.length > READ_FILE_MAX_LINE_CHARS
         ? `${line.slice(0, READ_FILE_MAX_LINE_CHARS)}... [linha com ${line.length} caracteres, cortada]`
         : line;
       const entry = `${lineNumber}: ${shown}`;
-      if (lines.length > 0 && size + entry.length > maxChars) {
+      if (lines.length > 0 && size + entry.length > READ_FILE_MAX_CHARS) {
         note = `\n... [parou antes da linha ${lineNumber} por tamanho. Para continuar, chame read_file com offset=${lineNumber}]`;
         break;
       }
@@ -274,10 +281,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 1;
         const rawLimit = Number(a.limit);
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 10000) : 2000;
+        const redact = await redactorOf(ctx);
         const formatted = await withFileLock([path], async () => {
           // Taken before reading: a change in the middle then counts as unseen, not as read.
           const state = await fingerprintFile(path);
-          const text = await readLineRange(path, offset, limit);
+          const text = await readLineRange(path, offset, limit, redact);
           await fileStatesOf(ctx).record(path, state);
           return text;
         });
@@ -354,6 +362,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           contextLines: Number.isFinite(contextLines) ? contextLines : 0,
           caseSensitive,
           filesOnly,
+          redact: await redactorOf(ctx),
         });
         if (ctx?.signal?.aborted) return cancelled("Busca");
         if (matches.length === 0) {
@@ -455,6 +464,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           newText: String(a.newText ?? ""),
           replaceAll: Boolean(a.replaceAll),
           fileStates: fileStatesOf(ctx),
+          redact: await redactorOf(ctx),
         });
         let result = res.result;
         if (!res.isError && res.diff) result = `${result}\n\nDiff:\n${res.diff}`;
@@ -527,7 +537,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
               // Nothing was written: the excerpt is of the file on disk, not of the blocks applied so far.
               const hint = original.includes(oldTextStr)
                 ? "\nO trecho existe no arquivo, mas um bloco anterior desta chamada já o mudou. Junte os dois blocos ou ajuste o oldText. Nada foi gravado."
-                : currentExcerpt(original, rawOld);
+                : currentExcerpt((await redactorOf(ctx))(original), rawOld);
               return { result: `Erro no bloco ${i + 1}: oldText não encontrado em ${path}${hint}`, isError: true };
             }
             const idx = content.indexOf(oldTextStr);
@@ -1456,11 +1466,12 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const blocked = hookBlockReason(hook);
         if (blocked) return { result: `[BLOQUEADO PELO HOOK onCommand] ${blocked}`, isError: true };
       }
+      const redact = await redactorOf(ctx);
       // Cancelled while the hook ran: a background command would otherwise still start.
       if (ctx?.signal?.aborted) return cancelled("Execução do comando");
 
       if (a.runInBackground) {
-        const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000, ctx?.subagentId);
+        const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000, ctx?.subagentId, redact);
         return {
           result: `Comando iniciado em background! [Task ID: ${taskId}]\nComando: ${cmd}\nUse 'manage_background_task' com action='status' e taskId='${taskId}' para verificar resultados, ou action='wait' para esperar o término.${
             ctx?.tasksEndWithTurn ? "\nNesta execução, a tarefa é encerrada quando você der a resposta final: se precisa do resultado, espere antes de responder." : ""

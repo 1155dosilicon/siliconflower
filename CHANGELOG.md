@@ -46,6 +46,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **`siliconflower mcp` tenta de novo, a cada `ask`, os servidores MCP que tinham falhado**; antes a primeira falha valia até reiniciar (`src/workspace-runtime.ts`).
 - **`siliconflower mcp` termina logo e limpa tudo quando o cliente sai**, mesmo com um servidor MCP travado ou com o stdout fechado (`src/mcp-server.ts`).
 - **Saída grande com a chave de API não vaza mais um pedaço dela nem a grava em disco**: a chave sai antes do corte; antes ficava inteira no arquivo de `~/.siliconflower/outputs/`, e o corte podia deixar parte dela passar para o modelo (`src/tools.ts`).
+- **Linha ou saída cortada não deixa mais passar um pedaço da chave de API**: linhas longas do `read_file`, do `grep_content` e do trecho mostrado quando uma edição falha, e a saída de tarefas em background (`src/tools.ts`, `src/grep.ts`, `src/services/smart-edit.ts`, `src/services/background-tasks.ts`).
 
 ## [0.25.3] - 2026-12-19
 

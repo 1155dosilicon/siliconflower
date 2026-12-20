@@ -178,7 +178,14 @@ export class BackgroundTasks {
     this.notifySettled(task);
   }
 
-  startCommand(command: string, cwd: string = process.cwd(), timeout = 300000, parentId?: string): string {
+  /** `redact` takes the known keys out of the output, before only its end is kept. */
+  startCommand(
+    command: string,
+    cwd: string = process.cwd(),
+    timeout = 300000,
+    parentId?: string,
+    redact: (text: string) => string = (text) => text
+  ): string {
     timeout = Number.isFinite(timeout) ? Math.min(3_600_000, Math.max(1_000, Math.floor(timeout))) : 300_000;
     const taskId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -201,7 +208,8 @@ export class BackgroundTasks {
       // A server or a watcher never ends: its output so far must be readable while it runs.
       const keepPartial = (chunk: Buffer) => {
         if (taskRecord.status !== "running") return;
-        taskRecord.result = ((taskRecord.result ?? "") + chunk.toString("utf8")).slice(-MAX_PARTIAL_CHARS);
+        // Over the joined text: a key may arrive in two chunks.
+        taskRecord.result = redact((taskRecord.result ?? "") + chunk.toString("utf8")).slice(-MAX_PARTIAL_CHARS);
       };
       child.stdout?.on("data", keepPartial);
       child.stderr?.on("data", keepPartial);
@@ -209,8 +217,8 @@ export class BackgroundTasks {
         taskRecord.completedAt = new Date().toISOString();
         // The process handle is no longer useful once it exits; drop it so it can be collected.
         taskRecord.processRef = undefined;
-        const stdoutBuf = res.stdout.trim();
-        const stderrBuf = res.stderr.trim();
+        const stdoutBuf = redact(res.stdout).trim();
+        const stderrBuf = redact(res.stderr).trim();
 
         let finalOutput = stdoutBuf;
         if (stderrBuf) {

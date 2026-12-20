@@ -20,7 +20,7 @@ import { splitHistoryForCompaction } from "../src/context.js";
 import { smartEditFile } from "../src/services/smart-edit.js";
 import { runBuiltin } from "../src/tools.js";
 import { extractSymbols, generateRepoMap } from "../src/services/repomap.js";
-import { GREP_MAX_MATCHES, searchContent } from "../src/grep.js";
+import { GREP_MAX_MATCHES, hasRipgrep, searchContent } from "../src/grep.js";
 import { getBackgroundTask, killAllBackgroundTasks, startBackgroundCommand } from "../src/services/background-tasks.js";
 import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.js";
 import { EventEmitter } from "node:events";
@@ -1933,7 +1933,8 @@ describe("known secrets in tool results", () => {
 
   test("saída gigante: a chave sai antes do corte, sem pedaço para o modelo nem cópia em disco", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "sf-chave-"));
-    const apiKey = `sk-SEGREDO-${"z".repeat(30)}`;
+    // Not a letter: the random name of the saved file could have the same ones.
+    const apiKey = `sk-SEGREDO-${"=".repeat(30)}`;
     writeFileSync(join(cwd, "chave"), apiKey);
     const context = { cwd, config: { apiKey, hooks: { onEdit: "cat saida" } } as unknown as AppConfig };
     const savedOf = (result: string) => readFileSync(/salva em: (.+?)\]/.exec(result)![1]!, "utf8");
@@ -1945,7 +1946,7 @@ describe("known secrets in tool results", () => {
           const { result } = await runBuiltin("execute_command", { command: command + end }, context);
           expect(result).toContain("SAÍDA GRANDE TRUNCADA");
           expect(result).not.toContain("sk-S");
-          expect(result).not.toContain("zz");
+          expect(result).not.toContain("==");
           expect(savedOf(result)).toContain("***");
           expect(savedOf(result)).not.toContain("sk-S");
         }
@@ -1963,6 +1964,83 @@ describe("known secrets in tool results", () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   }, 20_000);
+
+  describe("a chave sai antes de cada corte menor", () => {
+    const apiKey = `sk-SEGREDO-${"=".repeat(30)}`;
+    const cwd = join(tmp, "chave-cortes");
+    const { todos: _todos, ...session } = new SessionContext(cwd);
+    const context = { ...session, cwd, config: { apiKey } as unknown as AppConfig };
+    /** A line with the key over the place where it is cut. */
+    const lineCutAt = (max: number) => `alvo ${"a".repeat(max - 5 - 20)}${apiKey}${"b".repeat(max)}`;
+    const file = (name: string, text: string) => {
+      mkdirSync(cwd, { recursive: true });
+      writeFileSync(join(cwd, name), text);
+      return join(cwd, name);
+    };
+    const expectClean = (result: string) => {
+      expect(result).toContain("***");
+      expect(result).not.toContain("sk-S");
+      expect(result).not.toContain("==");
+    };
+
+    test("linha longa do read_file", async () => {
+      const path = file("leitura.txt", lineCutAt(4_000));
+      const { result } = await runBuiltin("read_file", { path }, context);
+      expect(result).toContain("cortada]");
+      expectClean(result);
+    });
+
+    for (const useRipgrep of [true, false]) {
+      test.skipIf(useRipgrep && !hasRipgrep())(`linhas do grep_content, com contexto (${useRipgrep ? "rg" : "JS"})`, async () => {
+        const line = lineCutAt(300);
+        const dir = join(cwd, "busca");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "a.txt"), [line, `ACHE ${line}`.replace("a".repeat(5), ""), line].join("\n"));
+        const redact = (text: string) => redactKnownSecrets(text, [apiKey]);
+        const [match] = await searchContent({ basePath: dir, pattern: "ACHE", contextLines: 1, useRipgrep, redact });
+        const shown = [match!.before![0]!.content, match!.content, match!.after![0]!.content];
+        for (const content of shown) expectClean(content);
+        expectClean((await runBuiltin("grep_content", { path: dir, pattern: "ACHE", contextLines: 1 }, context)).result);
+      });
+    }
+
+    test("trecho atual de uma edição que falhou", async () => {
+      const path = file("edicao.txt", `função alvo começo\n${lineCutAt(500)}\nfunção alvo fim\n`);
+      const oldText = "função alvo começo\nnão está lá\nfunção alvo fim";
+      const edit = await runBuiltin("edit_file", { path, oldText, newText: "x" }, context);
+      const patch = await runBuiltin("apply_patch", { path, changes: [{ oldText, newText: "x" }] }, context);
+      for (const { result, isError } of [edit, patch]) {
+        expect(isError).toBe(true);
+        expect(result).toContain("linha cortada");
+        expectClean(result);
+      }
+    });
+
+    test("saída parcial e prévia de uma tarefa em background", async () => {
+      mkdirSync(cwd, { recursive: true });
+      file("chave", apiKey);
+      const call = async (args: Record<string, unknown>) => (await runBuiltin("manage_background_task", args, context)).result;
+      const start = async (command: string) => {
+        const { result } = await runBuiltin("execute_command", { command, runInBackground: true }, context);
+        return /Task ID: (\w+)/.exec(result)![1]!;
+      };
+      try {
+        // The key arrives in two pieces, then is pushed over the start of what is kept.
+        const kept = 15_980;
+        const id = await start(`head -c 20 chave; sleep 0.2; tail -c +21 chave; sleep 0.2; head -c ${kept} /dev/zero | tr '\\0' b; sleep 30`);
+        for (let i = 0; i < 500 && !(context.backgroundTasks.get(id)!.result ?? "").endsWith("b".repeat(kept)); i++) await Bun.sleep(10);
+        expectClean(await call({ action: "status", taskId: id }));
+
+        for (let pad = 0; pad < 2_000; pad += 250) {
+          const done = await start(`head -c ${pad} /dev/zero | tr '\\0' a; for i in $(seq 100); do cat chave; done`);
+          expectClean(await call({ action: "wait", taskId: done }));
+        }
+        expectClean(await call({ action: "list" }));
+      } finally {
+        await context.backgroundTasks.killAll();
+      }
+    }, 20_000);
+  });
 
   test("knownSecrets takes the MCP keys and headers, and skips short values and plain env entries", async () => {
     const secrets = await knownSecrets({

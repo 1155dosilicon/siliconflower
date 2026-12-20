@@ -24,6 +24,8 @@ export interface GrepOptions {
   filesOnly?: boolean;
   /** Test hook: force the JavaScript fallback even when ripgrep is installed. */
   useRipgrep?: boolean;
+  /** Takes the known keys out of each line before it is cut, which could split one in half. */
+  redact?: (text: string) => string;
 }
 
 export interface GrepContextLine {
@@ -495,8 +497,9 @@ export function hasRipgrep(): boolean {
   return ripgrepPath() !== null;
 }
 
-function cleanLine(text: string): string {
-  return text.replace(/\r?\n$/, "").trim().slice(0, 300);
+function cleanLine(text: string, redact?: (text: string) => string): string {
+  const line = text.replace(/\r?\n$/, "").trim();
+  return (redact ? redact(line) : line).slice(0, 300);
 }
 
 export async function searchContent(opts: GrepOptions): Promise<GrepMatch[]> {
@@ -509,6 +512,7 @@ export async function searchContent(opts: GrepOptions): Promise<GrepMatch[]> {
     contextLines = 0,
     caseSensitive = false,
     filesOnly = false,
+    redact,
   } = opts;
   if (hasNestedRepetition(pattern)) {
     throw new Error(
@@ -540,6 +544,7 @@ export async function searchContent(opts: GrepOptions): Promise<GrepMatch[]> {
         contextLines: context,
         caseSensitive,
         filesOnly,
+        ...(redact ? { redact } : {}),
       });
     } catch {
       // Unsupported rg option, missing binary in between calls, etc.: fall back to JS.
@@ -555,6 +560,7 @@ export async function searchContent(opts: GrepOptions): Promise<GrepMatch[]> {
     contextLines: context,
     filesOnly,
     regex,
+    ...(redact ? { redact } : {}),
   });
 }
 
@@ -567,6 +573,7 @@ interface RipgrepSearchOptions {
   contextLines: number;
   caseSensitive: boolean;
   filesOnly: boolean;
+  redact?: (text: string) => string;
 }
 
 interface RgJsonEvent {
@@ -677,7 +684,7 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
         entries = [];
         entriesByFile.set(file, entries);
       }
-      entries.push({ kind: event.type, line: lineNumber, content: cleanLine(text) });
+      entries.push({ kind: event.type, line: lineNumber, content: cleanLine(text, opts.redact) });
       if (event.type === "match" && matchCount >= opts.maxMatches) stop();
     };
 
@@ -900,8 +907,9 @@ function searchWithJs(opts: {
   contextLines: number;
   filesOnly: boolean;
   regex: RegExp;
+  redact?: (text: string) => string;
 }): Promise<GrepMatch[]> {
-  const { basePath, includePattern, maxMatches, signal, contextLines, filesOnly, regex } = opts;
+  const { basePath, includePattern, maxMatches, signal, contextLines, filesOnly, regex, redact } = opts;
   const matches: GrepMatch[] = [];
   const root = resolve(basePath);
   const includeRe = includePattern && includePattern !== "*" ? globToRegex(includePattern) : undefined;
@@ -969,19 +977,19 @@ function searchWithJs(opts: {
             const match: GrepMatch = {
               file: fullPath,
               line: i + 1,
-              content: (lines[i] ?? "").trim().slice(0, 300),
+              content: cleanLine(lines[i] ?? "", redact),
             };
             if (contextLines > 0) {
               if (i > 0) {
                 match.before = [];
                 for (let j = Math.max(0, i - contextLines); j < i; j++) {
-                  match.before.push({ line: j + 1, content: (lines[j] ?? "").trim().slice(0, 300) });
+                  match.before.push({ line: j + 1, content: cleanLine(lines[j] ?? "", redact) });
                 }
               }
               if (i + 1 < lines.length) {
                 match.after = [];
                 for (let j = i + 1; j < Math.min(lines.length, i + 1 + contextLines); j++) {
-                  match.after.push({ line: j + 1, content: (lines[j] ?? "").trim().slice(0, 300) });
+                  match.after.push({ line: j + 1, content: cleanLine(lines[j] ?? "", redact) });
                 }
               }
             }
