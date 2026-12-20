@@ -3635,6 +3635,32 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       }
     });
 
+    test("o aviso de tarefa em background que terminou no turno vai com a próxima mensagem", async () => {
+      const cwd = tempDir();
+      const fake = await startFakeProvider([
+        { kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: "sleep 0.3; echo FIM_DA_TAREFA", runInBackground: true } }] },
+        { kind: "text", text: "lento ".repeat(200), chunks: 200, chunkDelayMs: 50 },
+      ]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
+      try {
+        await session.start();
+        const turn = session.send("rode em background");
+        const queued = () => (session as unknown as { steering: string[] }).steering;
+        await until(() => queued().some((text) => text.includes("tarefa em background concluída")));
+        expect(session.steer("ajuste descartado")).toBe(true);
+        session.cancel();
+        await turn;
+        await session.send("continue");
+        const sent = JSON.stringify(fake.requests.at(-1)!.messages);
+        expect(sent).toContain("tarefa em background concluída"); // the command itself is in the history
+        expect(sent).not.toContain("ajuste descartado");
+        expect(queued()).toEqual([]);
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
     test("durante o hook onPromptSubmit, nada vai ao provedor", async () => {
       const cwd = tempDir();
       const fake = await startFakeProvider();

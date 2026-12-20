@@ -10,7 +10,7 @@ import { log } from "./logger.js";
 import { reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { readUploads } from "./run.js";
 import { ConversationStore, type ToolActivity } from "./services/conversations.js";
-import { AgentSession, type SessionDeps, type SessionOverrides, type SessionQuestion, type SessionState, type UIMessage } from "./session.js";
+import { AgentSession, WAKEUP_PREFIX, type SessionDeps, type SessionOverrides, type SessionQuestion, type SessionState, type UIMessage } from "./session.js";
 import { REASONING_LEVELS, type AppConfig, type StreamEvent, type TodoItem } from "./types.js";
 import { MODES } from "./modes.js";
 import { CHAT_MODELS, isChatModel } from "./providers/catalog.js";
@@ -202,8 +202,6 @@ function worksDuringTurn(text: string): boolean {
   if (name === "/model" || name === "/doctor") return !first;
   return /^\/(help|h|cost|tasks|permissions|hooks|skills|logs|conversations|list|commands)$/.test(name);
 }
-
-const WAKEUP_PREFIX = "[Mensagem automática do siliconflower";
 
 /** The line shown when a background task ends and wakes the agent. */
 function wakeupNote(text: string): string {

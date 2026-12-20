@@ -16,6 +16,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Cancelar durante os anexos ou o hook `onPromptSubmit` funciona** no `run`, no servidor MCP e na tela antiga; antes o cancelamento se perdia e o turno seguia (`src/session.ts`).
 - **Chamada de ferramenta sem argumentos volta ao provedor como `{}`**, e não como texto vazio, que não é JSON válido (`src/llm.ts`).
 - **Ajuste enviado durante o turno continua no histórico** se o turno é cancelado ou falha depois; antes aparecia na tela, mas o modelo não o recebia mais (`src/llm.ts`).
+- **Cancelar não descarta mais o aviso de tarefa em background que terminou durante o turno**: ele vai com a próxima mensagem; antes o modelo nunca sabia que ela acabou (`src/session.ts`).
 - **A compactação mantém o pedido do turno** quando o corte cai num ajuste; antes só o ajuste ficava inteiro (`src/context.ts`).
 
 ## [0.25.3] - 2026-12-19

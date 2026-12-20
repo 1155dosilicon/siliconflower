@@ -104,6 +104,8 @@ export interface SessionBackgroundTask {
 }
 
 export const MAX_UPLOADS = 4;
+/** Start of the notice of a background task that ended: it enters the conversation as a user message. */
+export const WAKEUP_PREFIX = "[Mensagem automática do siliconflower";
 const CRASHED_TURN_NOTE =
   "[turno interrompido: o programa foi encerrado antes do fim. As últimas ferramentas podem ter rodado sem registro aqui: confira os arquivos antes de continuar.]";
 const EMPTY_RESPONSE_NOTE = "[O modelo encerrou a resposta sem escrever nada. Envie a mensagem de novo ou reformule o pedido.]";
@@ -823,7 +825,7 @@ export class AgentSession {
     }
     if (this.closed) return;
     const text =
-      `[Mensagem automática do siliconflower, não do usuário — tarefa em background ${label}] ${task.id} — ${task.description}\n` +
+      `${WAKEUP_PREFIX}, não do usuário — tarefa em background ${label}] ${task.id} — ${task.description}\n` +
       `status: ${task.status}\n` +
       `resultado:\n${clip(output, 8000)}`;
     await log("info", `Wakeup de tarefa em background: ${task.id} (${task.status})`);
@@ -1758,7 +1760,9 @@ export class AgentSession {
         entry.reject(new Error("operação encerrada"));
       }
       this.abort = null;
-      if (controller.signal.aborted) this.steering = [];
+      // A cancel drops the adjustments still waiting, but not the end of a background task: nobody
+      // would tell the model again. It goes with the next turn.
+      if (controller.signal.aborted) this.steering = this.steering.filter((text) => text.startsWith(WAKEUP_PREFIX));
       // Starts before the turn is shown as over: from then on another conversation may be opened,
       // and saving only after the hooks and the snapshot would lose this turn.
       saving = this.saveConversation();
