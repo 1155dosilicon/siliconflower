@@ -3,6 +3,7 @@ import { promisify } from "util";
 import { join, resolve, dirname } from "path";
 import { readFile, appendFile, mkdir } from "fs/promises";
 import { log } from "../logger.js";
+import { isInside, realpathOrSelf } from "../fs-util.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -86,9 +87,6 @@ export async function enterWorktree(
 }
 
 /**
- * Removes an active git worktree.
- */
-/**
  * Adds `.worktrees/` to the repository-local exclude file (.git/info/exclude), so the
  * nested worktrees never show up as untracked files. Unlike .gitignore this file is not
  * versioned, so the user's tracked files are left untouched. Best effort.
@@ -106,11 +104,16 @@ async function excludeWorktreesDir(repoRoot: string): Promise<void> {
   }
 }
 
+/**
+ * Removes an active git worktree. Refused, even with `force`, while something still works in it:
+ * Git only looks at the files, and a later write would recreate the folder outside the repository.
+ */
 export async function exitWorktree(
   worktreePath: string,
   force: boolean = false,
   cwd: string = process.cwd(),
-  deleteBranch: boolean = false
+  deleteBranch: boolean = false,
+  runningTasks: () => { id: string; cwd?: string }[] = () => []
 ): Promise<{ result: string; isError: boolean }> {
   try {
     const requestedPath = resolve(cwd, worktreePath);
@@ -122,6 +125,23 @@ export async function exitWorktree(
     const registered = worktrees.find((tree) => comparable(resolve(tree.path)) === wanted);
     if (!registered) {
       return { result: `Worktree não registrado neste repositório: ${requestedPath}`, isError: true };
+    }
+    const target = await realpathOrSelf(requestedPath);
+    if (isInside(target, await realpathOrSelf(cwd))) {
+      return { result: `O worktree ${requestedPath} é o diretório de trabalho atual e não pode ser removido daqui.`, isError: true };
+    }
+    // Git ignores .worktrees/, so it would erase a nested worktree without asking for --force.
+    const nested = worktrees.filter((tree) => resolve(tree.path) !== target && isInside(target, resolve(tree.path)));
+    if (nested.length) {
+      return { result: `Há outro worktree dentro de ${requestedPath}; remova-o antes: ${nested.map((tree) => tree.path).join(", ")}`, isError: true };
+    }
+    const busy: string[] = [];
+    for (const task of runningTasks()) if (task.cwd && isInside(target, await realpathOrSelf(task.cwd))) busy.push(task.id);
+    if (busy.length) {
+      return {
+        result: `O worktree ${requestedPath} está em uso por tarefa em background: ${busy.join(", ")}. Espere (action='wait') ou encerre (action='kill') com manage_background_task antes de remover.`,
+        isError: true,
+      };
     }
     const args = ["worktree", "remove", requestedPath];
     if (force) args.push("--force");

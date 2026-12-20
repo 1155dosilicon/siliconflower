@@ -18,18 +18,24 @@ export interface BackgroundTaskRecord {
   result?: string;
   startedAt: string;
   completedAt?: string;
+  /** Subagent that started this command: ending it ends the command too. */
+  parentId?: string;
   processRef?: ChildProcess;
   cancel?: () => void;
+  /** Settles when a cancelled subagent has really stopped, with the commands it was running. */
+  done?: Promise<unknown>;
 }
 
 /** What a front end sees: the task record without the live process handle and cancel hook. */
-export type BackgroundTaskView = Omit<BackgroundTaskRecord, "processRef" | "cancel">;
+export type BackgroundTaskView = Omit<BackgroundTaskRecord, "processRef" | "cancel" | "done">;
 
 /** What a running command has printed so far is kept up to here (its end, the newest part). */
 const MAX_PARTIAL_CHARS = 16_000;
 // Finished (non-running) records are never removed otherwise, so a long-lived session
 // running many background commands/subagents would grow this map without bound.
 const MAX_FINISHED_TASKS = 200;
+/** How long `killAll` waits for a subagent: more than the SIGTERM grace, less than a front end's exit limit. */
+const SUBAGENT_STOP_MS = 3_000;
 
 /**
  * Registry of the background commands and subagents of one session. Each session owns one
@@ -42,6 +48,8 @@ export class BackgroundTasks {
   private readonly settleListeners = new Set<(task: BackgroundTaskView) => void>();
   /** Calls of `wait` still pending, by task id. */
   private readonly waiters = new Map<string, Set<() => void>>();
+  /** Tasks already marked as killed whose processes may still be alive. */
+  private readonly stopping = new Set<Promise<unknown>>();
 
   /** Called when a task starts, ends or is killed. Returns the unsubscribe function. */
   onChange(listener: () => void): () => void {
@@ -170,7 +178,7 @@ export class BackgroundTasks {
     this.notifySettled(task);
   }
 
-  startCommand(command: string, cwd: string = process.cwd(), timeout = 300000): string {
+  startCommand(command: string, cwd: string = process.cwd(), timeout = 300000, parentId?: string): string {
     timeout = Number.isFinite(timeout) ? Math.min(3_600_000, Math.max(1_000, Math.floor(timeout))) : 300_000;
     const taskId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -180,6 +188,7 @@ export class BackgroundTasks {
       description: `Comando: ${command}`,
       command,
       cwd,
+      ...(parentId ? { parentId } : {}),
       status: "running",
       startedAt: new Date().toISOString(),
     };
@@ -247,27 +256,41 @@ export class BackgroundTasks {
     return task ? viewOf(task) : undefined;
   }
 
+  /** Stops what the task runs; `killAll` waits for it, since an exit before SIGKILL leaves orphans. */
+  private stop(task: BackgroundTaskRecord): void {
+    const ends: Promise<unknown>[] = [];
+    // killProcessTree ends the whole process group, so children are not orphaned.
+    if (task.processRef) ends.push(killProcessTree(task.processRef));
+    try {
+      task.cancel?.();
+    } catch {
+      // Best effort cancellation
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (task.done) ends.push(Promise.race([task.done, new Promise((late) => { timer = setTimeout(late, SUBAGENT_STOP_MS); })]));
+    const ended = Promise.allSettled(ends).then(() => {
+      clearTimeout(timer);
+      this.stopping.delete(ended);
+    });
+    this.stopping.add(ended);
+  }
+
   /**
    * Ends every running task, for a front end that is closing: `process.exit` would otherwise
-   * leave the commands running as orphans. Resolves when their process trees are gone.
+   * leave the commands running as orphans. Resolves when their process trees are gone, those
+   * of tasks killed just before included.
    */
   async killAll(): Promise<void> {
-    const kills: Promise<void>[] = [];
     for (const task of this.tasks.values()) {
       if (task.status !== "running") continue;
-      if (task.processRef) kills.push(killProcessTree(task.processRef));
-      try {
-        task.cancel?.();
-      } catch {
-        // Best effort cancellation
-      }
+      this.stop(task);
       task.status = "killed";
       task.completedAt = new Date().toISOString();
       task.result = "(Processo em background interrompido ao fechar o aplicativo)";
       this.releaseWaiters(task.id);
     }
     this.notifyChange();
-    await Promise.allSettled(kills);
+    await Promise.allSettled([...this.stopping]);
   }
 
   kill(id: string): { success: boolean; message: string } {
@@ -280,21 +303,15 @@ export class BackgroundTasks {
       return { success: false, message: `A tarefa '${id}' já foi concluída/encerrada com status '${task.status}'.` };
     }
 
-    if (task.processRef) {
-      // killProcessTree ends the whole process group, so children are not orphaned.
-      killProcessTree(task.processRef);
-    }
-    try {
-      task.cancel?.();
-    } catch {
-      // Best effort cancellation
-    }
-
+    this.stop(task);
     task.status = "killed";
     task.completedAt = new Date().toISOString();
     const partial = task.result ? `\n${task.result}` : "";
     task.result = `(Processo em background interrompido pelo usuário)${partial}`;
     this.releaseWaiters(id);
+    for (const child of [...this.tasks.values()]) {
+      if (child.parentId === id && child.status === "running") this.kill(child.id);
+    }
     this.pruneFinishedTasks();
     this.notifyChange();
 
@@ -303,7 +320,7 @@ export class BackgroundTasks {
 }
 
 function viewOf(task: BackgroundTaskRecord): BackgroundTaskView {
-  const { processRef, cancel, ...rest } = task;
+  const { processRef, cancel, done, ...rest } = task;
   return rest;
 }
 

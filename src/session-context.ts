@@ -26,8 +26,8 @@ export class SessionContext {
     this.backgroundTasks = new BackgroundTasks();
     this.subagents = new SubagentRegistry();
     this.fileStates = new FileStateStore();
-    // Keyed by the same owner shared with subagents, so a session and its subagents do not
-    // report each other's errors as new while staying isolated from other sessions/workspaces.
+    // Handed to the subagents too, so a session and its subagents do not report each other's
+    // errors as new while staying isolated from other sessions/workspaces.
     this.diagnostics = diagnosticsStoreFor(this.fileStates);
   }
 }

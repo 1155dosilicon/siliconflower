@@ -1,7 +1,7 @@
-import { mkdir } from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { access, mkdir, open, realpath, rm, stat } from "node:fs/promises";
+import { constants, realpathSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { join, basename, resolve } from "node:path";
+import { join, basename, dirname, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { resolveWorkspaceRoot } from "./project.js";
 
@@ -115,4 +115,81 @@ export function tempSiblingPath(target: string): string {
 /** Creates a directory recursively (like `mkdir -p`). */
 export async function ensureDir(dirPath: string): Promise<string | undefined> {
   return mkdir(dirPath, { recursive: true });
+}
+
+/** Whether `path` is `dir` itself or something inside it. */
+export function isInside(dir: string, path: string): boolean {
+  return path === dir || path.startsWith(dir.endsWith(sep) ? dir : `${dir}${sep}`);
+}
+
+/** The path with its links resolved; for a file that does not exist yet, those of its folder. */
+export async function realpathOrSelf(path: string): Promise<string> {
+  const full = resolve(path);
+  try {
+    return await realpath(full);
+  } catch {
+    const parent = await realpath(dirname(full)).catch(() => dirname(full));
+    return join(parent, basename(full));
+  }
+}
+
+/** Work in progress, or waiting its turn, and the files or folders it holds. */
+const fileLocks = new Set<{ held: string[]; ended: Promise<unknown> }>();
+
+/**
+ * Runs `work` alone on these files, in order of arrival; a folder also holds what is inside it.
+ * The main turn and the background subagents share this process: without it, two edits read the
+ * same content and the last one to write erases the other. Not reentrant: `work` must not lock
+ * the same files again.
+ */
+export async function withFileLock<T>(paths: string[], work: () => Promise<T>): Promise<T> {
+  const held = await Promise.all(paths.map(realpathOrSelf));
+  const before = [...fileLocks].filter((lock) => lock.held.some((a) => held.some((b) => isInside(a, b) || isInside(b, a))));
+  const result = Promise.all(before.map((lock) => lock.ended)).then(work);
+  const entry = { held, ended: result.catch(() => {}) };
+  fileLocks.add(entry);
+  try {
+    return await result;
+  } finally {
+    fileLocks.delete(entry);
+  }
+}
+
+/** A write takes milliseconds: a lock this old belongs to a process that died. */
+const LOCK_STALE_MS = 5_000;
+const LOCK_RETRY_MS = 15;
+
+/** Runs `work` while this process holds the file `lock`, which other siliconflower processes respect. */
+export async function withLockFile<T>(lock: string, work: () => Promise<T>): Promise<T> {
+  for (;;) {
+    try {
+      await (await open(lock, "wx")).close();
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const held = await stat(lock).catch(() => undefined);
+    if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await rm(lock, { force: true });
+    else await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+  }
+  try {
+    return await work();
+  } finally {
+    await rm(lock, { force: true }).catch(() => {});
+  }
+}
+
+/** `withFileLock` for a change: other windows on the same files wait too (each path by itself). */
+export async function withEditLock<T>(paths: string[], work: () => Promise<T>): Promise<T> {
+  return withFileLock(paths, async () => {
+    const dir = join(getGlobalDataDir(), "locks");
+    // A data folder that cannot be written must not prevent the edit.
+    if (!(await ensureDir(dir).then(() => access(dir, constants.W_OK)).then(() => true, () => false))) return work();
+    // Always in the same order, or two windows could wait for each other.
+    const keys = [...new Set(await Promise.all(paths.map(realpathOrSelf)))].sort();
+    return keys.reduceRight<() => Promise<T>>(
+      (next, key) => () => withLockFile(join(dir, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}.lock`), next),
+      work
+    )();
+  });
 }

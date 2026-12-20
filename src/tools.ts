@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolve, isAbsolute, dirname, basename, parse, relative } from "node:path";
 import { homedir } from "node:os";
-import { ensureDir, isPathBlocked } from "./fs-util.js";
+import { ensureDir, isPathBlocked, withEditLock, withFileLock } from "./fs-util.js";
 import { elevationAdvice, PKEXEC_RUN_TIMEOUT_MS, pkexecExtension, pkexecFailureNote, pkexecStoppedNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
 import { runShell, describeFailure } from "./shell.js";
 import { search } from "./glob-util.js";
@@ -13,7 +13,7 @@ import { runSubagentTask, sendSubagentMessage, type SubagentRegistry } from "./s
 import { defaultBackgroundTasks, type BackgroundTasks } from "./services/background-tasks.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
-import { ambiguousSpacingMessage, currentExcerpt, editIgnoringSpacing, smartEditFile, unifiedDiff, FileStateStore, staleFileMessage } from "./services/smart-edit.js";
+import { ambiguousSpacingMessage, currentExcerpt, editIgnoringSpacing, smartEditFile, unifiedDiff, FileStateStore, fingerprintFile, staleFileMessage } from "./services/smart-edit.js";
 import {
   defaultDiagnosticsStore,
   diagnosticsFeedback,
@@ -74,6 +74,8 @@ export interface ToolContext {
   todos?: import("./todo.js").TodoStore;
   backgroundTasks?: BackgroundTasks;
   subagents?: SubagentRegistry;
+  /** Id of the subagent making the call; absent in the main turn. */
+  subagentId?: string;
   /** Fingerprints of files read/written by the model, for the stale-file check. */
   fileStates?: FileStateStore;
   /** Post-edit diagnostics already reported in this session (new errors per file). */
@@ -114,8 +116,8 @@ function fileStatesOf(ctx?: ToolContext): FileStateStore {
 }
 
 /**
- * Diagnostics store of the call: the session's own, the store mapped to its file-state owner
- * (subagents inherit the parent session's fileStates), or the bounded process default.
+ * Diagnostics store of the call: the session's own (its subagents use the same one), the store
+ * mapped to its file-state owner, or the bounded process default.
  */
 function diagnosticsStoreOf(ctx?: ToolContext): DiagnosticsStore {
   if (ctx?.diagnostics) return ctx.diagnostics;
@@ -126,6 +128,11 @@ function diagnosticsStoreOf(ctx?: ToolContext): DiagnosticsStore {
 /** Result of a tool stopped by the turn's cancel: the turn is ending, nothing more to say. */
 function cancelled(what: string): ToolResult {
   return { result: `${what} cancelada pelo usuário.`, isError: true };
+}
+
+/** Checks, reads and changes files with no other edit in between (see withEditLock). */
+function editAlone(paths: string[], ctx: ToolContext | undefined, edit: () => Promise<ToolResult>): Promise<ToolResult> {
+  return withEditLock(paths, async () => (ctx?.signal?.aborted ? cancelled("Edição") : edit()));
 }
 
 /** Tools that group several actions have optional fields in the schema: each action checks its own. */
@@ -257,10 +264,14 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 1;
         const rawLimit = Number(a.limit);
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 10000) : 2000;
-        const formatted = await readLineRange(path, offset, limit);
-        const processed = await processToolOutput(formatted);
-        await fileStatesOf(ctx).remember(path).catch(() => {});
-        return { result: processed, isError: false };
+        const formatted = await withFileLock([path], async () => {
+          // Taken before reading: a change in the middle then counts as unseen, not as read.
+          const state = await fingerprintFile(path);
+          const text = await readLineRange(path, offset, limit);
+          await fileStatesOf(ctx).record(path, state);
+          return text;
+        });
+        return { result: await processToolOutput(formatted), isError: false };
       } catch (e) {
         return { result: `Erro ao ler ${path}: ${String(e)}`, isError: true };
       }
@@ -379,32 +390,35 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (typeof a.path !== "string" || !a.path || typeof a.content !== "string") {
         return { result: "Nada foi escrito: write_file exige path e content como texto.", isError: true };
       }
+      const { content } = a;
       const path = toAbs(a.path, cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
-      const store = fileStatesOf(ctx);
-      const stale = await store.check(path);
-      if (stale.stale && stale.detail !== "arquivo removido") {
-        return { result: staleFileMessage(path, stale.detail), isError: true };
-      }
-      try {
-        await ensureDir(dirname(path));
-        let previous: string | undefined;
-        try {
-          previous = await readFile(path, "utf8");
-        } catch {
-          previous = undefined;
+      return editAlone([path], ctx, async () => {
+        const store = fileStatesOf(ctx);
+        const stale = await store.check(path);
+        if (stale.stale && stale.detail !== "arquivo removido") {
+          return { result: staleFileMessage(path, stale.detail), isError: true };
         }
-        await writeFile(path, a.content, "utf8");
-        await store.remember(path, a.content).catch(() => {});
-        const bytes = Buffer.byteLength(a.content, "utf8");
-        await log("info", `write_file: ${path} (${bytes} bytes)`);
-        // Overwrites carry a compact diff (new files are already the whole content in the call).
-        const diff = previous !== undefined ? unifiedDiff(previous, a.content, path) : "";
-        const label = previous !== undefined ? `sobrescrito, ${bytes} bytes` : `${bytes} bytes`;
-        return { result: `Arquivo escrito: ${path} (${label})${diff ? `\n\nDiff:\n${diff}` : ""}`, isError: false };
-      } catch (e) {
-        return { result: `Erro ao escrever ${path}: ${String(e)}`, isError: true };
-      }
+        try {
+          await ensureDir(dirname(path));
+          let previous: string | undefined;
+          try {
+            previous = await readFile(path, "utf8");
+          } catch {
+            previous = undefined;
+          }
+          await writeFile(path, content, "utf8");
+          await store.remember(path, content).catch(() => {});
+          const bytes = Buffer.byteLength(content, "utf8");
+          await log("info", `write_file: ${path} (${bytes} bytes)`);
+          // Overwrites carry a compact diff (new files are already the whole content in the call).
+          const diff = previous !== undefined ? unifiedDiff(previous, content, path) : "";
+          const label = previous !== undefined ? `sobrescrito, ${bytes} bytes` : `${bytes} bytes`;
+          return { result: `Arquivo escrito: ${path} (${label})${diff ? `\n\nDiff:\n${diff}` : ""}`, isError: false };
+        } catch (e) {
+          return { result: `Erro ao escrever ${path}: ${String(e)}`, isError: true };
+        }
+      });
     },
   },
   {
@@ -424,16 +438,18 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
-      const res = await smartEditFile({
-        path,
-        oldText: String(a.oldText ?? ""),
-        newText: String(a.newText ?? ""),
-        replaceAll: Boolean(a.replaceAll),
-        fileStates: fileStatesOf(ctx),
+      return editAlone([path], ctx, async () => {
+        const res = await smartEditFile({
+          path,
+          oldText: String(a.oldText ?? ""),
+          newText: String(a.newText ?? ""),
+          replaceAll: Boolean(a.replaceAll),
+          fileStates: fileStatesOf(ctx),
+        });
+        let result = res.result;
+        if (!res.isError && res.diff) result = `${result}\n\nDiff:\n${res.diff}`;
+        return { result, isError: res.isError };
       });
-      let result = res.result;
-      if (!res.isError && res.diff) result = `${result}\n\nDiff:\n${res.diff}`;
-      return { result, isError: res.isError };
     },
   },
   {
@@ -466,58 +482,60 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         return { result: "Nenhuma alteração fornecida.", isError: true };
       }
 
-      const store = fileStatesOf(ctx);
-      try {
-        const stale = await store.check(path);
-        if (stale.stale && stale.detail !== "arquivo removido") {
-          return { result: staleFileMessage(path, stale.detail), isError: true };
-        }
-        const original = await readFile(path, "utf8");
-        let content = original;
-        const useCRLF = content.includes("\r\n");
-        // Match against the file's own line-ending style and keep it in the replacement.
-        const toFileEol = (s: string) => (useCRLF ? s.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n") : s);
-        const spaced: number[] = [];
-        for (let i = 0; i < changes.length; i++) {
-          const { oldText, newText } = changes[i];
-          const rawOld = String(oldText ?? "");
-          const oldTextStr = content.includes(rawOld) ? rawOld : toFileEol(rawOld);
-          if (!oldTextStr) {
-            return { result: `Erro no bloco ${i + 1}: oldText não pode ser vazio`, isError: true };
+      return editAlone([path], ctx, async () => {
+        const store = fileStatesOf(ctx);
+        try {
+          const stale = await store.check(path);
+          if (stale.stale && stale.detail !== "arquivo removido") {
+            return { result: staleFileMessage(path, stale.detail), isError: true };
           }
-          if (!content.includes(oldTextStr)) {
-            // Only when the file never had it as written: otherwise an earlier block changed that
-            // stretch, and the same words elsewhere are another place.
-            const flexible = original.includes(oldTextStr) ? { lines: [] } : editIgnoringSpacing(content, rawOld, String(newText ?? ""));
-            if (flexible.content !== undefined) {
-              content = flexible.content;
-              spaced.push(i + 1);
-              continue;
+          const original = await readFile(path, "utf8");
+          let content = original;
+          const useCRLF = content.includes("\r\n");
+          // Match against the file's own line-ending style and keep it in the replacement.
+          const toFileEol = (s: string) => (useCRLF ? s.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n") : s);
+          const spaced: number[] = [];
+          for (let i = 0; i < changes.length; i++) {
+            const { oldText, newText } = changes[i];
+            const rawOld = String(oldText ?? "");
+            const oldTextStr = content.includes(rawOld) ? rawOld : toFileEol(rawOld);
+            if (!oldTextStr) {
+              return { result: `Erro no bloco ${i + 1}: oldText não pode ser vazio`, isError: true };
             }
-            if (flexible.lines.length > 1) {
-              return { result: `Erro no bloco ${i + 1}: ${ambiguousSpacingMessage(path, flexible.lines)}. Nada foi gravado.`, isError: true };
+            if (!content.includes(oldTextStr)) {
+              // Only when the file never had it as written: otherwise an earlier block changed that
+              // stretch, and the same words elsewhere are another place.
+              const flexible = original.includes(oldTextStr) ? { lines: [] } : editIgnoringSpacing(content, rawOld, String(newText ?? ""));
+              if (flexible.content !== undefined) {
+                content = flexible.content;
+                spaced.push(i + 1);
+                continue;
+              }
+              if (flexible.lines.length > 1) {
+                return { result: `Erro no bloco ${i + 1}: ${ambiguousSpacingMessage(path, flexible.lines)}. Nada foi gravado.`, isError: true };
+              }
+              // Nothing was written: the excerpt is of the file on disk, not of the blocks applied so far.
+              const hint = original.includes(oldTextStr)
+                ? "\nO trecho existe no arquivo, mas um bloco anterior desta chamada já o mudou. Junte os dois blocos ou ajuste o oldText. Nada foi gravado."
+                : currentExcerpt(original, rawOld);
+              return { result: `Erro no bloco ${i + 1}: oldText não encontrado em ${path}${hint}`, isError: true };
             }
-            // Nothing was written: the excerpt is of the file on disk, not of the blocks applied so far.
-            const hint = original.includes(oldTextStr)
-              ? "\nO trecho existe no arquivo, mas um bloco anterior desta chamada já o mudou. Junte os dois blocos ou ajuste o oldText. Nada foi gravado."
-              : currentExcerpt(original, rawOld);
-            return { result: `Erro no bloco ${i + 1}: oldText não encontrado em ${path}${hint}`, isError: true };
+            const idx = content.indexOf(oldTextStr);
+            const newTextStr = toFileEol(String(newText ?? ""));
+            content = content.slice(0, idx) + newTextStr + content.slice(idx + oldTextStr.length);
           }
-          const idx = content.indexOf(oldTextStr);
-          const newTextStr = toFileEol(String(newText ?? ""));
-          content = content.slice(0, idx) + newTextStr + content.slice(idx + oldTextStr.length);
+          await writeFile(path, content, "utf8");
+          await store.remember(path, content).catch(() => {});
+          await log("info", `apply_patch: ${path} (${changes.length} alterações)`);
+          const diff = unifiedDiff(original, content, path);
+          const base = `Patch aplicado com sucesso em ${path} (${changes.length} alterações).${
+            spaced.length ? ` No oldText ${spaced.length > 1 ? "dos blocos" : "do bloco"} ${spaced.join(", ")}, o espaçamento estava diferente do arquivo: confira a indentação no diff.` : ""
+          }`;
+          return { result: diff ? `${base}\n\nDiff:\n${diff}` : base, isError: false };
+        } catch (e) {
+          return { result: `Erro ao aplicar patch em ${path}: ${String(e)}`, isError: true };
         }
-        await writeFile(path, content, "utf8");
-        await store.remember(path, content).catch(() => {});
-        await log("info", `apply_patch: ${path} (${changes.length} alterações)`);
-        const diff = unifiedDiff(original, content, path);
-        const base = `Patch aplicado com sucesso em ${path} (${changes.length} alterações).${
-          spaced.length ? ` No oldText ${spaced.length > 1 ? "dos blocos" : "do bloco"} ${spaced.join(", ")}, o espaçamento estava diferente do arquivo: confira a indentação no diff.` : ""
-        }`;
-        return { result: diff ? `${base}\n\nDiff:\n${diff}` : base, isError: false };
-      } catch (e) {
-        return { result: `Erro ao aplicar patch em ${path}: ${String(e)}`, isError: true };
-      }
+      });
     },
   },
   {
@@ -624,7 +642,8 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           backgroundTasks: ctx.backgroundTasks,
           subagents: ctx.subagents,
           ...(ctx.lsp ? { lsp: ctx.lsp } : {}),
-          ...(ctx.fileStates ? { fileStates: ctx.fileStates } : {}),
+          // Not fileStates: what the subagent read or wrote, this agent has not seen.
+          diagnostics: diagnosticsStoreOf(ctx),
         });
         return { result, isError: false };
       } catch (e) {
@@ -650,11 +669,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const res = await sendSubagentMessage(sessionId, message, ctx.config, ctx.signal, {
         mcp: ctx.mcp,
         reasoning: ctx.reasoning,
-        cwd: ctx.cwd,
+        // Not cwd: the subagent stays where it was started (its worktree), not in this session's folder.
         backgroundTasks: ctx.backgroundTasks,
         subagents: ctx.subagents,
         ...(ctx.lsp ? { lsp: ctx.lsp } : {}),
-        ...(ctx.fileStates ? { fileStates: ctx.fileStates } : {}),
+        diagnostics: diagnosticsStoreOf(ctx),
       });
       return { result: res.result, isError: res.isError };
     },
@@ -695,6 +714,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
 
       if (action === "status" || action === "wait") {
         if (!taskId) return { result: `Parâmetro 'taskId' obrigatório para ação '${action}'.`, isError: true };
+        if (action === "wait" && taskId === ctx?.subagentId) {
+          return { result: `'${taskId}' é a sua própria tarefa: ela só termina quando você der a resposta final.`, isError: true };
+        }
         const rawTimeout = Number(a.timeout);
         const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0
           ? Math.min(Math.max(1_000, rawTimeout), MAX_TASK_WAIT_MS)
@@ -846,7 +868,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "exit_worktree",
-    description: "Remove um Git Worktree e, opcionalmente, a branch criada para ele.",
+    description: "Remove um Git Worktree e, opcionalmente, a branch criada para ele. Recusa, mesmo com force, se uma tarefa em background trabalha nele ou se há outro worktree dentro.",
     inputSchema: {
       type: "object",
       properties: {
@@ -861,7 +883,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       required: ["worktreePath"],
     },
     run: async (a, ctx) => {
-      const res = await exitWorktree(String(a.worktreePath), Boolean(a.force), cwdOf(ctx), Boolean(a.deleteBranch));
+      const res = await exitWorktree(String(a.worktreePath), Boolean(a.force), cwdOf(ctx), Boolean(a.deleteBranch), () =>
+        (ctx?.backgroundTasks ?? defaultBackgroundTasks).list().filter((task) => task.status === "running")
+      );
       return { result: res.result, isError: res.isError };
     },
   },
@@ -993,10 +1017,12 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const dst = toAbs(String(a.destination), cwd);
       if (await isPathBlockedSafe(src) || await isPathBlockedSafe(dst)) return { result: `Acesso bloqueado`, isError: true };
       try {
-        await ensureDir(dirname(dst));
-        await movePath(src, dst);
-        await log("info", `move_path: ${src} -> ${dst}`);
-        return { result: `Movido: ${src} -> ${dst}`, isError: false };
+        return await editAlone([src, dst], ctx, async () => {
+          await ensureDir(dirname(dst));
+          await movePath(src, dst);
+          await log("info", `move_path: ${src} -> ${dst}`);
+          return { result: `Movido: ${src} -> ${dst}`, isError: false };
+        });
       } catch (e) {
         return { result: `Erro ao mover: ${String(e)}`, isError: true };
       }
@@ -1101,9 +1127,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         return { result: `Caminho não existe: ${path}`, isError: true };
       }
       try {
-        await log("warn", `delete_path: ${path} (recursive=${recursive})`);
-        await rm(path, { recursive, force: false });
-        return { result: `Excluído: ${path}`, isError: false };
+        return await editAlone([path], ctx, async () => {
+          await log("warn", `delete_path: ${path} (recursive=${recursive})`);
+          await rm(path, { recursive, force: false });
+          return { result: `Excluído: ${path}`, isError: false };
+        });
       } catch (e) {
         return { result: `Erro ao excluir ${path}: ${String(e)}`, isError: true };
       }
@@ -1416,7 +1444,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (ctx?.signal?.aborted) return cancelled("Execução do comando");
 
       if (a.runInBackground) {
-        const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000);
+        const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000, ctx?.subagentId);
         return {
           result: `Comando iniciado em background! [Task ID: ${taskId}]\nComando: ${cmd}\nUse 'manage_background_task' com action='status' e taskId='${taskId}' para verificar resultados, ou action='wait' para esperar o término.${
             ctx?.tasksEndWithTurn ? "\nNesta execução, a tarefa é encerrada quando você der a resposta final: se precisa do resultado, espere antes de responder." : ""
@@ -1538,7 +1566,8 @@ export async function runBuiltin(
     // On-edit and Post-tool hooks
     if (!timedOut && hooks) {
       if (!res.isError && ["edit_file", "write_file", "apply_patch", "move_path", "delete_path"].includes(name)) {
-        const hook = await runHook("onEdit", hooks, hookCtx, turnSignal);
+        // A formatter rewrites the file: an edit in the middle of it would be lost.
+        const hook = await withFileLock(filePath ? [filePath] : [], () => runHook("onEdit", hooks, hookCtx, turnSignal));
         // The edit itself worked, so isError stays false; the model reads what the check found.
         if (hook.error || hook.output) {
           const title = hook.error ? `Hook onEdit falhou (${hook.error})` : "Hook onEdit";

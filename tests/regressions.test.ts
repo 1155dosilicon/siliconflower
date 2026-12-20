@@ -1,6 +1,6 @@
 import { describe, expect, test, afterAll, afterEach } from "bun:test";
 import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -9,10 +9,11 @@ import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.
 import { buildOpenAIMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
+import { SessionContext } from "../src/session-context.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
 import { askAfterSteps, configSecrets, DEFAULT_ASK_AFTER_STEPS, knownSecrets, normalize, redactKnownSecrets } from "../src/config.js";
 import { runTurn } from "../src/run.js";
-import { getGlobalDataDir, isPathBlocked } from "../src/fs-util.js";
+import { getGlobalDataDir, isPathBlocked, withFileLock } from "../src/fs-util.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact, getArtifactsDir } from "../src/services/artifact.js";
 import { SnapshotManager } from "../src/services/snapshot.js";
 import { splitHistoryForCompaction } from "../src/context.js";
@@ -3762,6 +3763,288 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       writeFileSync(join(cwd, "x.bat"), "mudou\r\n");
       await manager.restore(before);
       expect(readFileSync(join(cwd, "x.bat"), "utf8")).toBe("echo 1\r\necho 2\r\n");
+    });
+  });
+
+  describe("concorrência: subagentes, background e worktrees", () => {
+    const STUBBORN = (pidFile: string) => `trap '' TERM; echo $$ > '${pidFile}'; while :; do sleep 0.1; done`;
+    const alive = (pidFile: string) => {
+      try {
+        process.kill(Number(readFileSync(pidFile, "utf8")), 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const started = (pidFile: string) => until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
+    const call = (name: string, args: Record<string, unknown>) => ({ kind: "tool_calls" as const, calls: [{ name, arguments: args }] });
+    const subagentId = (result: string) => /sub_\w+/.exec(result)![0];
+    /** What AgentSession gives the tools of the main turn. */
+    const mainContext = (cwd: string, baseURL = "http://127.0.0.1:1/v1") => {
+      const { todos: _todos, ...context } = new SessionContext(cwd);
+      return { ...context, cwd, config: configFor(baseURL) };
+    };
+
+    test("edições simultâneas do mesmo arquivo não apagam uma à outra", async () => {
+      const cwd = tempDir();
+      symlinkSync(cwd, join(cwd, "atalho"));
+      for (let i = 0; i < 15; i++) {
+        const path = join(cwd, `f${i}.txt`);
+        writeFileSync(path, "A\nB\nC\n");
+        // One context each, as the main turn and two subagents.
+        const results = await Promise.all([
+          runBuiltin("edit_file", { path, oldText: "A", newText: "A2" }, mainContext(cwd)),
+          runBuiltin("edit_file", { path: join(cwd, "atalho", `f${i}.txt`), oldText: "B", newText: "B2" }, mainContext(cwd)),
+          runBuiltin("apply_patch", { path, changes: [{ oldText: "C", newText: "C2" }] }, mainContext(cwd)),
+        ]);
+        expect(results.map((r) => r.isError)).toEqual([false, false, false]);
+        expect(readFileSync(path, "utf8")).toBe("A2\nB2\nC2\n");
+      }
+    });
+
+    test("write_file não sobrescreve o que um subagente mudou depois da leitura", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "a.txt");
+      writeFileSync(path, "original\n");
+      const fake = await startFakeProvider([call("edit_file", { path, oldText: "original", newText: "do subagente" }), { kind: "text", text: "feito" }]);
+      try {
+        const context = mainContext(cwd, fake.baseURL);
+        await runBuiltin("read_file", { path }, context);
+        expect((await runBuiltin("run_task", { description: "editar", prompt: "edite" }, context)).isError).toBe(false);
+        const blind = await runBuiltin("write_file", { path, content: "do principal\n" }, context);
+        expect(blind.isError).toBe(true);
+        expect(readFileSync(path, "utf8")).toBe("do subagente\n");
+        await runBuiltin("read_file", { path }, context);
+        expect((await runBuiltin("write_file", { path, content: "do principal\n" }, context)).isError).toBe(false);
+      } finally {
+        await fake.close();
+      }
+    });
+
+    test("send_subagent_message continua no diretório em que o subagente começou", async () => {
+      const cwd = tempDir();
+      const other = join(cwd, "worktree");
+      mkdirSync(other);
+      const fake = await startFakeProvider([{ kind: "text", text: "um" }, call("write_file", { path: "novo.txt", content: "x" }), { kind: "text", text: "dois" }]);
+      try {
+        const context = mainContext(cwd, fake.baseURL);
+        await runBuiltin("run_task", { description: "isolado", prompt: "comece", cwd: other }, context);
+        const sessionId = context.subagents.list()[0]!.id;
+        expect((await runBuiltin("send_subagent_message", { sessionId, message: "continue" }, context)).isError).toBe(false);
+        expect({ isolado: existsSync(join(other, "novo.txt")), principal: existsSync(join(cwd, "novo.txt")) }).toEqual({ isolado: true, principal: false });
+
+        rmSync(other, { recursive: true });
+        const gone = await runBuiltin("send_subagent_message", { sessionId, message: "de novo" }, context);
+        expect(gone.result).toContain("diretório de trabalho não existe");
+      } finally {
+        await fake.close();
+      }
+    });
+
+    test("exit_worktree recusa worktree em uso, o atual e o que tem outro dentro", async () => {
+      const cwd = repo();
+      const context = mainContext(cwd);
+      const outer = join(cwd, ".worktrees", "fora");
+      const inner = join(outer, ".worktrees", "dentro");
+      await runBuiltin("enter_worktree", { branchName: "fora" }, context);
+      await runBuiltin("enter_worktree", { branchName: "dentro" }, { ...context, cwd: outer });
+      writeFileSync(join(inner, "trabalho.txt"), "x");
+      const exit = (worktreePath: string, from = cwd, force = false) => runBuiltin("exit_worktree", { worktreePath, force }, { ...context, cwd: from });
+
+      expect((await exit(outer)).result).toContain("outro worktree dentro");
+      expect(existsSync(join(inner, "trabalho.txt"))).toBe(true);
+      expect((await exit(inner, inner, true)).result).toContain("diretório de trabalho atual");
+      expect((await exit(inner, cwd, true)).isError).toBe(false);
+
+      const id = context.backgroundTasks.startCommand("sleep 30", outer);
+      const busy = await exit(outer, cwd, true);
+      expect(busy.isError).toBe(true);
+      expect(busy.result).toContain(id);
+      context.backgroundTasks.kill(id);
+      expect((await exit(outer)).isError).toBe(false);
+      expect(existsSync(outer)).toBe(false);
+    });
+
+    test("killAll espera o processo de uma tarefa encerrada logo antes", async () => {
+      const cwd = tempDir();
+      const pidFile = join(cwd, "pid");
+      const { backgroundTasks } = mainContext(cwd);
+      const id = backgroundTasks.startCommand(STUBBORN(pidFile), cwd);
+      await started(pidFile);
+      backgroundTasks.kill(id);
+      await backgroundTasks.killAll();
+      await Bun.sleep(150);
+      expect(alive(pidFile)).toBe(false);
+    });
+
+    test("killAll espera o comando que um subagente em background estava rodando", async () => {
+      const cwd = tempDir();
+      const pidFile = join(cwd, "pid");
+      const fake = await startFakeProvider([call("execute_command", { command: STUBBORN(pidFile) })]);
+      try {
+        const context = mainContext(cwd, fake.baseURL);
+        await runBuiltin("run_task", { description: "teimoso", prompt: "rode", runInBackground: true }, context);
+        await started(pidFile);
+        await context.backgroundTasks.killAll();
+        await Bun.sleep(150);
+        expect(alive(pidFile)).toBe(false);
+      } finally {
+        await fake.close();
+      }
+    });
+
+    test("encerrar um subagente encerra os comandos em background que ele iniciou", async () => {
+      const cwd = tempDir();
+      const fake = await startFakeProvider([
+        call("execute_command", { command: "sleep 30", runInBackground: true }),
+        { kind: "text", text: "lento ".repeat(200), chunks: 200, chunkDelayMs: 50 },
+      ]);
+      const context = mainContext(cwd, fake.baseURL);
+      const other = context.backgroundTasks.startCommand("sleep 30", cwd);
+      try {
+        const id = subagentId((await runBuiltin("run_task", { description: "servidor", prompt: "rode", runInBackground: true }, context)).result);
+        const child = () => context.backgroundTasks.list().find((task) => task.parentId === id);
+        await until(() => Boolean(child()));
+        const self = await runBuiltin("manage_background_task", { action: "wait", taskId: id }, { ...context, subagentId: id });
+        expect(self.isError).toBe(true); // it would wait for itself
+
+        await runBuiltin("manage_background_task", { action: "kill", taskId: id }, context);
+        expect(child()!.status).toBe("killed");
+        expect(context.backgroundTasks.get(other)!.status).toBe("running");
+      } finally {
+        await context.backgroundTasks.killAll();
+        await fake.close();
+      }
+    });
+
+    test("cancelar enquanto o subagente é preparado não o deixa rodando em background", async () => {
+      const context = mainContext(tempDir());
+      const controller = new AbortController();
+      const starting = runBuiltin("run_task", { description: "x", prompt: "y", runInBackground: true }, { ...context, signal: controller.signal });
+      controller.abort();
+      expect((await starting).isError).toBe(true);
+      expect(context.backgroundTasks.list()).toEqual([]);
+    });
+
+    test("tarefa que termina depois do último passo do modelo ainda acorda o agente", async () => {
+      const cwd = tempDir();
+      const fake = await startFakeProvider([call("execute_command", { command: "sleep 0.6; echo FIM", runInBackground: true }), { kind: "text", text: "pronto" }]);
+      const session = new AgentSession(configFor(fake.baseURL, { hooks: { onTurnEnd: "sleep 1.2" } }), {}, { cwd });
+      const wakeups: string[] = [];
+      try {
+        await session.start();
+        session.onWakeup((text) => wakeups.push(text));
+        await session.send("rode em background");
+        expect(wakeups).toHaveLength(1);
+        expect(wakeups[0]).toContain("FIM");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("duas janelas editando o mesmo arquivo não apagam uma à outra", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "a.txt");
+      const lines = (mark: string) => ["a", "b", "c"].flatMap((who) => Array.from({ length: 40 }, (_, i) => `${who}${i}${mark};`)).join("\n");
+      writeFileSync(path, lines(""));
+      const script = join(cwd, "janela.ts");
+      writeFileSync(script, `
+        import { runBuiltin } from ${JSON.stringify(join(import.meta.dir, "../src/tools.ts"))};
+        import { FileStateStore } from ${JSON.stringify(join(import.meta.dir, "../src/services/smart-edit.ts"))};
+        const [path, who] = process.argv.slice(2);
+        for (let i = 0; i < 40; i++) {
+          const res = await runBuiltin("edit_file", { path, oldText: who + i + ";", newText: who + i + "x;" }, { fileStates: new FileStateStore() });
+          if (res.isError) throw new Error(res.result);
+        }
+      `);
+      const windows = ["a", "b", "c"].map((who) => Bun.spawn([process.execPath, script, path, who], { env: { ...process.env }, stdout: "ignore", stderr: "pipe" }));
+      expect(await Promise.all(windows.map((w) => w.exited))).toEqual([0, 0, 0]);
+      expect(readFileSync(path, "utf8")).toBe(lines("x"));
+    }, 20_000);
+
+    test("mover uma pasta espera a edição em curso dentro dela", async () => {
+      const cwd = tempDir();
+      const dir = join(cwd, "pasta");
+      mkdirSync(dir);
+      writeFileSync(join(dir, "a.txt"), "x\n");
+      const order: string[] = [];
+      const edit = withFileLock([join(dir, "a.txt")], async () => {
+        await Bun.sleep(100);
+        order.push("edição");
+      });
+      await Bun.sleep(20);
+      const moved = await runBuiltin("move_path", { source: dir, destination: join(cwd, "nova") }, mainContext(cwd)).finally(() => order.push("mudança"));
+      await edit;
+      expect(moved.isError).toBe(false);
+      expect(order).toEqual(["edição", "mudança"]);
+      // Same file twice: it must not wait for itself.
+      const same = join(cwd, "nova", "a.txt");
+      await runBuiltin("move_path", { source: same, destination: same }, mainContext(cwd));
+      expect(readFileSync(same, "utf8")).toBe("x\n");
+    });
+
+    test("edição espera o formatador do hook onEdit", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "a.txt");
+      writeFileSync(path, "A\nB\n");
+      const slow = { ...mainContext(cwd), config: configFor("http://127.0.0.1:1/v1", { hooks: { onEdit: `c=$(cat '${path}'); touch '${cwd}/formatando'; sleep 0.4; printf '%s\\n' "$c" > '${path}'` } }) };
+      const first = runBuiltin("edit_file", { path, oldText: "A", newText: "A2" }, slow);
+      await until(() => existsSync(join(cwd, "formatando")));
+      expect((await runBuiltin("edit_file", { path, oldText: "B", newText: "B2" }, mainContext(cwd))).isError).toBe(false);
+      await first;
+      expect(readFileSync(path, "utf8")).toBe("A2\nB2\n");
+    });
+
+    test("mudança no arquivo durante o read_file não conta como lida", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "grande.txt");
+      writeFileSync(path, "linha\n".repeat(3_000_000));
+      const context = mainContext(cwd);
+      let reading = true;
+      const read = runBuiltin("read_file", { path, offset: 2_999_999 }, context).finally(() => { reading = false; });
+      await Bun.sleep(60);
+      expect(reading).toBe(true);
+      appendFileSync(path, "do usuário\n");
+      await read;
+      expect((await runBuiltin("write_file", { path, content: "x" }, context)).result).toContain("modificado externamente");
+    });
+
+    test("sobrescrever um arquivo enorme não devolve erro depois de gravar", async () => {
+      const path = join(tempDir(), "enorme.txt");
+      writeFileSync(path, "linha\n".repeat(1_000_000));
+      const res = await runBuiltin("write_file", { path, content: "x" }, mainContext(tempDir()));
+      expect(res.isError).toBe(false);
+      expect(readFileSync(path, "utf8")).toBe("x");
+    });
+
+    test("o mesmo arquivo por um link é o mesmo na checagem de leitura", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "a.txt");
+      writeFileSync(path, "A\nB\n");
+      symlinkSync(path, join(cwd, "link.txt"));
+      const context = mainContext(cwd);
+      await runBuiltin("read_file", { path }, context);
+      await runBuiltin("edit_file", { path: join(cwd, "link.txt"), oldText: "A", newText: "A2" }, context);
+      expect((await runBuiltin("edit_file", { path, oldText: "B", newText: "B2" }, context)).isError).toBe(false);
+    });
+
+    test("/undo recusa enquanto um subagente trabalha em background", async () => {
+      const cwd = repo();
+      const fake = await startFakeProvider([write(join(cwd, "novo.txt"), "x"), { kind: "text", text: "criei" }]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
+      try {
+        await session.send("crie");
+        session.context.backgroundTasks.register({ id: "sub_x", type: "subagent", description: "y", status: "running", startedAt: new Date().toISOString() });
+        const refused = await session.undoLastTurn();
+        expect({ ok: refused.ok, cites: refused.detail.includes("sub_x"), kept: existsSync(join(cwd, "novo.txt")) }).toEqual({ ok: false, cites: true, kept: true });
+        session.context.backgroundTasks.settle("sub_x", "completed", "ok");
+        expect((await session.undoLastTurn()).ok).toBe(true);
+        expect(existsSync(join(cwd, "novo.txt"))).toBe(false);
+      } finally {
+        await session.close();
+        await fake.close();
+      }
     });
   });
 });

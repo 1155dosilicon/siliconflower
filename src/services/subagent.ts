@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { streamChat } from "../llm.js";
 import { buildSubagentPrompt } from "../modes.js";
 import { builtinToolsAsMcp, runBuiltin, isBuiltin, BUILTIN_TOOLS } from "../tools.js";
@@ -10,6 +11,7 @@ import { formatMcpToolIndex, type McpManager, type McpServerInstructions } from 
 import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../types.js";
 import { defaultBackgroundTasks, type BackgroundTasks } from "./background-tasks.js";
 import { buildMemorySystemPrompt } from "./memory.js";
+import type { DiagnosticsStore } from "./diagnostics.js";
 import type { LspManager } from "./lsp.js";
 import { FileStateStore } from "./smart-edit.js";
 import { log } from "../logger.js";
@@ -36,8 +38,13 @@ export interface SubagentOptions {
   subagents?: SubagentRegistry;
   /** Shared native LSP client of the parent runtime (post-edit diagnostics). */
   lsp?: LspManager;
-  /** File-state store for the stale-file check (one per subagent run when absent). */
+  /**
+   * File-state store for the stale-file check (the subagent's own when absent). Never the parent's:
+   * each agent would take the other's edits as seen, and write_file would erase them.
+   */
   fileStates?: FileStateStore;
+  /** Post-edit diagnostics already reported, shared with the parent session. */
+  diagnostics?: DiagnosticsStore;
 }
 
 export interface SubagentSession {
@@ -257,6 +264,12 @@ export function subagentMcpToolIndex(role: SubagentRole, mcp?: McpManager | null
   return index || undefined;
 }
 
+/** A folder already gone (a removed worktree) would come back, outside Git, with the first write. */
+async function requireDirectory(cwd: string): Promise<void> {
+  const info = await stat(cwd).catch(() => undefined);
+  if (!info?.isDirectory()) throw new Error(`o diretório de trabalho não existe: ${cwd}`);
+}
+
 /**
  * Executes or spawns a subagent task.
  */
@@ -286,6 +299,7 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     role = "custom";
     customPrompt = agentDef.prompt;
   }
+  await requireDirectory(cwd);
   const config = configForAgent(opts.config, agentDef);
   const policy = subagentPolicy(role, agentDef);
   const systemPrompt = await buildSubagentSystemPrompt(
@@ -297,6 +311,8 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     subagentMcpToolIndex(role, opts.mcp, policy),
     cwd
   );
+  // Cancelled while preparing: in background nothing would stop it afterwards.
+  if (opts.signal?.aborted) throw new Error("cancelado pelo usuário");
   const sessionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
   const session: SubagentSession = {
@@ -311,7 +327,7 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     reasoning: agentDef?.reasoning ?? opts.reasoning,
     cwd,
     ...(opts.lsp ? { lsp: opts.lsp } : {}),
-    ...(opts.fileStates ? { fileStates: opts.fileStates } : {}),
+    fileStates: opts.fileStates ?? new FileStateStore(),
   };
 
   subagents.set(session);
@@ -320,19 +336,9 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
     const controller = new AbortController();
     const onParentAbort = () => controller.abort();
     opts.signal?.addEventListener("abort", onParentAbort, { once: true });
-    backgroundTasks.register({
-      id: sessionId,
-      type: "subagent",
-      description: opts.description,
-      cwd,
-      role: agentDef?.name ?? role,
-      status: "running",
-      startedAt: new Date().toISOString(),
-      cancel: () => controller.abort(),
-    });
 
     // Execute asynchronously without blocking caller
-    runSubagentExecution(
+    const done = runSubagentExecution(
       { ...opts, config, cwd, backgroundTasks, subagents, signal: controller.signal },
       systemPrompt,
       session,
@@ -345,6 +351,18 @@ export async function runSubagentTask(opts: SubagentOptions): Promise<string> {
         backgroundTasks.settle(sessionId, "failed", `Erro: ${err.message || String(err)}`);
       })
       .finally(() => opts.signal?.removeEventListener("abort", onParentAbort));
+    // Before anything above can settle: it only starts after the first await.
+    backgroundTasks.register({
+      id: sessionId,
+      type: "subagent",
+      description: opts.description,
+      cwd,
+      role: agentDef?.name ?? role,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      cancel: () => controller.abort(),
+      done,
+    });
 
     return `Subagente iniciado em background! [ID do Subagente: ${sessionId}] — Descrição: ${opts.description}`;
   }
@@ -368,6 +386,7 @@ export async function sendSubagentMessage(
     subagents?: SubagentRegistry;
     lsp?: LspManager;
     fileStates?: FileStateStore;
+    diagnostics?: DiagnosticsStore;
   }
 ): Promise<{ result: string; isError: boolean }> {
   const subagents = extra?.subagents ?? defaultSubagents;
@@ -386,7 +405,6 @@ export async function sendSubagentMessage(
   // must not both pass the check and run over the same history.
   session.running = true;
 
-  session.history.push({ role: "user", content: message });
   const mcp = extra?.mcp ?? session.mcp;
   const agentConfig = configForAgent(config, session.agentDef);
   const reasoning = session.agentDef?.reasoning ?? extra?.reasoning ?? session.reasoning;
@@ -394,6 +412,7 @@ export async function sendSubagentMessage(
   const policy = subagentPolicy(session.role, session.agentDef);
 
   try {
+    await requireDirectory(cwd);
     const systemPrompt = await buildSubagentSystemPrompt(
       session.role,
       session.description,
@@ -403,6 +422,7 @@ export async function sendSubagentMessage(
       subagentMcpToolIndex(session.role, mcp, policy),
       cwd
     );
+    session.history.push({ role: "user", content: message });
     const res = await runSubagentExecution(
       {
         config: agentConfig,
@@ -418,6 +438,7 @@ export async function sendSubagentMessage(
         subagents,
         lsp: extra?.lsp ?? session.lsp,
         fileStates: extra?.fileStates ?? session.fileStates,
+        diagnostics: extra?.diagnostics,
       },
       systemPrompt,
       session
@@ -527,8 +548,10 @@ async function runSubagentExecution(
             cwd,
             backgroundTasks,
             subagents,
+            subagentId: session.id,
             lsp,
             fileStates,
+            diagnostics: opts.diagnostics,
           });
         }
 

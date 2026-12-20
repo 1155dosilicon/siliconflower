@@ -18,6 +18,20 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Ajuste enviado durante o turno continua no histórico** se o turno é cancelado ou falha depois; antes aparecia na tela, mas o modelo não o recebia mais (`src/llm.ts`).
 - **Cancelar não descarta mais o aviso de tarefa em background que terminou durante o turno**: ele vai com a próxima mensagem; antes o modelo nunca sabia que ela acabou (`src/session.ts`).
 - **A compactação mantém o pedido do turno** quando o corte cai num ajuste; antes só o ajuste ficava inteiro (`src/context.ts`).
+- **Edições simultâneas do mesmo arquivo não se apagam**: as ferramentas que escrevem, movem ou apagam entram em fila por arquivo, entre o agente, os subagentes em background, o formatador do hook `onEdit` e outras janelas do programa; antes as duas davam certo e uma sumia (`src/fs-util.ts`, `src/tools.ts`).
+- **`/undo` recusa enquanto um subagente trabalha em background**; antes revertia o que ele estava escrevendo (`src/session.ts`).
+- **Editar o mesmo arquivo por um link não exige nova leitura** (`src/services/smart-edit.ts`).
+- **`write_file` não sobrescreve mais o que um subagente mudou**: cada agente tem o próprio registro do que leu, e o outro precisa ler de novo (`src/services/subagent.ts`, `src/tools.ts`).
+- **`write_file` sobre um arquivo enorme não devolve mais erro depois de gravar** (`src/services/smart-edit.ts`).
+- **Mudança no arquivo durante o `read_file` é percebida** na edição seguinte; antes contava como lida (`src/tools.ts`).
+- **`send_subagent_message` mantém o subagente no worktree em que começou**; antes ele passava a trabalhar na pasta principal (`src/tools.ts`).
+- **Subagente não roda em pasta que não existe mais**: antes a primeira escrita recriava o worktree removido como pasta solta, fora do Git (`src/services/subagent.ts`).
+- **`exit_worktree` recusa worktree em uso por tarefa em background, o atual e o que tem outro dentro**; antes o de dentro era apagado com o trabalho não salvo (`src/services/worktree.ts`).
+- **Fechar o programa espera os processos de subagentes e de tarefas recém-encerradas**; antes um comando que ignora SIGTERM ficava órfão (`src/services/background-tasks.ts`).
+- **Encerrar um subagente encerra os comandos em background que ele iniciou** (`src/services/background-tasks.ts`).
+- **Cancelar enquanto o subagente é preparado impede que ele comece**; antes ele seguia em background (`src/services/subagent.ts`).
+- **Tarefa em background que termina no fim do turno acorda o agente**; antes o aviso ficava parado até a próxima mensagem (`src/session.ts`).
+- **Subagente não espera mais pela própria tarefa** com `wait`, o que o travava até o tempo limite (`src/tools.ts`).
 
 ## [0.25.3] - 2026-12-19
 

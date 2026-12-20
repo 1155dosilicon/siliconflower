@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat, writeFile } from "fs/promises";
-import { resolve } from "node:path";
 import { log } from "../logger.js";
+import { realpathOrSelf } from "../fs-util.js";
 
 export interface FileState {
   mtimeMs: number;
@@ -38,14 +38,18 @@ export class FileStateStore {
   private readonly states = new Map<string, FileState>();
 
   async remember(path: string, content?: string): Promise<void> {
-    const key = resolve(path);
-    const state = await fingerprintFile(path, content);
+    await this.record(path, await fingerprintFile(path, content));
+  }
+
+  /** Stores a fingerprint already taken (null: the file could not be read). */
+  async record(path: string, state: FileState | null): Promise<void> {
+    const key = await realpathOrSelf(path); // the same file through a link is not another one
     if (state) this.states.set(key, state);
     else this.states.delete(key);
   }
 
   async check(path: string): Promise<{ stale: boolean; detail?: string }> {
-    const key = resolve(path);
+    const key = await realpathOrSelf(path);
     const previous = this.states.get(key);
     if (!previous) return { stale: false };
     const current = await fingerprintFile(path);
@@ -54,10 +58,6 @@ export class FileStateStore {
     if (current.size !== previous.size) return { stale: true, detail: "tamanho mudou" };
     if (current.mtimeMs !== previous.mtimeMs) return { stale: true, detail: "mtime mudou" };
     return { stale: false };
-  }
-
-  forget(path: string): void {
-    this.states.delete(resolve(path));
   }
 
   clear(): void {
@@ -172,7 +172,7 @@ export function unifiedDiff(
   );
   const rawOps: Array<{ kind: " " | "-" | "+"; text: string }> = [];
   for (let i = 0; i < prefix; i++) rawOps.push({ kind: " ", text: oldLines[i]! });
-  rawOps.push(...middle);
+  for (const op of middle) rawOps.push(op); // spread as arguments, a huge file overflows the stack
   for (let i = oldLines.length - suffix; i < oldLines.length; i++) rawOps.push({ kind: " ", text: oldLines[i]! });
 
   let oldLine = 0;

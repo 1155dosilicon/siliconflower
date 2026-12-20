@@ -1,7 +1,7 @@
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { tempSiblingPath } from "../fs-util.js";
+import { tempSiblingPath, withLockFile } from "../fs-util.js";
 import type { ChatMessage, TodoItem } from "../types.js";
 import type { SnapshotInfo } from "./snapshot.js";
 
@@ -10,9 +10,6 @@ export const VALID_ID = /^[a-z0-9-]{1,64}$/;
 const HEADER_MAX_BYTES = 16 * 1024;
 const RENAME_ATTEMPTS = 5;
 const TITLE_MAX_CHARS = 80;
-/** A save takes milliseconds: a lock older than this was left by a process that died. */
-const LOCK_STALE_MS = 5000;
-const LOCK_RETRY_MS = 15;
 
 export interface ConversationSummary {
   id: string;
@@ -214,23 +211,7 @@ export class ConversationStore {
    * at the same moment both find the file unchanged, and the last one erases the other's turn.
    */
   private async locked<T>(target: string, task: () => Promise<T>): Promise<T> {
-    const lock = `${target}.lock`;
-    for (;;) {
-      try {
-        await (await open(lock, "wx")).close();
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      const held = await stat(lock).catch(() => undefined);
-      if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await rm(lock, { force: true });
-      else await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
-    }
-    try {
-      return await task();
-    } finally {
-      await rm(lock, { force: true }).catch(() => {});
-    }
+    return withLockFile(`${target}.lock`, task);
   }
 
   /** Revision of the saved file (`rev`, or `updatedAt` in older files); undefined when there is none. */

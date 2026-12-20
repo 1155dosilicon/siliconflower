@@ -833,6 +833,18 @@ export class AgentSession {
       this.queueSteering(text);
       return;
     }
+    this.deliverWakeup(text);
+  }
+
+  /** Tasks that ended after the model's last step: no step is left to take them from the queue. */
+  private releaseWakeups(): void {
+    if (this.closed) return;
+    const late = this.steering.filter((text) => text.startsWith(WAKEUP_PREFIX));
+    this.steering = this.steering.filter((text) => !text.startsWith(WAKEUP_PREFIX));
+    for (const text of late) this.deliverWakeup(text);
+  }
+
+  private deliverWakeup(text: string): void {
     if (this.wakeupListeners.size) {
       for (const listener of [...this.wakeupListeners]) listener(text);
       return;
@@ -1338,10 +1350,20 @@ export class AgentSession {
     // Line breaks and tabs are content (the CLI prompt has a multi-line input).
     const cleanText = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").trim();
     if ((!cleanText && !uploads.length) || this.state.streaming || this.sending || this.closed) return;
+    await this.startTurn(cleanText, uploads);
+  }
+
+  private startTurn(text: string, uploads: SessionUpload[], media?: MediaAttachment[]): Promise<void> {
     this.sending = true; // the turn only counts as streaming after the attachments are stored
-    const turn = this.runTurn(cleanText, uploads).finally(() => { this.sending = false; });
+    const running = this.runTurn(text, uploads, media);
+    const signal = this.abort?.signal; // runTurn sets it before its first await
+    const turn = running.finally(() => {
+      this.sending = false;
+      // After a cancel they wait for the next message: the user asked it to stop.
+      if (!signal?.aborted) this.releaseWakeups();
+    });
     this.turn = turn;
-    await turn;
+    return turn;
   }
 
   /**
@@ -1368,10 +1390,7 @@ export class AgentSession {
     this.activities = this.activities.filter((a) => a.afterMessage <= shownIndex);
     this.patch({ messages: this.state.messages.slice(0, shownIndex), error: null });
 
-    this.sending = true;
-    const turn = this.runTurn(cleanText, [], media).finally(() => { this.sending = false; });
-    this.turn = turn;
-    return turn;
+    return this.startTurn(cleanText, [], media);
   }
 
   /**
@@ -1382,6 +1401,11 @@ export class AgentSession {
   async undoLastTurn(): Promise<{ ok: boolean; detail: string; restored?: string[]; deleted?: string[] }> {
     if (this.state.streaming || this.sending || this.closed) {
       return { ok: false, detail: "Há um turno em andamento; espere terminar ou cancele." };
+    }
+    // It would lose what it is writing, and go on over files that went back in time.
+    const busy = this.runningTasks().filter((task) => task.type === "subagent");
+    if (busy.length) {
+      return { ok: false, detail: `Há subagente em background trabalhando: ${busy.map((task) => task.id).join(", ")}. Espere terminar ou encerre com /tasks stop <id>; nada foi alterado.` };
     }
     const entry = this.turnSnapshots.pop();
     if (!entry) return { ok: false, detail: "Nenhum turno para desfazer nesta sessão." };
