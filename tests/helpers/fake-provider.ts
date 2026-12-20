@@ -30,6 +30,11 @@ export type FakeScript =
       text?: string;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     }
+  | {
+      /** Raw stream deltas, sent in this order; the response then stays open until the client leaves. */
+      kind: "stall";
+      deltas: Record<string, unknown>[];
+    }
   | { kind: "error"; status: number; message: string };
 
 export interface FakeProviderRequest {
@@ -37,6 +42,13 @@ export interface FakeProviderRequest {
   stream: boolean;
   messages: unknown[];
   json: Record<string, unknown>;
+  /** The client hung up before the response ended. */
+  disconnected: boolean;
+}
+
+export interface FakeProviderOptions {
+  /** Picks the script by the request, before the queue: for requests with no fixed order. */
+  route?: (request: FakeProviderRequest) => FakeScript | undefined;
 }
 
 export interface FakeProvider {
@@ -77,6 +89,14 @@ async function respond(
     return;
   }
   const model = String(body.model ?? "fake-model");
+  if (script.kind === "stall") {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+    for (const delta of script.deltas) {
+      const payload = { id: `chatcmpl_fake_${nextId()}`, object: "chat.completion.chunk", created: 0, model, choices: [{ index: 0, delta, finish_reason: null }] };
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+    return;
+  }
   const usageIn = script.usage ?? {};
   const promptTokens = usageIn.prompt_tokens ?? 12;
   const completionTokens = usageIn.completion_tokens ?? 8;
@@ -166,7 +186,7 @@ async function respond(
   }
 }
 
-export async function startFakeProvider(scripts: FakeScript[] = []): Promise<FakeProvider> {
+export async function startFakeProvider(scripts: FakeScript[] = [], options: FakeProviderOptions = {}): Promise<FakeProvider> {
   const queue = [...scripts];
   const requests: FakeProviderRequest[] = [];
   let counter = 0;
@@ -186,13 +206,18 @@ export async function startFakeProvider(scripts: FakeScript[] = []): Promise<Fak
       } catch {
         /* keep the empty body */
       }
-      requests.push({
+      const request: FakeProviderRequest = {
         model: typeof body.model === "string" ? body.model : "",
         stream: Boolean(body.stream),
         messages: Array.isArray(body.messages) ? body.messages : [],
         json: body,
+        disconnected: false,
+      };
+      requests.push(request);
+      res.on("close", () => {
+        request.disconnected = !res.writableEnded;
       });
-      const script = queue.length ? queue.shift()! : ({ kind: "text", text: "ok" } satisfies FakeScript);
+      const script = options.route?.(request) ?? (queue.length ? queue.shift()! : ({ kind: "text", text: "ok" } satisfies FakeScript));
       void respond(req, res, body, script, () => ++counter).catch(() => {
         if (!res.writableEnded) res.end();
       });
