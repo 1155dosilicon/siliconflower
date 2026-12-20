@@ -28,7 +28,8 @@ import { BLIND_ADVICE, loadMedia, mediaKindsFor } from "./services/media.js";
 import { enterWorktree, exitWorktree, listWorktrees } from "./services/worktree.js";
 import { runHook, resolveHooks, ignoredRepoHooksFile, workspaceHooksFile, hookBlockReason } from "./core/hooks.js";
 import { missingPathHint } from "./services/path-hint.js";
-import { processToolOutput } from "./context.js";
+import { knownSecrets, redactKnownSecrets } from "./config.js";
+import { MAX_TOOL_OUTPUT_CHARS, processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
 import { getShellLabel } from "./platform.js";
 import { resolveMcpToolName, toolNotFoundMessage, type McpManager } from "./mcp.js";
@@ -41,6 +42,15 @@ const CANCELLABLE_BUILTINS = new Set(["execute_command", "web_fetch", "web_searc
 // Subagents run their own multi-step LLM loop (each request already has its own connect
 // timeout), so a fixed tool timeout would kill any task longer than a minute. They are
 // still cancelled through the parent abort signal (the interface's cancel).
+
+/**
+ * processToolOutput for a tool that cuts its own output. llm.ts takes the known keys out of every
+ * result, but by then a cut may have split one in half, and the saved file would hold it whole.
+ */
+async function boundOutput(output: string, ctx: ToolContext | undefined, maxChars = MAX_TOOL_OUTPUT_CHARS): Promise<string> {
+  if (output.length <= maxChars) return output;
+  return processToolOutput(redactKnownSecrets(output, await knownSecrets(ctx?.config ?? ({} as AppConfig))), maxChars);
+}
 
 /** Time to type the password; once accepted, PKEXEC_RUN_TIMEOUT_MS applies. */
 const PKEXEC_TIMEOUT_MS = 120_000;
@@ -271,7 +281,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           await fileStatesOf(ctx).record(path, state);
           return text;
         });
-        return { result: await processToolOutput(formatted), isError: false };
+        return { result: await boundOutput(formatted, ctx), isError: false };
       } catch (e) {
         return { result: `Erro ao ler ${path}: ${String(e)}`, isError: true };
       }
@@ -366,7 +376,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         const note = matches.length >= GREP_MAX_MATCHES
           ? `\n... (busca interrompida em ${GREP_MAX_MATCHES} ocorrências, pode haver mais; refine o padrão, o diretório ou o include)`
           : "";
-        const processed = await processToolOutput(output + note);
+        const processed = await boundOutput(output + note, ctx);
         return { result: processed, isError: false };
       } catch (e) {
         return { result: `Erro na busca por conteúdo: ${String(e)}`, isError: true };
@@ -1156,7 +1166,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const maxChars = a.maxChars ? Number(a.maxChars) : 15000;
       const timeoutMs = a.timeoutMs ? Number(a.timeoutMs) : 15000;
       const res = await webFetch(url, { maxChars, timeoutMs, signal: ctx?.signal });
-      const processed = await processToolOutput(res.content);
+      const processed = await boundOutput(res.content, ctx);
       return { result: processed, isError: res.isError };
     },
   },
@@ -1239,7 +1249,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         if (missing) return { result: `artifact read exige: ${missing}`, isError: true };
         const res = await readArtifact(String(a.id), cwd);
         if (!res) return { result: `Artefato '${a.id}' não encontrado.`, isError: true };
-        return { result: await processToolOutput(res.content), isError: false };
+        return { result: await boundOutput(res.content, ctx), isError: false };
       }
       if (a.action === "list") {
         const list = await listArtifacts(cwd);
@@ -1477,14 +1487,14 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         if (outStr) output += `\n${outStr}`;
         if (errStr) output += `\n--- STDERR ---\n${errStr}`;
         if (!outStr && !errStr) output += "\n(comando executado com sucesso sem saída de texto)";
-        return { result: await processToolOutput(output), isError: false };
+        return { result: await boundOutput(output, ctx), isError: false };
       }
       let errMsg = `Erro ao executar comando (${failure})`;
       if (outStr) errMsg += `\n--- STDOUT ---\n${outStr}`;
       if (errStr) errMsg += `\n--- STDERR ---\n${errStr}`;
       const note = pkexecStoppedNote(cmd, res) ?? pkexecFailureNote(cmd, res.exitCode);
       if (note) errMsg += `\n${note}`;
-      return { result: await processToolOutput(errMsg), isError: true };
+      return { result: await boundOutput(errMsg, ctx), isError: true };
     },
   },
 ];
@@ -1577,7 +1587,7 @@ export async function runBuiltin(
         // The edit itself worked, so isError stays false; the model reads what the check found.
         if (hook.error || hook.output) {
           const title = hook.error ? `Hook onEdit falhou (${hook.error})` : "Hook onEdit";
-          const output = hook.output ? await processToolOutput(hook.output, MAX_HOOK_OUTPUT_CHARS) : "";
+          const output = hook.output ? await boundOutput(hook.output, ctx, MAX_HOOK_OUTPUT_CHARS) : "";
           res = { ...res, result: `${res.result}\n\n--- ${title} ---\n${output}`.trimEnd() };
         }
       }

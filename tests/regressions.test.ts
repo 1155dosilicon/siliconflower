@@ -1931,6 +1931,39 @@ describe("known secrets in tool results", () => {
     expect(bodies[1]).not.toContain(KEY);
   });
 
+  test("saída gigante: a chave sai antes do corte, sem pedaço para o modelo nem cópia em disco", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "sf-chave-"));
+    const apiKey = `sk-SEGREDO-${"z".repeat(30)}`;
+    writeFileSync(join(cwd, "chave"), apiKey);
+    const context = { cwd, config: { apiKey, hooks: { onEdit: "cat saida" } } as unknown as AppConfig };
+    const savedOf = (result: string) => readFileSync(/salva em: (.+?)\]/.exec(result)![1]!, "utf8");
+    try {
+      // The key slides over the place where the beginning of the output is cut.
+      for (let pad = 20_700; pad <= 20_800; pad += 10) {
+        const command = `head -c ${pad} /dev/zero | tr '\\0' a; cat chave; head -c 60000 /dev/zero | tr '\\0' b`;
+        for (const end of ["", "; exit 1"]) {
+          const { result } = await runBuiltin("execute_command", { command: command + end }, context);
+          expect(result).toContain("SAÍDA GRANDE TRUNCADA");
+          expect(result).not.toContain("sk-S");
+          expect(result).not.toContain("zz");
+          expect(savedOf(result)).toContain("***");
+          expect(savedOf(result)).not.toContain("sk-S");
+        }
+      }
+      // The other tools that cut their own output: the search and the onEdit hook.
+      writeFileSync(join(cwd, "saida"), `${apiKey} linha ${"-".repeat(200)}\n`.repeat(400));
+      const found = (await runBuiltin("grep_content", { path: cwd, pattern: "linha" }, context)).result;
+      const edited = (await runBuiltin("write_file", { path: join(cwd, "novo.txt"), content: "x" }, context)).result;
+      for (const result of [found, edited]) {
+        expect(result).toContain("SAÍDA GRANDE TRUNCADA");
+        expect(result).not.toContain("SEGREDO");
+        expect(savedOf(result)).not.toContain("SEGREDO");
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("knownSecrets takes the MCP keys and headers, and skips short values and plain env entries", async () => {
     const secrets = await knownSecrets({
       baseURL: "http://x/v1",

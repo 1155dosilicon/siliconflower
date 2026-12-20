@@ -45,6 +45,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Servidor MCP por HTTP que reiniciou é reconectado na chamada seguinte**; antes toda chamada falhava até `/mcp reconnect` (`src/mcp.ts`).
 - **`siliconflower mcp` tenta de novo, a cada `ask`, os servidores MCP que tinham falhado**; antes a primeira falha valia até reiniciar (`src/workspace-runtime.ts`).
 - **`siliconflower mcp` termina logo e limpa tudo quando o cliente sai**, mesmo com um servidor MCP travado ou com o stdout fechado (`src/mcp-server.ts`).
+- **Saída grande com a chave de API não vaza mais um pedaço dela nem a grava em disco**: a chave sai antes do corte; antes ficava inteira no arquivo de `~/.siliconflower/outputs/`, e o corte podia deixar parte dela passar para o modelo (`src/tools.ts`).
 
 ## [0.25.3] - 2026-12-19
 
