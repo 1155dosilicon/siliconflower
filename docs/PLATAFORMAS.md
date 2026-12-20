@@ -23,7 +23,7 @@ Opcionais, cada um para uma coisa:
 | `pkexec` | comandos de administrador | o agente não os executa |
 | `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright`, `gopls` | erros novos depois de cada edição | a edição funciona, sem o aviso |
 
-Para compilar: Bun >= 1.3 e Rust >= 1.88.
+Para compilar: Bun e Rust.
 
 ## Convenções de sistema
 

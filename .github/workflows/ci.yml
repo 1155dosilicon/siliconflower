@@ -25,7 +25,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5 # 1.5.0 makes the binary 50 MB larger
+          bun-version: latest
 
       # Code changes need a CHANGELOG line; also warns when no doc was touched.
       - name: Check CHANGELOG
@@ -40,7 +40,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5 # 1.5.0 makes the binary 50 MB larger
+          bun-version: latest
 
       - name: Install
         run: bun install --frozen-lockfile

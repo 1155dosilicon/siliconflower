@@ -20,7 +20,7 @@ SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts  # o 
 bun start       # roda sem compilar, com a tela anterior
 ```
 
-Requisitos: Linux em x86_64 (sem Windows, macOS nem ARM), Bun >= 1.3 (recomendado) ou Node >= 20 com `tsx`; Rust >= 1.88 para a tela (`tela/`) e para o `bun run build`; `tmux` para os testes dela (sem ele, são pulados). Requisitos e convenções de sistema em [docs/PLATAFORMAS.md](docs/PLATAFORMAS.md). O CI roda typecheck, testes e build em `ubuntu-latest`.
+Requisitos: Linux em x86_64 (sem Windows, macOS nem ARM), Bun (recomendado) ou Node com `tsx`; Rust para a tela (`tela/`) e para o `bun run build`; `tmux` para os testes dela (sem ele, são pulados). Requisitos e convenções de sistema em [docs/PLATAFORMAS.md](docs/PLATAFORMAS.md). O CI roda typecheck, testes e build em `ubuntu-24.04`.
 
 O mapa do código, os comandos e as regras que já evitaram bugs estão em [AGENTS.md](AGENTS.md). A arquitetura detalhada está em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
