@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.25.4] - 2026-12-20
+
 ### Corrigido
 - **`/undo` não apaga mais arquivos que já existiam** quando o turno tirou uma regra do `.gitignore`: um `.env` que era ignorado parecia criado pelo turno e era removido (`src/services/snapshot.ts`).
 - **`/undo` devolve o arquivo como estava no disco**, com os filtros do Git (fim de linha, LFS); antes gravava o conteúdo interno do Git, e CRLF virava LF (`src/services/snapshot.ts`).
