@@ -7,7 +7,8 @@ const KILL_POLL_MS = 50;
 /** After the kill, how long to wait for the output pipes to close by themselves. */
 const PIPE_GRACE_MS = 300;
 
-function processGroupAlive(pid: number): boolean {
+/** Whether any process of the group led by `pid` still exists. */
+export function processGroupAlive(pid: number): boolean {
   try {
     process.kill(-pid, 0);
     return true;

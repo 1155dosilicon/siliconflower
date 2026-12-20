@@ -32,6 +32,19 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **Cancelar enquanto o subagente é preparado impede que ele comece**; antes ele seguia em background (`src/services/subagent.ts`).
 - **Tarefa em background que termina no fim do turno acorda o agente**; antes o aviso ficava parado até a próxima mensagem (`src/session.ts`).
 - **Subagente não espera mais pela própria tarefa** com `wait`, o que o travava até o tempo limite (`src/tools.ts`).
+- **`run --json` não corta mais a resposta em 64 KB** quando quem lê o stdout é lento: o JSON saía pela metade, com código 0 (`src/index.tsx`).
+- **`run --json` responde em JSON também a uma opção desconhecida e a Ctrl+C durante a conexão MCP**, e sem configuração dá erro em vez de abrir o assistente no stdout (`src/index.tsx`).
+- **`run` que falha antes do turno sai na hora**; antes esperava 5 s (`src/index.tsx`).
+- **Servidor MCP que conecta e não responde às listas não trava mais o início por até 4 min**: as listas têm um prazo único de 20 s, e o motivo aparece em `/mcp` (`src/mcp.ts`).
+- **`/mcp on`, `/mcp off` e fechar durante uma reconexão não deixam mais processos MCP vivos**; `/mcp on` num servidor já ligado não abre outro (`src/mcp.ts`).
+- **Encerrar um servidor MCP encerra também o que ele iniciou**: com `sh -c` ou `npx`, o servidor de verdade podia ficar órfão (`src/mcp-stdio.ts`).
+- **Servidor MCP que morre no meio da chamada é percebido na hora**, mesmo que um processo dele continue com o stdout aberto (`src/mcp-stdio.ts`).
+- **Ferramenta ativada por `mcp_activate_tool` não some mais** quando o servidor volta sem conseguir listar as ferramentas, e as ferramentas continuam conhecidas durante a reconexão (`src/mcp.ts`).
+- **`/mcp` e `mcp_activate_tool` avisam quando o servidor está sem conexão**; antes ele aparecia como pronto (`src/mcp.ts`, `src/tools.ts`).
+- **Cancelar uma chamada MCP não espera mais a reconexão do servidor** (`src/mcp.ts`).
+- **Servidor MCP por HTTP que reiniciou é reconectado na chamada seguinte**; antes toda chamada falhava até `/mcp reconnect` (`src/mcp.ts`).
+- **`siliconflower mcp` tenta de novo, a cada `ask`, os servidores MCP que tinham falhado**; antes a primeira falha valia até reiniciar (`src/workspace-runtime.ts`).
+- **`siliconflower mcp` termina logo e limpa tudo quando o cliente sai**, mesmo com um servidor MCP travado ou com o stdout fechado (`src/mcp-server.ts`).
 
 ## [0.25.3] - 2026-12-19
 

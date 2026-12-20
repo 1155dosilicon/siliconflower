@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { ConversationStore, VALID_ID } from "./services/conversations.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
+import { untilAborted } from "./abort.js";
 import { killProcessTree } from "./shell.js";
 import { log } from "./logger.js";
 import { APP_VERSION } from "./version.js";
@@ -457,7 +458,8 @@ async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<As
         }
       }
       if (!failure && !deps.signal?.aborted) {
-        await session.start();
+        // An MCP server still connecting must not hold a cancelled ask (or the shutdown).
+        await untilAborted(session.start(), deps.signal);
         if (deps.signal?.aborted) {
           return { result: null, cancelled: true };
         }
@@ -597,6 +599,12 @@ export async function startMcpServer(options: McpServerOptions = {}): Promise<vo
   await server.connect(new StdioServerTransport());
   await log("info", `=== siliconflower iniciado como servidor MCP (cwd=${options.cwd ?? process.cwd()}) ===`);
   process.stdin.once("end", () => void server.close());
+  // The client closed the pipe: without a listener the error would end this process on the
+  // spot, leaving the MCP servers and commands of the running asks behind.
+  process.stdout.on("error", (e) => {
+    void log("warn", `MCP server: stdout fechado pelo cliente: ${e.message}`);
+    void server.close();
+  });
   // Each run is in its own process group: a signal to the server does not reach it.
   const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
   for (const signal of signals) process.once(signal, () => void server.close());

@@ -635,6 +635,7 @@ export class AgentSession {
       await log("error", `MCP do projeto indisponivel: ${String(e)}`);
     }
     this.effectiveMcpServers = servers;
+    if (this.closed) return;
     try {
       const res = await this.runtime.ensureMcp(servers);
       this.mcpReady = true;

@@ -71,13 +71,13 @@ export interface RunResult {
  * bad `--max-steps`, missing attachment, ...). Same shape as `RunResult`, with `ok: false` and
  * `error`, so scripts and the MCP server can read the failure as they read a turn result.
  */
-export function formatRunErrorJson(error: unknown): string {
+export function formatRunErrorJson(error: unknown, { cancelled = false }: { cancelled?: boolean } = {}): string {
   const message = error instanceof Error ? error.message : String(error);
   const result: RunResult = {
     ok: false,
-    cancelled: false,
+    cancelled,
     text: "",
-    error: message,
+    error: cancelled ? null : message,
     conversationId: null,
     tools: [],
     tokens: 0,

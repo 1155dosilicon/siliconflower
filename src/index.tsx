@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { Command, Option } from "commander";
+import { Command, CommanderError, Option } from "commander";
 import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow } from "./config.js";
 import { ensureConfig, runSetup } from "./wizard.js";
 import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
@@ -8,6 +8,7 @@ import { MODES } from "./modes.js";
 import { skillsDir, loadSkills, syncSkills } from "./skills.js";
 import { logFile, tailLogs, clearLogs } from "./logger.js";
 import { log } from "./logger.js";
+import { settleWithin, untilAborted } from "./abort.js";
 import { getWorkspaceDataDir, getWorkspaceId } from "./fs-util.js";
 import { findProject, markerIn, resolveWorkspaceRoot, DEFAULT_MARKER, PROJECT_TEMPLATE } from "./project.js";
 import { writeFile } from "node:fs/promises";
@@ -18,6 +19,8 @@ import type { BridgeRestore } from "./bridge.js";
 import type { ProjectMcpProposal } from "./mcp-project.js";
 
 const program = new Command();
+// Thrown instead of exiting (subcommands inherit it), so `run --json` can report a bad option too.
+program.exitOverride();
 
 program
   .name("siliconflower")
@@ -84,6 +87,8 @@ program
   .action(async (words: string[], _opts, cmd: Command) => {
     const opts = cmd.optsWithGlobals();
     const { buildPrompt, formatRunErrorJson, readStdin, readUploads, runTurn } = await import("./run.js");
+    // Ctrl+C before the turn exists (MCP servers connecting): there is no turn to cancel yet.
+    const interrupt = new AbortController();
     try {
       if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
       const limits = {
@@ -106,7 +111,8 @@ program
 
       // Someone can answer only when stdin is still a terminal (not used up by a pipe).
       const interactive = stdinIsTTY && piped === undefined && Boolean(process.stderr.isTTY);
-      const resolved = await resolveRun(opts, { interactive });
+      // The setup wizard draws on stdout, which here carries only the answer.
+      const resolved = await resolveRun(opts, { interactive: interactive && !opts.json && Boolean(process.stdout.isTTY) });
       if (limits.askAfterSteps !== undefined) resolved.config.askAfterSteps = askAfterSteps(limits.askAfterSteps);
       if (limits.askAfterTokens !== undefined) resolved.config.askAfterTokens = askAfterTokens(limits.askAfterTokens);
       if (limits.askAfterMinutes !== undefined) resolved.config.askAfterMinutes = askAfterMinutes(limits.askAfterMinutes);
@@ -124,9 +130,17 @@ program
 
       let exitCode = 1;
       let interrupted = false;
+      let starting = true;
       const onSigint = () => {
-        if (interrupted || !session.cancel()) process.exit(130);
+        if (interrupted) process.exit(130);
         interrupted = true;
+        if (starting) interrupt.abort(new Error("cancelado"));
+        else if (!session.cancel()) process.exit(130);
+      };
+      // Resolved when the last thing written to stdout left this process.
+      let flushed: Promise<void> = Promise.resolve();
+      const out = (text: string) => {
+        flushed = new Promise<void>((done) => process.stdout.write(text, () => done()));
       };
       process.on("SIGINT", onSigint);
       // Killed from outside (the MCP server cancelling a call, a closed terminal). Background
@@ -135,46 +149,51 @@ program
       const terminationSignals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
       const onTerminate = () => {
         session.cancel();
-        void Promise.race([
-          Promise.allSettled([session.killAllBackgroundTasks(), session.close()]),
-          new Promise((done) => setTimeout(done, TERMINATE_TIMEOUT_MS)),
-        ]).then(() => process.exit(143));
+        void settleWithin(Promise.allSettled([session.killAllBackgroundTasks(), session.close()]), TERMINATE_TIMEOUT_MS)
+          .then(() => process.exit(143));
       };
       for (const signal of terminationSignals) process.once(signal, onTerminate);
       try {
-        if (opts.resume) {
-          await session.loadConversations();
-          if (!(await session.resumeConversation(String(opts.resume)))) {
-            throw new Error(`não achei a conversa ${opts.resume} neste projeto.`);
+        const prepare = async () => {
+          if (opts.resume) {
+            await session.loadConversations();
+            if (!(await session.resumeConversation(String(opts.resume)))) {
+              throw new Error(`não achei a conversa ${opts.resume} neste projeto.`);
+            }
+          } else {
+            await session.loadConversations({ resumeLatest: Boolean(opts.continue) });
           }
-        } else {
-          await session.loadConversations({ resumeLatest: Boolean(opts.continue) });
-        }
-        await session.start();
+          await session.start();
+        };
+        await untilAborted(prepare(), interrupt.signal);
+        starting = false;
         const startError = session.getState().error;
         if (startError && !opts.quiet) err(`Aviso: ${startError}\n`);
         const result = await runTurn(
           session,
           { prompt, uploads, stream: Boolean(process.stdout.isTTY), json: Boolean(opts.json), quiet: Boolean(opts.quiet) },
-          { out: (text) => void process.stdout.write(text), err, ask: interactive ? askAtTerminal : undefined }
+          { out, err, ask: interactive ? askAtTerminal : undefined }
         );
         exitCode = result.ok ? 0 : result.cancelled ? 130 : 1;
       } finally {
         process.off("SIGINT", onSigint);
         for (const signal of terminationSignals) process.off(signal, onTerminate);
-        await Promise.race([
-          Promise.allSettled([session.close(), session.killAllBackgroundTasks()]),
-          new Promise((done) => setTimeout(done, 5_000)),
-        ]);
+        await settleWithin(Promise.allSettled([session.close(), session.killAllBackgroundTasks()]), 5_000);
       }
       // Flushed before process.exit, which is needed: an MCP handle could keep the process running.
-      await new Promise<void>((done) => process.stdout.write("", () => done()));
+      // The callback of the write itself: in Bun, the one of an empty write comes before the rest
+      // is out, and a slow reader got the JSON cut at 64 KB.
+      await flushed;
       process.exit(exitCode);
     } catch (error) {
       // `run --json` promises one JSON line with `error` for scripts; preflight failures
       // (missing/invalid config, bad --max-steps, missing attachment) happen before the turn.
       if (opts.json) {
-        await new Promise<void>((done) => process.stdout.write(formatRunErrorJson(error), () => done()));
+        await new Promise<void>((done) => process.stdout.write(formatRunErrorJson(error, { cancelled: interrupt.signal.aborted }), () => done()));
+      }
+      if (interrupt.signal.aborted) {
+        if (!opts.json) process.stderr.write("[cancelado]\n");
+        process.exit(130);
       }
       throw error;
     }
@@ -518,8 +537,21 @@ function normalizeMode(v: string | undefined): Mode | undefined {
 }
 
 program.parseAsync(process.argv).catch(async (err) => {
+  if (err instanceof CommanderError) {
+    // commander already printed the help, the version or the error.
+    const args = process.argv.slice(2);
+    const run = args.indexOf("run");
+    if (err.exitCode !== 0 && run !== -1 && args.indexOf("--json") > run) {
+      const { formatRunErrorJson } = await import("./run.js");
+      const line = formatRunErrorJson(new Error(err.message.replace(/^error: /, "")));
+      await new Promise<void>((done) => process.stdout.write(line, () => done()));
+    }
+    process.exitCode = err.exitCode;
+    return;
+  }
   const msg = err instanceof Error ? err.message : String(err);
   await log("error", `Erro fatal na CLI: ${msg}`);
-  console.error(`Erro: ${msg}`);
-  process.exitCode = 1;
+  // Not left to the event loop: an MCP handle could keep a failed command running.
+  await new Promise<void>((done) => process.stderr.write(`Erro: ${msg}\n`, () => done()));
+  process.exit(1);
 });

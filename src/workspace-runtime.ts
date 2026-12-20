@@ -1,7 +1,11 @@
 import { resolve } from "node:path";
+import { settleWithin } from "./abort.js";
 import { McpManager, type McpConnectFailure } from "./mcp.js";
 import { LspManager } from "./services/lsp.js";
 import type { McpServerConfig } from "./types.js";
+
+/** How long a session waits for a server that had failed; past it, the attempt goes on behind. */
+const RETRY_WAIT_MS = 3_000;
 
 export interface EnsureMcpResult {
   /** True when this call connected the servers; false when warm connections were reused. */
@@ -31,6 +35,7 @@ export class WorkspaceRuntime {
   readonly lsp: LspManager;
   private serversKey: string | undefined;
   private started = false;
+  private closed = false;
   /** Serializes ensureMcp calls: two sessions starting together must not connect twice. */
   private queue: Promise<void> = Promise.resolve();
 
@@ -44,6 +49,7 @@ export class WorkspaceRuntime {
    * Connects the MCP servers once. Later calls with the same servers (even from another
    * session on the same workspace) reuse the warm connections instead of spawning them again;
    * a different server set reconnects (McpManager.connectAll closes the old servers first).
+   * Servers that had failed are tried again: the process may live for days after the failure.
    */
   ensureMcp(servers: Record<string, McpServerConfig>): Promise<EnsureMcpResult> {
     const run = this.queue.then(() => this.ensureMcpNow(servers));
@@ -52,8 +58,10 @@ export class WorkspaceRuntime {
   }
 
   private async ensureMcpNow(servers: Record<string, McpServerConfig>): Promise<EnsureMcpResult> {
+    if (this.closed) return { connected: false, tools: 0, failures: [] };
     const key = configKey(servers);
     if (this.started && this.serversKey === key) {
+      if (this.mcp.connectFailures().length) await settleWithin(this.mcp.retryFailed(), RETRY_WAIT_MS);
       return { connected: false, tools: this.mcp.allTools().length, failures: this.mcp.connectFailures() };
     }
     const tools = await this.mcp.connectAll(servers);
@@ -63,6 +71,7 @@ export class WorkspaceRuntime {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.started = false;
     this.serversKey = undefined;
     await Promise.allSettled([this.mcp.close(), this.lsp.close()]);

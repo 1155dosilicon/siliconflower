@@ -44,11 +44,12 @@ Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito ass
 - `src/tools.ts`: ferramentas nativas (schema + `run`). `read_skill` fica em `skills.ts`.
 - `src/shell.ts`: toda execução de shell (`$SHELL -c`, `detached: true` em grupo de processos próprio para `killProcessTree`). `platform.ts`: detecção de Linux e shell padrão. `project.ts`: detecção de projeto (`SILICONFLOWER.md`/`AGENTS.md`).
 - `src/services/`: memória, mídia, subagentes, tarefas em background, conversas salvas, web, artefatos, worktrees, repomap, smart-edit, `elicitation.ts`/`sampling.ts` (capabilities do cliente MCP).
-- `src/core/hooks.ts`: hooks (nove eventos: `preTool`/`onCommand`/`onPromptSubmit` bloqueiam; `postTool`/`onEdit`/`onCompact`/`onTurnEnd`/`onSessionStart`/`onSessionEnd` observam). `mcp.ts`: cliente MCP (`roots`, `elicitation`, `sampling` desligável por servidor com `"sampling": false`, `completion`, `logging`). `mcp-server.ts`: servidor MCP (`siliconflower mcp`, `ask` em processo com MCP quente). `workspace-runtime.ts`: runtime quente por workspace (`McpManager` reutilizado entre sessões).
+- `src/core/hooks.ts`: hooks (nove eventos: `preTool`/`onCommand`/`onPromptSubmit` bloqueiam; `postTool`/`onEdit`/`onCompact`/`onTurnEnd`/`onSessionStart`/`onSessionEnd` observam). `mcp.ts`: cliente MCP (transporte stdio em `mcp-stdio.ts`; `roots`, `elicitation`, `sampling` desligável por servidor com `"sampling": false`, `completion`, `logging`). `mcp-server.ts`: servidor MCP (`siliconflower mcp`, `ask` em processo com MCP quente). `workspace-runtime.ts`: runtime quente por workspace (`McpManager` reutilizado entre sessões).
 
 ## Regras (cada uma já causou bug)
 
 - **Shell só via `src/shell.ts`** (`runShell`/`startShell`). Matar só o processo pai deixa filhos órfãos: `startShell` roda em grupo de processos próprio (`detached: true`) e `killProcessTree` envia `SIGTERM` e depois `SIGKILL` para `-pid`.
+- **Saída antes de `process.exit`**: espere o callback da própria escrita. No Bun, o de um `write("")` vem antes de o resto sair, e o texto é cortado em 64 KB.
 - **Nada de `process.stdout`/`stderr.write` na sessão, nas ferramentas e no cliente MCP**: no servidor `siliconflower mcp`, o stdout é o protocolo JSON-RPC, e lixo nele quebra o cliente. Use `log()` de `logger.ts`, que nunca lança exceção.
 - **Ferramenta nova**:
   - schema e `run` em `tools.ts`;

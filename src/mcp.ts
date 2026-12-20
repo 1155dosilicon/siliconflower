@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   CompleteRequestSchema,
@@ -30,6 +30,8 @@ import { pathToFileURL } from "node:url";
 import type { McpOAuthConfig, McpServerConfig, McpTool, McpToolAnnotations, MediaAttachment, ToolResult } from "./types.js";
 import { APP_VERSION } from "./version.js";
 import { log, redactSecrets } from "./logger.js";
+import { untilAborted } from "./abort.js";
+import { StdioTransport } from "./mcp-stdio.js";
 import { withoutSecrets } from "./shell.js";
 import { MAX_MEDIA_BYTES } from "./services/media.js";
 import { completeFromCache } from "./services/completion.js";
@@ -89,6 +91,10 @@ interface ConnectedServer {
 }
 
 const MCP_CONNECT_TIMEOUT_MS = 20_000;
+/** For all the lists read after the handshake together (tools, resources, prompts). */
+const MCP_LIST_TIMEOUT_MS = 20_000;
+/** What status() says of a server that died and was not called again yet. */
+const CLOSED_ERROR = "conexão encerrada; será refeita na próxima chamada";
 /** Default 5 min: covers slow Cargo/CMake builds (e.g. anvil-unix 180 s defaults) with headroom. */
 export const DEFAULT_MCP_CALL_TIMEOUT_MS = 300_000;
 const MIN_MCP_CALL_TIMEOUT_MS = 5_000;
@@ -216,6 +222,11 @@ export function mcpLogLevel(level: string | undefined): "info" | "warn" | "error
   }
 }
 
+/** The HTTP server no longer knows this session (it was restarted): only a new handshake helps. */
+function isLostSession(e: unknown): boolean {
+  return e instanceof StreamableHTTPError && (e.code === 404 || (e.code === 400 && /session/i.test(e.message)));
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, serverName: string): Promise<T> {
   return new Promise<T>((resolvePromise, reject) => {
     const timer = setTimeout(() => {
@@ -251,22 +262,23 @@ function extractAnnotations(raw: unknown): McpToolAnnotations | undefined {
 }
 
 function attachStderrCapture(name: string, transport: Transport, bucket: string[]): void {
-  if (!(transport instanceof StdioClientTransport)) return;
-  const stream = transport.stderr;
-  if (!stream) return;
+  if (!(transport instanceof StdioTransport)) return;
+  const keep = (rawLine: string) => {
+    const clean = redactSecrets(rawLine.trim()).slice(0, MAX_STDERR_LINE_CHARS);
+    if (!clean) return;
+    bucket.push(clean);
+    if (bucket.length > MAX_STDERR_LINES) bucket.shift();
+    void log("info", `[MCP:${name} stderr] ${clean}`);
+  };
   let pending = "";
-  stream.on("data", (chunk: Buffer | string) => {
-    pending += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+  transport.stderr.on("data", (chunk: Buffer) => {
+    pending += chunk.toString("utf8");
     const lines = pending.split(/\r?\n/);
     pending = lines.pop() ?? "";
-    for (const rawLine of lines) {
-      const clean = redactSecrets(rawLine.trim()).slice(0, MAX_STDERR_LINE_CHARS);
-      if (!clean) continue;
-      bucket.push(clean);
-      if (bucket.length > MAX_STDERR_LINES) bucket.shift();
-      void log("info", `[MCP:${name} stderr] ${clean}`);
-    }
+    for (const line of lines) keep(line);
   });
+  // The reason of a crash often comes without a final line break.
+  transport.stderr.on("end", () => keep(pending));
 }
 
 function mapSdkTool(serverName: string, t: { name: string; description?: string; inputSchema?: unknown; annotations?: unknown }): McpTool {
@@ -334,9 +346,72 @@ export class McpManager {
   private toolCache: { revision: number; lazy: boolean; offered: McpTool[]; deferred: McpTool[] } | undefined;
   /** One reconnect attempt in flight per server: concurrent callers share it instead of racing. */
   private reconnects = new Map<string, Promise<ConnectedServer>>();
+  /** Bumped by connectAll() and close(): the one that waited and is no longer the last gives up. */
+  private generation = 0;
+  /**
+   * Aborted when a server is turned off, replaced by a new config or the manager closes: a
+   * connection still being made for it is then dropped, never published.
+   */
+  private lives = new Map<string, AbortController>();
+  /** Connections being made and transports being closed: close() waits for both. */
+  private connecting = new Set<Promise<unknown>>();
+  private disposing = new Set<Promise<void>>();
+  private readonly connectTimeoutMs: number;
+  private readonly listTimeoutMs: number;
 
-  constructor(cwd: string = process.cwd()) {
+  constructor(cwd: string = process.cwd(), timeouts: { connectMs?: number; listMs?: number } = {}) {
     this.cwd = resolve(cwd);
+    this.connectTimeoutMs = timeouts.connectMs ?? MCP_CONNECT_TIMEOUT_MS;
+    this.listTimeoutMs = timeouts.listMs ?? MCP_LIST_TIMEOUT_MS;
+  }
+
+  private life(name: string): AbortSignal {
+    let life = this.lives.get(name);
+    if (!life) this.lives.set(name, (life = new AbortController()));
+    return life.signal;
+  }
+
+  private endLife(name: string): void {
+    this.lives.get(name)?.abort(new Error(`Conexão com o servidor MCP "${name}" cancelada.`));
+    this.lives.delete(name);
+    this.reconnects.delete(name);
+  }
+
+  /** Closes a transport without failing; close() and setServerEnabled() wait for it. */
+  private dispose(transport: Transport): Promise<void> {
+    const closing = transport.close().catch(() => {}).finally(() => this.disposing.delete(closing));
+    this.disposing.add(closing);
+    return closing;
+  }
+
+  /** Ends every server and every connection in progress, and waits for their processes. */
+  private async disposeAll(): Promise<void> {
+    for (const name of [...this.lives.keys()]) this.endLife(name);
+    const previous = [...this.servers.values()];
+    this.servers.clear();
+    for (const s of previous) {
+      s.closed = true;
+      void this.dispose(s.transport);
+    }
+    await Promise.allSettled([...this.connecting]);
+    await Promise.allSettled([...this.disposing]);
+  }
+
+  private setFailure(server: string, error: string | undefined): void {
+    this.failures = this.failures.filter((f) => f.server !== server);
+    if (error) this.failures.push({ server, error });
+  }
+
+  /** The error of a connection attempt, with the last stderr lines of the server. */
+  private failureText(server: string, e: unknown): string {
+    const base = e instanceof Error ? e.message : String(e);
+    const tail = this.stderrHistory.get(server)?.slice(-5) ?? [];
+    return tail.length ? `${base} (stderr: ${tail.join(" | ")})` : base;
+  }
+
+  /** Why a server cannot be used right now; undefined when it can. */
+  serverError(server: string): string | undefined {
+    return this.failures.find((f) => f.server === server)?.error ?? (this.servers.get(server)?.closed ? CLOSED_ERROR : undefined);
   }
 
   /** Sets the fallback handlers used when no registered owner provides the capability. */
@@ -393,17 +468,9 @@ export class McpManager {
     this.failures = [];
     this.configured = Object.keys(config ?? {});
     // A reconnect with a new config must not leave the previous server processes alive.
-    if (this.servers.size) {
-      const previous = [...this.servers.values()];
-      this.servers.clear();
-      await Promise.allSettled(previous.map(async (s) => {
-        try {
-          await s.transport.close();
-        } catch {
-          /* ignore */
-        }
-      }));
-    }
+    const generation = ++this.generation;
+    await this.disposeAll();
+    if (generation !== this.generation) return this.allTools(); // closed or replaced meanwhile
     this.configs.clear();
     for (const [name, cfg] of Object.entries(config ?? {})) this.configs.set(name, cfg ?? {});
     this.disabledServers.clear();
@@ -419,16 +486,12 @@ export class McpManager {
       return true;
     });
     const results = await Promise.allSettled(
-      entries.map(async ([name, cfg]) => this.connect(name, cfg))
+      entries.map(([name, cfg]) => this.open(name, cfg ?? {}))
     );
     for (const [i, r] of results.entries()) {
       if (r.status === "rejected") {
         const server = entries[i]?.[0] ?? "?";
-        const baseError = r.reason instanceof Error ? r.reason.message : String(r.reason);
-        const tail = this.stderrHistory.get(server)?.slice(-5) ?? [];
-        const error = tail.length ? `${baseError} (stderr: ${tail.join(" | ")})` : baseError;
-        this.failures.push({ server, error });
-        await log("error", `[MCP] falha ao conectar "${server}": ${error}`);
+        await log("error", `[MCP] falha ao conectar "${server}": ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
       }
     }
     return this.allTools();
@@ -446,7 +509,7 @@ export class McpManager {
         server,
         tools: s?.tools.length ?? 0,
         ...(this.disabledServers.has(server) ? { disabled: true } : {}),
-        error: this.failures.find((f) => f.server === server)?.error,
+        error: this.serverError(server),
         ...(s?.resources.length ? { resources: s.resources.length } : {}),
         ...(s?.prompts.length ? { prompts: s.prompts.length } : {}),
       };
@@ -460,7 +523,7 @@ export class McpManager {
     return {
       server,
       disabled: this.disabledServers.has(server),
-      error: this.failures.find((f) => f.server === server)?.error,
+      error: this.serverError(server),
       tools: s ? [...s.tools] : [],
       resources: s ? [...s.resources] : [],
       prompts: s ? [...s.prompts] : [],
@@ -552,20 +615,19 @@ export class McpManager {
       }
     }
 
-    return new StdioClientTransport({
+    return new StdioTransport({
       command: resolvedCommand,
       args: cfg.args ?? [],
       env: cleanEnv,
       cwd: typeof cfg.cwd === "string" && cfg.cwd.trim() ? resolve(this.cwd, cfg.cwd.trim()) : this.cwd,
-      stderr: "pipe",
     });
   }
 
-  private async listServerTools(s: ConnectedServer): Promise<McpTool[]> {
+  private async listServerTools(s: ConnectedServer, limits?: () => RequestOptions): Promise<McpTool[]> {
     const out: McpTool[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
-      const res = await s.client.listTools(cursor ? { cursor } : undefined);
+      const res = await s.client.listTools(cursor ? { cursor } : undefined, limits?.());
       for (const t of res.tools ?? []) out.push(mapSdkTool(s.name, t));
       cursor = res.nextCursor;
       if (!cursor) break;
@@ -573,11 +635,11 @@ export class McpManager {
     return out;
   }
 
-  private async listServerResources(s: ConnectedServer): Promise<McpResource[]> {
+  private async listServerResources(s: ConnectedServer, limits?: () => RequestOptions): Promise<McpResource[]> {
     const out: McpResource[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
-      const res = await s.client.listResources(cursor ? { cursor } : undefined);
+      const res = await s.client.listResources(cursor ? { cursor } : undefined, limits?.());
       for (const r of res.resources ?? []) {
         out.push({
           server: s.name,
@@ -593,11 +655,11 @@ export class McpManager {
     return out;
   }
 
-  private async listServerPrompts(s: ConnectedServer): Promise<McpPrompt[]> {
+  private async listServerPrompts(s: ConnectedServer, limits?: () => RequestOptions): Promise<McpPrompt[]> {
     const out: McpPrompt[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
-      const res = await s.client.listPrompts(cursor ? { cursor } : undefined);
+      const res = await s.client.listPrompts(cursor ? { cursor } : undefined, limits?.());
       for (const p of res.prompts ?? []) {
         out.push({
           server: s.name,
@@ -620,9 +682,9 @@ export class McpManager {
     return out;
   }
 
-  private async refreshServerTools(name: string): Promise<void> {
-    const s = this.servers.get(name);
-    if (!s || s.closed) return;
+  private async refreshServerTools(s: ConnectedServer): Promise<void> {
+    const name = s.name;
+    if (s.closed) return;
     try {
       const tools = filterServerTools(await this.listServerTools(s), s.config);
       s.tools = tools;
@@ -633,9 +695,9 @@ export class McpManager {
     }
   }
 
-  private async refreshServerResources(name: string): Promise<void> {
-    const s = this.servers.get(name);
-    if (!s || s.closed) return;
+  private async refreshServerResources(s: ConnectedServer): Promise<void> {
+    const name = s.name;
+    if (s.closed) return;
     try {
       s.resources = await this.listServerResources(s);
       await log("info", `[MCP] "${name}" atualizou a lista de recursos (${s.resources.length})`);
@@ -645,9 +707,9 @@ export class McpManager {
     }
   }
 
-  private async refreshServerPrompts(name: string): Promise<void> {
-    const s = this.servers.get(name);
-    if (!s || s.closed) return;
+  private async refreshServerPrompts(s: ConnectedServer): Promise<void> {
+    const name = s.name;
+    if (s.closed) return;
     try {
       s.prompts = await this.listServerPrompts(s);
       await log("info", `[MCP] "${name}" atualizou a lista de prompts (${s.prompts.length})`);
@@ -657,10 +719,21 @@ export class McpManager {
     }
   }
 
-  private async connect(name: string, cfg: McpServerConfig): Promise<void> {
+  /**
+   * Makes the connection and publishes it in `servers` once its lists were read, so nobody sees
+   * a server without tools. `previous` is the dead connection it replaces, which stays published
+   * until then and lends what the new one could not read.
+   */
+  private connect(name: string, cfg: McpServerConfig, previous?: ConnectedServer): Promise<void> {
+    const attempt = this.openServer(name, cfg, this.life(name), previous).finally(() => this.connecting.delete(attempt));
+    this.connecting.add(attempt);
+    return attempt;
+  }
+
+  private async openServer(name: string, cfg: McpServerConfig, life: AbortSignal, previous?: ConnectedServer): Promise<void> {
     const stderrLines: string[] = [];
     this.stderrHistory.set(name, stderrLines);
-    const transport = await this.transportFor(name, cfg);
+    const transport = await untilAborted(this.transportFor(name, cfg), life);
     attachStderrCapture(name, transport, stderrLines);
 
     const client = new Client(
@@ -722,15 +795,17 @@ export class McpManager {
       void this.recordServerLog(name, notification.params);
     });
     try {
-      await withTimeout(client.connect(transport), MCP_CONNECT_TIMEOUT_MS, name);
+      life.throwIfAborted();
+      await untilAborted(withTimeout(client.connect(transport, { timeout: this.connectTimeoutMs + 1_000, signal: life }), this.connectTimeoutMs, name), life);
     } catch (err) {
       // client.connect() already spawned the child process; if the handshake fails
       // or times out, close the transport so we don't leak an orphan process.
-      await transport.close().catch(() => {});
+      const closed = this.dispose(transport);
+      if (!life.aborted) await closed;
       throw err;
     }
 
-    const instructions = client.getInstructions?.()?.trim() || undefined;
+    const instructions = client.getInstructions?.()?.trim() || previous?.instructions;
     const server: ConnectedServer = {
       name,
       config: cfg,
@@ -743,46 +818,68 @@ export class McpManager {
       stderrLines,
       closed: false,
     };
-    this.servers.set(name, server);
     client.onclose = () => {
+      const expected = server.closed;
       server.closed = true;
       void log("warn", `[MCP] conexao com "${name}" encerrada`);
+      if (!expected && this.servers.get(name) === server) this.notifyChange();
     };
     // Manual handlers: react even if the server did not advertise listChanged in capabilities.
-    client.setNotificationHandler(ToolListChangedNotificationSchema, () => { void this.refreshServerTools(name); });
-    client.setNotificationHandler(ResourceListChangedNotificationSchema, () => { void this.refreshServerResources(name); });
-    client.setNotificationHandler(PromptListChangedNotificationSchema, () => { void this.refreshServerPrompts(name); });
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => { void this.refreshServerTools(server); });
+    client.setNotificationHandler(ResourceListChangedNotificationSchema, () => { void this.refreshServerResources(server); });
+    client.setNotificationHandler(PromptListChangedNotificationSchema, () => { void this.refreshServerPrompts(server); });
 
-    try {
-      server.tools = filterServerTools(await this.listServerTools(server), cfg);
-    } catch (err) {
-      // The server stays connected, but with no tool to offer: say why in the log.
-      await log("warn", `[MCP] "${name}" conectou mas nao listou ferramentas: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    // One deadline for everything below: each request alone would wait for the SDK's 60 s.
+    const deadline = Date.now() + this.listTimeoutMs;
+    const limits = (): RequestOptions => ({ signal: life, timeout: Math.max(1, deadline - Date.now()) });
     const caps = client.getServerCapabilities();
+    let listError: string | undefined;
+    try {
+      server.tools = filterServerTools(await this.listServerTools(server, limits), cfg);
+    } catch (err) {
+      // The server stays connected. The schemas the model already has are still valid; without
+      // them there is no tool to offer, and status() says why.
+      const reason = err instanceof Error ? err.message : String(err);
+      server.tools = previous?.tools ?? [];
+      if (caps?.tools && !server.tools.length) listError = `conectou, mas não listou as ferramentas: ${reason}`;
+      await log("warn", `[MCP] "${name}" conectou mas nao listou ferramentas: ${reason}`);
+    }
     if (caps?.resources) {
       try {
-        server.resources = await this.listServerResources(server);
+        server.resources = await this.listServerResources(server, limits);
       } catch (err) {
+        server.resources = previous?.resources ?? [];
         await log("warn", `[MCP] "${name}" nao listou recursos: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (caps?.prompts) {
       try {
-        server.prompts = await this.listServerPrompts(server);
+        server.prompts = await this.listServerPrompts(server, limits);
       } catch (err) {
+        server.prompts = previous?.prompts ?? [];
         await log("warn", `[MCP] "${name}" nao listou prompts: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (caps?.logging) {
       // Servers only send notifications/message after logging/setLevel; ask for info and up.
       try {
-        await server.client.setLoggingLevel("info");
+        await client.setLoggingLevel("info", limits());
         this.logLevels.set(name, "info");
       } catch (err) {
         await log("warn", `[MCP] "${name}" recusou logging/setLevel: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    if (life.aborted) {
+      server.closed = true;
+      void this.dispose(transport);
+      life.throwIfAborted();
+    }
+    if (server.closed) {
+      await this.dispose(transport);
+      throw new Error("o servidor encerrou a conexão logo depois de conectar");
+    }
+    this.servers.set(name, server);
+    this.setFailure(name, listError);
     this.notifyChange();
   }
 
@@ -808,21 +905,29 @@ export class McpManager {
    * repeated: it may have had an effect before the connection dropped.
    */
   private reconnect(server: ConnectedServer): Promise<ConnectedServer> {
-    return this.dedupeReconnect(server.name, async () => {
-      await log("info", `[MCP] reconectando "${server.name}"`);
-      await server.transport.close().catch(() => {});
-      const previousTools = server.tools;
-      const previousInstructions = server.instructions;
-      const previousResources = server.resources;
-      const previousPrompts = server.prompts;
-      await this.connect(server.name, server.config);
-      const fresh = this.servers.get(server.name)!;
-      // The schemas the model already has stay valid even if the list could not be read again.
-      if (!fresh.tools.length) fresh.tools = previousTools;
-      if (!fresh.instructions && previousInstructions) fresh.instructions = previousInstructions;
-      if (!fresh.resources.length) fresh.resources = previousResources;
-      if (!fresh.prompts.length) fresh.prompts = previousPrompts;
-      return fresh;
+    return this.open(server.name, server.config, server);
+  }
+
+  /** Connects (or reconnects) one server and records how it went for status(). */
+  private open(name: string, cfg: McpServerConfig, previous?: ConnectedServer): Promise<ConnectedServer> {
+    const life = this.life(name);
+    return this.dedupeReconnect(name, async () => {
+      try {
+        if (previous) {
+          await log("info", `[MCP] reconectando "${name}"`);
+          previous.closed = true; // calls arriving now join this attempt
+          await untilAborted(this.dispose(previous.transport), life);
+        }
+        life.throwIfAborted();
+        await this.connect(name, cfg, previous);
+      } catch (e) {
+        if (life.aborted) throw e;
+        const error = this.failureText(name, e);
+        this.setFailure(name, error);
+        this.notifyChange();
+        throw new Error(error);
+      }
+      return this.servers.get(name)!;
     });
   }
 
@@ -830,33 +935,20 @@ export class McpManager {
   async reconnectServer(name: string): Promise<void> {
     const existing = this.servers.get(name);
     if (existing) {
-      try {
-        await this.reconnect(existing);
-        this.failures = this.failures.filter((f) => f.server !== name);
-      } catch (e) {
-        const error = e instanceof Error ? e.message : String(e);
-        this.failures = [...this.failures.filter((f) => f.server !== name), { server: name, error }];
-        this.notifyChange();
-        throw new Error(error);
-      }
+      await this.reconnect(existing);
       return;
     }
     const cfg = this.configs.get(name);
     if (!cfg) throw new Error(`Servidor MCP "${name}" não está configurado.`);
     if (cfg.enabled === false) this.configs.set(name, { ...cfg, enabled: true });
     this.disabledServers.delete(name);
-    try {
-      await this.dedupeReconnect(name, async () => {
-        await this.connect(name, this.configs.get(name)!);
-        return this.servers.get(name)!;
-      });
-      this.failures = this.failures.filter((f) => f.server !== name);
-    } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      this.failures = [...this.failures.filter((f) => f.server !== name), { server: name, error }];
-      this.notifyChange();
-      throw new Error(error);
-    }
+    await this.open(name, this.configs.get(name)!);
+  }
+
+  /** Tries again the servers that failed to connect (a warm runtime outlives a passing failure). */
+  async retryFailed(): Promise<void> {
+    const names = this.failures.map((f) => f.server).filter((name) => !this.disabledServers.has(name) && this.configs.has(name));
+    await Promise.allSettled(names.map((name) => this.reconnectServer(name)));
   }
 
   /** `/mcp off <servidor>` / `/mcp on <servidor>` without closing the session. */
@@ -866,26 +958,27 @@ export class McpManager {
     if (!this.configured.includes(name)) this.configured.push(name);
     if (!enabled) {
       const s = this.servers.get(name);
-      if (s) {
-        await s.transport.close().catch(() => {});
-        this.servers.delete(name);
-      }
+      const inFlight = this.reconnects.get(name);
+      this.endLife(name);
+      this.servers.delete(name);
       this.disabledServers.add(name);
-      this.failures = this.failures.filter((f) => f.server !== name);
-      await log("info", `[MCP] servidor "${name}" desativado`);
+      this.setFailure(name, undefined);
       this.notifyChange();
+      if (s) {
+        s.closed = true;
+        void this.dispose(s.transport);
+      }
+      await Promise.allSettled([inFlight]);
+      await Promise.allSettled([...this.disposing]);
+      await log("info", `[MCP] servidor "${name}" desativado`);
       return;
     }
     this.disabledServers.delete(name);
-    try {
-      await this.connect(name, { ...cfg, enabled: true });
-      this.failures = this.failures.filter((f) => f.server !== name);
-    } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      this.failures = [...this.failures.filter((f) => f.server !== name), { server: name, error }];
-      this.notifyChange();
-      throw new Error(error);
-    }
+    const current = this.servers.get(name);
+    // Already connected: a second process would replace it and leave the first one running.
+    if (!current) await this.open(name, { ...cfg, enabled: true });
+    else if (current.closed) await this.reconnect(current);
+    else this.notifyChange();
     await log("ok", `[MCP] servidor "${name}" ativado`);
   }
 
@@ -981,7 +1074,24 @@ export class McpManager {
     return list.flatMap((s) => s.prompts);
   }
 
-  async readResource(opts: { server?: string; uri: string }): Promise<ToolResult> {
+  /**
+   * Runs a request on a live connection, reconnecting first when it dropped. The reconnect is
+   * shared with other callers, so cancelling only stops this one from waiting.
+   */
+  private async onLiveServer<T>(known: ConnectedServer, signal: AbortSignal | undefined, request: (s: ConnectedServer) => Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
+    const s = known.closed ? await untilAborted(this.reconnect(known), signal) : known;
+    try {
+      return await request(s);
+    } catch (e) {
+      if (!isLostSession(e)) throw e;
+      s.closed = true;
+      this.notifyChange();
+      throw new Error(`o servidor MCP "${s.name}" reiniciou e perdeu a sessão, sem executar o pedido; repita a chamada, que a conexão será refeita`);
+    }
+  }
+
+  async readResource(opts: { server?: string; uri: string; signal?: AbortSignal }): Promise<ToolResult> {
     const uri = opts.uri.trim();
     if (!uri) throw new Error('Informe o "uri" do recurso.');
     let serverName = opts.server?.trim() || undefined;
@@ -995,9 +1105,8 @@ export class McpManager {
       else throw new Error(`Recurso "${uri}" não encontrado nos servidores conectados. Use mcp_list_resources para ver os disponíveis.`);
     }
     const known = this.servers.get(serverName!)!;
-    const s = known.closed ? await this.reconnect(known) : known;
-    const res = await s.client.readResource({ uri });
-    return resourceContentsToResult((res.contents as unknown[]) ?? [], s.name);
+    const res = await this.onLiveServer(known, opts.signal, (s) => s.client.readResource({ uri }, { signal: opts.signal }));
+    return resourceContentsToResult((res.contents as unknown[]) ?? [], known.name);
   }
 
   async getPrompt(server: string, name: string, args: Record<string, string> = {}): Promise<McpPromptResult> {
@@ -1021,8 +1130,7 @@ export class McpManager {
       const usage = (prompt.arguments ?? []).map((a) => `${a.name}=${a.required ? "<valor>" : "[valor]"}`).join(" ");
       throw new Error(`Faltam argumentos para o prompt "${name}": ${missing.join(", ")}. Uso: /mcp:${server}:${name} ${usage}`.trimEnd());
     }
-    const s = s0.closed ? await this.reconnect(s0) : s0;
-    const res = await s.client.getPrompt({ name, arguments: args });
+    const res = await this.onLiveServer(s0, undefined, (s) => s.client.getPrompt({ name, arguments: args }));
     return {
       ...(res.description ? { description: res.description } : {}),
       text: promptMessagesToText((res.messages as unknown[]) ?? []),
@@ -1079,11 +1187,10 @@ export class McpManager {
     const tool = this.resolveTool(name);
     const known = tool && this.servers.get(tool.server);
     if (!tool || !known) throw new Error(toolNotFoundMessage(name, this.allTools().map((t) => t.name)));
-    const s = known.closed ? await this.reconnect(known) : known;
     const opts: McpCallOptions = signalOrOpts instanceof AbortSignal ? { signal: signalOrOpts } : (signalOrOpts ?? {});
-    const timeout = mcpCallTimeoutMs(s.config.timeoutMs);
+    const timeout = mcpCallTimeoutMs(known.config.timeoutMs);
 
-    const res = await s.client.callTool(
+    const res = await this.onLiveServer(known, opts.signal, (s) => s.client.callTool(
       { name: tool.originalName ?? tool.name, arguments: args },
       undefined,
       {
@@ -1102,7 +1209,7 @@ export class McpManager {
             }
           : {}),
       }
-    );
+    ));
 
     const content = (res.content as unknown[]) ?? [];
     const structured = (res as { structuredContent?: unknown }).structuredContent;
@@ -1121,18 +1228,11 @@ export class McpManager {
   }
 
   async close(): Promise<void> {
-    await Promise.allSettled(
-      [...this.servers.values()].map(async (s) => {
-        try {
-          await s.transport.close();
-        } catch {
-          /* ignore */
-        }
-      })
-    );
-    this.servers.clear();
+    this.generation++;
+    await this.disposeAll();
   }
 }
+
 const MEDIA_NAMES: Record<string, string> = { image: "imagem", audio: "áudio" };
 const SUPPORTED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"]);
 

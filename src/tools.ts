@@ -1328,7 +1328,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (!uri) return { result: "Informe o uri do recurso MCP.", isError: true };
       try {
         const server = typeof a.server === "string" && a.server.trim() ? a.server.trim() : undefined;
-        return await ctx.mcp.readResource({ ...(server ? { server } : {}), uri });
+        return await ctx.mcp.readResource({ ...(server ? { server } : {}), uri, signal: ctx.signal });
       } catch (e) {
         return { result: `Erro ao ler o recurso MCP ${uri}: ${e instanceof Error ? e.message : String(e)}`, isError: true };
       }
@@ -1380,12 +1380,18 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       const name = typeof a.name === "string" ? a.name.trim() : "";
       const server = typeof a.server === "string" ? a.server.trim() : "";
       if (!name && !server) return { result: "Informe name (ferramenta) ou server.", isError: true };
+      const mcp = ctx.mcp;
+      // The schemas stay known while a server is down: say so, instead of promising it works.
+      const downNote = (owner: string) => {
+        const error = mcp.serverError(owner);
+        return error ? ` Atenção: o servidor "${owner}" está sem conexão (${error}); a próxima chamada tenta reconectar.` : "";
+      };
       try {
         if (server && !name) {
           const tools = ctx.mcp.activateServer(server);
           const available = ctx.mode === "plano" ? tools.filter((t) => isReadOnlyMcpTool(t)) : tools;
           return {
-            result: `Servidor MCP "${server}" ativado: ${available.length} ferramenta(s) com schema completo no próximo passo${ctx.mode === "plano" ? " (somente leitura no modo plano)" : ""}.`,
+            result: `Servidor MCP "${server}" ativado: ${available.length} ferramenta(s) com schema completo no próximo passo${ctx.mode === "plano" ? " (somente leitura no modo plano)" : ""}.${downNote(server)}`,
             isError: false,
           };
         }
@@ -1397,7 +1403,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         }
         ctx.mcp.activateTool(tool.name);
         return {
-          result: `Ferramenta MCP "${tool.name}" ativada; o schema completo dela segue no próximo passo.`,
+          result: `Ferramenta MCP "${tool.name}" ativada; o schema completo dela segue no próximo passo.${downNote(tool.server)}`,
           isError: false,
         };
       } catch (e) {
