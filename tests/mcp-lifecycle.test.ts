@@ -279,7 +279,10 @@ describe("stdout e encerramento da CLI", () => {
       if (gone === "stdin") run.child.stdin!.end();
       else {
         run.child.stdout!.destroy();
-        send({ id: 3, method: "tools/list" });
+        // More than one: an answer written before the pipe is really closed does not fail.
+        let id = 3;
+        const writes = setInterval(() => send({ id: id++, method: "tools/list" }), 50);
+        cleanups.push(() => clearInterval(writes));
       }
       expect((await run.exit).code).toBe(0);
       expect(Date.now() - start).toBeLessThan(8_000);
