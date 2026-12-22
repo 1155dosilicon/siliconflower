@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -246,12 +246,35 @@ describe("Fase 7 — upgrade do binário", () => {
     const res = await runUpgrade({ apiUrl: server.apiUrl, yes: true, currentVersion: "0.19.0", execPath: binary });
     expect(res).toMatchObject({ ok: true, exitCode: 0, updated: true, latest: "0.20.0" });
     expect(readFileSync(binary)).toEqual(NEW_BINARY);
-    expect(statSync(binary).mode & 0o777).toBe(0o755);
+    if (process.platform !== "win32") expect(statSync(binary).mode & 0o777).toBe(0o755);
     expect(readFileSync(`${binary}.old`, "utf8")).toBe(OLD_BINARY);
     expect(readdirSync(dir).sort()).toEqual(["siliconflower", "siliconflower.old"]);
   });
 
-  test.skipIf(process.getuid?.() === 0)("diretório sem permissão de escrita dá erro claro e não altera nada", async () => {
+  test.skipIf(process.platform !== "win32")("atualiza mesmo com janelas abertas da versão atual e da anterior", async () => {
+    const server = await startReleaseServer({ version: "0.20.0" });
+    const dir = tempDir();
+    const binary = join(dir, "siliconflower.exe");
+    const ping = join(process.env.SystemRoot!, "System32", "PING.EXE");
+    const open = [binary, `${binary}.old`].map((path) => {
+      copyFileSync(ping, path);
+      return Bun.spawn([path, "-n", "60", "127.0.0.1"], { stdout: "ignore", stderr: "ignore" });
+    });
+    const upgrade = () => runUpgrade({ apiUrl: server.apiUrl, yes: true, currentVersion: "0.19.0", execPath: binary });
+    try {
+      expect(await upgrade()).toMatchObject({ ok: true, updated: true });
+      expect(readFileSync(binary)).toEqual(NEW_BINARY);
+      expect(readdirSync(dir)).toHaveLength(3);
+    } finally {
+      for (const child of open) child.kill();
+      await Promise.all(open.map((child) => child.exited));
+    }
+    await Bun.sleep(300);
+    expect(await upgrade()).toMatchObject({ ok: true });
+    expect(readdirSync(dir).sort()).toEqual(["siliconflower.exe", "siliconflower.exe.old"]);
+  }, 30_000);
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("diretório sem permissão de escrita dá erro claro e não altera nada", async () => {
     const server = await startReleaseServer({ version: "0.20.0" });
     const dir = tempDir();
     const binary = fakeBinary(dir);

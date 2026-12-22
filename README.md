@@ -2,11 +2,11 @@
 
 # Siliconflower
 
-**Um agente de IA na linha de comando para Linux (x86_64).**<br>
+**Um agente de IA na linha de comando para Linux e Windows (x86_64).**<br>
 Tela cheia em Rust, com MCP, controle de raciocínio, subagentes e os modelos da Alibaba Cloud (Qwen, DeepSeek e GLM).
 
 [![Versão](https://img.shields.io/badge/version-0.25.4-e879a9.svg)](https://github.com/1155dosilicon/siliconflower/releases/latest)
-[![Plataforma](https://img.shields.io/badge/platform-Linux%20x86__64-0078D6.svg)](docs/PLATAFORMAS.md)
+[![Plataforma](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x86__64-0078D6.svg)](docs/PLATAFORMAS.md)
 [![MCP](https://img.shields.io/badge/MCP-cliente%20e%20servidor-8A63D2.svg)](#-junto-com-o-claude-code)
 [![Licença](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -52,7 +52,24 @@ chmod +x siliconflower-linux-x64
 mv siliconflower-linux-x64 ~/.local/bin/siliconflower
 ```
 
-Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica em `siliconflower.old`). Quem roda pelo código-fonte atualiza com `git pull && bun install && bun run build && npm run install:bin`.
+### Binário pronto (Windows x86_64)
+
+No PowerShell:
+
+```powershell
+$base = "https://github.com/1155dosilicon/siliconflower/releases/latest/download"
+curl.exe -fLO "$base/siliconflower-windows-x64.exe" -fLO "$base/SHA256SUMS"
+(Get-FileHash siliconflower-windows-x64.exe).Hash                       # os dois precisam ser iguais
+Select-String windows SHA256SUMS
+$dir = "$env:LOCALAPPDATA\Programs\siliconflower"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Move-Item siliconflower-windows-x64.exe "$dir\siliconflower.exe"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
+```
+
+Abra outro terminal para o `PATH` novo valer.
+
+Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica ao lado, com `.old` no fim do nome). Quem roda pelo código-fonte atualiza com `git pull && bun install && bun run build && npm run install:bin`.
 
 ### A partir do código-fonte
 
@@ -62,8 +79,8 @@ Requer [Bun](https://bun.sh) e, para o `bun run build`, o [Rust](https://rustup.
 git clone https://github.com/1155dosilicon/siliconflower.git
 cd siliconflower
 bun install
-bun run build            # gera dist/siliconflower
-npm run install:bin      # copia para ~/.local/bin/siliconflower
+bun run build            # gera dist/siliconflower (.exe no Windows)
+npm run install:bin      # copia para ~/.local/bin/siliconflower; no Windows, instala com scripts/install.ps1
 bun start                # roda sem compilar, com a tela anterior
 ```
 
@@ -77,8 +94,8 @@ bun start                # roda sem compilar, com a tela anterior
 
 | Ação | Como |
 | :--- | :--- |
-| Enviar / quebrar linha | `Enter` / `Alt+Enter` ou `Ctrl+J` |
-| Rolar / copiar / colar | rodinha ou `PgUp`/`PgDn` / arrastar o mouse / `Ctrl+V`, também com imagem (precisa do `xclip`) |
+| Enviar / quebrar linha | `Enter` / `Ctrl+J` ou `Alt+Enter` (no Windows Terminal, só `Ctrl+J`) |
+| Rolar / copiar / colar | rodinha ou `PgUp`/`PgDn` / arrastar o mouse / `Ctrl+V`, também com imagem (no Linux, precisa do `xclip`; no Windows Terminal, imagem é `Alt+V`) |
 | Ver as teclas / o painel | `/ajuda` / `/painel` (plano, tarefas e o que está ligado) |
 | Ajustar o rumo durante a resposta | digite e tecle `Enter` |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
@@ -150,7 +167,7 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 }
 ```
 
-`SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem esses campos sem gravar nada.
+`SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem esses campos sem gravar nada (o arquivo ainda precisa existir).
 
 Os campos opcionais (`modelProfiles`, `permissions`, `hooks`, `mcpServers`, `prices` e os limites por resposta) estão no [Guia de uso](docs/GUIA.md#configuração).
 
@@ -171,7 +188,7 @@ Os campos opcionais (`modelProfiles`, `permissions`, `hooks`, `mcpServers`, `pri
 | 🧩 **MCP sob demanda** | `mcp_list_resources`, `mcp_read_resource`, `mcp_describe_tool`, `mcp_activate_tool` |
 
 > [!CAUTION]
-> O agente não tem sandbox: roda comandos em `$SHELL` com os seus privilégios. Leia o [SECURITY.md](SECURITY.md) antes de dar acesso à sua máquina.
+> O agente não tem sandbox: roda comandos em `$SHELL` (no Windows, no PowerShell) com os seus privilégios. Leia o [SECURITY.md](SECURITY.md) antes de dar acesso à sua máquina.
 
 ---
 
@@ -189,7 +206,7 @@ O log fica em `~/.siliconflower/logs/siliconflower.log`.
 | :--- | :--- |
 | [Guia de uso](docs/GUIA.md) | instalação, CLI, configuração, `run` e MCP em detalhe |
 | [SECURITY.md](SECURITY.md) | o que o agente pode fazer e as proteções embutidas |
-| [PLATAFORMAS.md](docs/PLATAFORMAS.md) | requisitos de plataforma (Linux x86_64) |
+| [PLATAFORMAS.md](docs/PLATAFORMAS.md) | requisitos de plataforma (Linux e Windows x86_64) |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | referência técnica: fluxo de uma mensagem, provedores, ferramentas |
 | [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) | como contribuir com o código, para pessoas e agentes de IA |
 | [CHANGELOG.md](CHANGELOG.md) | o que mudou em cada versão |

@@ -3,6 +3,7 @@ import { promisify } from "util";
 import { join, resolve, dirname } from "path";
 import { readFile, appendFile, mkdir } from "fs/promises";
 import { log } from "../logger.js";
+import { programPath } from "../platform.js";
 import { isInside, realpathOrSelf } from "../fs-util.js";
 
 const execFileAsync = promisify(execFile);
@@ -18,7 +19,7 @@ export interface WorktreeInfo {
  */
 export async function listWorktrees(cwd: string = process.cwd()): Promise<WorktreeInfo[]> {
   try {
-    const { stdout } = await execFileAsync("git", ["worktree", "list", "--porcelain"], { cwd, windowsHide: true });
+    const { stdout } = await execFileAsync(programPath("git"), ["worktree", "list", "--porcelain"], { cwd, windowsHide: true });
     const lines = stdout.split("\n");
     const worktrees: WorktreeInfo[] = [];
 
@@ -66,10 +67,10 @@ export async function enterWorktree(
   }
   try {
     // Anchor at the repository root so a call from a subdirectory doesn't nest .worktrees there.
-    const { stdout: top } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd, windowsHide: true });
+    const { stdout: top } = await execFileAsync(programPath("git"), ["rev-parse", "--show-toplevel"], { cwd, windowsHide: true });
     const repoRoot = resolve(top.trim());
     const targetDir = join(repoRoot, ".worktrees", safeBranch);
-    await execFileAsync("git", ["worktree", "add", "-b", safeBranch, targetDir], { cwd: repoRoot, windowsHide: true });
+    await execFileAsync(programPath("git"), ["worktree", "add", "-b", safeBranch, targetDir], { cwd: repoRoot, windowsHide: true });
     await excludeWorktreesDir(repoRoot);
     await log("info", `enterWorktree: ${targetDir}`);
 
@@ -93,7 +94,7 @@ export async function enterWorktree(
  */
 async function excludeWorktreesDir(repoRoot: string): Promise<void> {
   try {
-    const { stdout } = await execFileAsync("git", ["rev-parse", "--git-path", "info/exclude"], { cwd: repoRoot, windowsHide: true });
+    const { stdout } = await execFileAsync(programPath("git"), ["rev-parse", "--git-path", "info/exclude"], { cwd: repoRoot, windowsHide: true });
     const excludePath = resolve(repoRoot, stdout.trim());
     const current = await readFile(excludePath, "utf8").catch(() => "");
     if (current.split(/\r?\n/).some((line) => line.trim() === ".worktrees/" || line.trim() === "/.worktrees/")) return;
@@ -145,13 +146,13 @@ export async function exitWorktree(
     }
     const args = ["worktree", "remove", requestedPath];
     if (force) args.push("--force");
-    await execFileAsync("git", args, { cwd, windowsHide: true });
+    await execFileAsync(programPath("git"), args, { cwd, windowsHide: true });
     await log("info", `exitWorktree: ${requestedPath}`);
 
     let branchNote = "";
     if (deleteBranch && registered.branch) {
       try {
-        await execFileAsync("git", ["branch", force ? "-D" : "-d", registered.branch], { cwd, windowsHide: true });
+        await execFileAsync(programPath("git"), ["branch", force ? "-D" : "-d", registered.branch], { cwd, windowsHide: true });
         branchNote = ` Branch '${registered.branch}' apagada.`;
       } catch (e: any) {
         branchNote = ` A branch '${registered.branch}' foi mantida: ${e.message || String(e)}`;

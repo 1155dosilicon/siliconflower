@@ -10,6 +10,7 @@ import { AgentSession } from "../src/session.js";
 import { processGroupAlive } from "../src/shell.js";
 import type { AppConfig, StreamEvent } from "../src/types.js";
 import { startFakeProvider, type FakeProvider, type FakeProviderOptions, type FakeProviderRequest, type FakeScript } from "./helpers/fake-provider.js";
+import { isWin } from "./helpers/processes.js";
 
 // Stress package: the real session (or the real CLI), real shell, real files and real Git
 // against a provider on 127.0.0.1. Nothing here reaches the network.
@@ -162,7 +163,7 @@ describe("estresse: cancelar no meio do streaming com tool call", () => {
     for (let at = 1; ; at++) {
       const cwd = tempDir();
       const { session, fake } = await open(cwd, [
-        { kind: "tool_calls", text: "vou gravar", calls: [call("write_file", { path: "a.txt", content: "a" }), call("execute_command", { command: "echo saiu; touch b.txt" })] },
+        { kind: "tool_calls", text: "vou gravar", calls: [call("write_file", { path: "a.txt", content: "a" }), call("execute_command", { command: isWin ? "echo saiu; Set-Content b.txt b" : "echo saiu; touch b.txt" })] },
         { kind: "text", text: "tudo pronto", chunks: 3, chunkDelayMs: 5 },
       ]);
       let seen = 0;
@@ -196,7 +197,9 @@ describe("estresse: cancelar no meio do streaming com tool call", () => {
 
 describe("estresse: saída gigante do execute_command", () => {
   const LINES = 60_000;
-  const flood = (stream = "") => `awk 'BEGIN { for (i = 1; i <= ${LINES}; i++) print "linha " i " ação" }' ${stream}`;
+  const flood = (stream = "") => isWin
+    ? `$to = [Console]::${stream ? "Error" : "Out"}; $to.NewLine = "\`n"; for ($i = 1; $i -le ${LINES}; $i++) { $to.WriteLine("linha $i ação") }`
+    : `awk 'BEGIN { for (i = 1; i <= ${LINES}; i++) print "linha " i " ação" }' ${stream}`;
   /** Header, path and separators on top of the limit itself. */
   const BOUND = MAX_TOOL_OUTPUT_CHARS + 1_000;
   const savedPath = (result: string): string => {
@@ -228,7 +231,7 @@ describe("estresse: saída gigante do execute_command", () => {
 
   test("num comando que falha, o código de saída e o fim do stderr sobrevivem ao corte", async () => {
     const { session, fake } = await open(tempDir(), [
-      calls(call("execute_command", { command: `${flood()}; ${flood(">&2")}; echo 'CAUSA DO ERRO' >&2; exit 7` })),
+      calls(call("execute_command", { command: `${flood()}; ${flood(">&2")}; ${isWin ? "$to.WriteLine('CAUSA DO ERRO')" : "echo 'CAUSA DO ERRO' >&2"}; exit 7` })),
       text("ok"),
     ]);
     const events: StreamEvent[] = [];
@@ -244,7 +247,7 @@ describe("estresse: saída gigante do execute_command", () => {
 
   test("um comando que nunca para de escrever é encerrado no limite, sem esperar o tempo limite", async () => {
     const cwd = tempDir();
-    const { session, fake } = await open(cwd, [calls(call("execute_command", { command: "echo $$ > pid; exec yes inundação", timeout: 120_000 })), text("ok")]);
+    const { session, fake } = await open(cwd, [calls(call("execute_command", { command: isWin ? "Set-Content pid $PID; for (;;) { 'inundação ' * 1000 }" : "echo $$ > pid; exec yes inundação", timeout: 120_000 })), text("ok")]);
     await session.send("rode");
     const result = toolResults(fake.requests[1])[0]!;
     expect(result.length).toBeLessThan(BOUND);
@@ -438,7 +441,7 @@ describe("estresse: siliconflower run --json com erro de ferramenta", () => {
     const fake = await provider([
       calls(
         call("read_file", { path: "nao-existe.txt" }),
-        call("execute_command", { command: "echo no-stdout; echo no-stderr >&2; exit 3" }),
+        call("execute_command", { command: isWin ? "echo no-stdout; [Console]::Error.WriteLine('no-stderr'); exit 3" : "echo no-stdout; echo no-stderr >&2; exit 3" }),
         call("write_file", '{"path":"x.txt","content":"cort'),
         call("ferramenta_inventada", {}),
         call("execute_command", { command: "echo negado" }),
@@ -479,7 +482,7 @@ describe("estresse: siliconflower run --json com erro de ferramenta", () => {
   }, 30_000);
 
   test("falha com saída gigante não entra no stdout", async () => {
-    const fake = await provider([calls(call("execute_command", { command: "seq 1 200000; echo FIM_DO_ERRO >&2; exit 1" })), text("vi o erro")]);
+    const fake = await provider([calls(call("execute_command", { command: isWin ? "[Console]::WriteLine((1..200000) -join [char]10); [Console]::Error.WriteLine('FIM_DO_ERRO'); exit 1" : "seq 1 200000; echo FIM_DO_ERRO >&2; exit 1" })), text("vi o erro")]);
     const { code, json, stderr } = await runJson(tempDir(), fake);
     expect(code).toBe(0);
     expect(json).toMatchObject({ ok: true, text: "vi o erro", tools: [{ name: "execute_command", isError: true }] });

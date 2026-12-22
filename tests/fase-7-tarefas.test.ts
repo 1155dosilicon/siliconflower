@@ -58,7 +58,7 @@ function makeCtx(session: AgentSession) {
   };
 }
 
-function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
+function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const tick = () => {

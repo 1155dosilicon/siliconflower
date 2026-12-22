@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { ripgrepPath } from "../grep.js";
-import { runShell } from "../shell.js";
+import { runProgram } from "../shell.js";
 
 const DEFAULT_MAX_FILES = 20_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", "target", "__pycache__", ".cache"]);
@@ -13,7 +13,7 @@ export interface ListFilesOptions {
 
 async function gitFiles(cwd: string, signal?: AbortSignal): Promise<string[] | null> {
   try {
-    const res = await runShell("git ls-files --cached --others --exclude-standard", { cwd, timeout: 8_000, signal });
+    const res = await runProgram("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd, timeout: 8_000, signal });
     if (res.exitCode !== 0) return null;
     return res.stdout.split(/\r?\n/).filter(Boolean);
   } catch {
@@ -56,10 +56,10 @@ export async function listWorkspaceFiles(cwd: string = process.cwd(), opts: List
   const rg = ripgrepPath();
   if (rg) {
     try {
-      const res = await runShell(`"${rg}" --files --no-require-git`, { cwd: root, timeout: 8_000, signal: opts.signal, maxBuffer: 4 * 1024 * 1024 });
+      const res = await runProgram(rg, ["--files", "--no-require-git"], { cwd: root, timeout: 8_000, signal: opts.signal, maxBuffer: 4 * 1024 * 1024 });
       if (res.exitCode === 0 || res.stdout.trim()) {
         const files = res.stdout.split(/\r?\n/).filter(Boolean);
-        if (files.length) return files.slice(0, max);
+        if (files.length) return files.slice(0, max).map((file) => file.replaceAll(sep, "/"));
       }
     } catch {
       /* fall through to git and walk */

@@ -8,6 +8,7 @@ import { MODES } from "./modes.js";
 import { skillsDir, loadSkills, syncSkills } from "./skills.js";
 import { logFile, tailLogs, clearLogs } from "./logger.js";
 import { log } from "./logger.js";
+import { terminationSignals } from "./platform.js";
 import { settleWithin, untilAborted } from "./abort.js";
 import { getWorkspaceDataDir, getWorkspaceId } from "./fs-util.js";
 import { findProject, markerIn, resolveWorkspaceRoot, DEFAULT_MARKER, PROJECT_TEMPLATE } from "./project.js";
@@ -146,13 +147,13 @@ program
       // Killed from outside (the MCP server cancelling a call, a closed terminal). Background
       // commands run in their own process groups, so a kill of this one does not reach them:
       // end them before going, or they are orphaned.
-      const terminationSignals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
+      const signals = terminationSignals();
       const onTerminate = () => {
         session.cancel();
         void settleWithin(Promise.allSettled([session.killAllBackgroundTasks(), session.close()]), TERMINATE_TIMEOUT_MS)
           .then(() => process.exit(143));
       };
-      for (const signal of terminationSignals) process.once(signal, onTerminate);
+      for (const signal of signals) process.once(signal, onTerminate);
       try {
         const prepare = async () => {
           if (opts.resume) {
@@ -177,7 +178,7 @@ program
         exitCode = result.ok ? 0 : result.cancelled ? 130 : 1;
       } finally {
         process.off("SIGINT", onSigint);
-        for (const signal of terminationSignals) process.off(signal, onTerminate);
+        for (const signal of signals) process.off(signal, onTerminate);
         await settleWithin(Promise.allSettled([session.close(), session.killAllBackgroundTasks()]), 5_000);
       }
       // Flushed before process.exit, which is needed: an MCP handle could keep the process running.

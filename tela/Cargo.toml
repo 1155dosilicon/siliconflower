@@ -9,14 +9,29 @@ description = "Tela do siliconflower em Rust"
 [dependencies]
 ratatui = { version = "0.30", default-features = false }
 crossterm = { version = "0.29", features = ["bracketed-paste"] }
-signal-hook = "0.3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-libc = "0.2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 vt100 = "0.16"

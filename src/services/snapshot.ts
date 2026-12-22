@@ -4,12 +4,15 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { withoutSecrets } from "../shell.js";
 import { log } from "../logger.js";
+import { isWindows, programPath } from "../platform.js";
 
 /** State of the working tree captured as a Git tree object (no commit, no ref, no index). */
 export interface SnapshotInfo {
   tree: string;
   repoRoot: string;
   capturedAt: number;
+  /** Where Git may give CRLF back (Windows, or `core.autocrlf`): files that had LF on disk. */
+  lf?: string[];
 }
 
 export interface RestoreResult {
@@ -28,9 +31,10 @@ function runGit(
   opts: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = { cwd: process.cwd() }
 ): Promise<GitResult> {
   return new Promise((resolvePromise) => {
-    const child = spawn("git", args, {
+    const child = spawn(programPath("git"), args, {
       cwd: opts.cwd,
       env: withoutSecrets({ ...process.env, ...(opts.env ?? {}) }),
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const out: Buffer[] = [];
@@ -88,11 +92,11 @@ export class SnapshotManager {
       return undefined;
     }
     const root = res.stdout.toString("utf8").trim();
-    this.rootCache = root || null;
+    this.rootCache = root ? resolve(root) : null; // Git for Windows answers with `/`
     return this.rootCache ?? undefined;
   }
 
-  private async worktreeTree(root: string): Promise<string | undefined> {
+  private async worktreeTree(root: string): Promise<{ tree: string; lf?: string[] } | undefined> {
     const indexFile = join(tmpdir(), `sf-snapshot-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.index`);
     const env = { ...process.env, GIT_INDEX_FILE: indexFile };
     try {
@@ -109,7 +113,13 @@ export class SnapshotManager {
       const tree = await runGit(["write-tree"], { cwd: root, env });
       if (tree.code !== 0) return undefined;
       const hash = tree.stdout.toString("utf8").trim();
-      return hash || undefined;
+      if (!hash) return undefined;
+      const crlf = await runGit(["config", "--get", "core.autocrlf"], { cwd: root });
+      if (!isWindows() && !/^(?:true|yes|on|1)$/i.test(crlf.stdout.toString("utf8").trim())) return { tree: hash };
+      // The tree has LF, and Git may give a file back with CRLF (on Windows, .gitattributes is enough).
+      const eol = await runGit(["ls-files", "--eol", "-z"], { cwd: root, env });
+      const lf = eol.stdout.toString("utf8").split("\0").filter((line) => /^i\/lf +w\/lf /.test(line)).map((line) => line.slice(line.indexOf("\t") + 1));
+      return { tree: hash, lf };
     } finally {
       await rm(indexFile, { force: true }).catch(() => {});
     }
@@ -119,9 +129,9 @@ export class SnapshotManager {
   async capture(): Promise<SnapshotInfo | undefined> {
     const root = await this.repoRoot();
     if (!root) return undefined;
-    const tree = await this.worktreeTree(root);
-    if (!tree) return undefined;
-    return { tree, repoRoot: root, capturedAt: Date.now() };
+    const state = await this.worktreeTree(root);
+    if (!state) return undefined;
+    return { ...state, repoRoot: root, capturedAt: Date.now() };
   }
 
   /** Tree of HEAD (to diff against when no turn was captured yet), if there is one commit. */
@@ -191,6 +201,8 @@ export class SnapshotManager {
       const mode = line.split(" ")[0] ?? "100644";
       const blob = await runGit(["cat-file", "--filters", `${snapshot.tree}:${entry.path}`], { cwd: root });
       if (blob.code !== 0) continue;
+      // latin1 keeps every byte as it is.
+      const content = snapshot.lf?.includes(entry.path) ? Buffer.from(blob.stdout.toString("latin1").replace(/\r\n/g, "\n"), "latin1") : blob.stdout;
       // Rebuild parent directories; a parent path may currently be a file (a snapshot directory
       // replaced by a file), so clear non-directory ancestors before mkdir.
       await ensureParentDirs(abs, root);
@@ -198,7 +210,7 @@ export class SnapshotManager {
       if (mode === "120000") {
         await symlink(blob.stdout.toString("utf8"), abs);
       } else {
-        await writeFile(abs, blob.stdout);
+        await writeFile(abs, content);
         if (mode === "100755") await chmod(abs, 0o755).catch(() => {});
       }
       restored.push(entry.path);

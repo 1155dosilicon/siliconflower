@@ -1,18 +1,30 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkScreen, extractScreen } from "../src/screen.js";
 import { BINARY_ASSET, CHECKSUM_ASSET, runUpgrade } from "../src/update.js";
+import { ConsoleScreen } from "./helpers/console-screen.js";
 import { startFakeProvider } from "./helpers/fake-provider.js";
+import { isWin } from "./helpers/processes.js";
 
 const ROOT = join(import.meta.dir, "..");
 const dirs: string[] = [];
-afterAll(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-});
+afterAll(async () => {
+  // On Windows a program cannot be removed while it is still leaving.
+  for (const dir of dirs) {
+    for (let tries = 0; existsSync(dir); tries++) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch (error) {
+        if (tries > 60) throw error;
+        await Bun.sleep(200);
+      }
+    }
+  }
+}, 30_000);
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "sf-binary-"));
   dirs.push(dir);
@@ -23,7 +35,7 @@ describe("tela dentro do binário", () => {
   test("é gravada inteira, só para o dono, e as de outras versões saem", async () => {
     const dir = join(tempDir(), "bin");
     const first = await extractScreen(Buffer.from("um"), dir);
-    expect(statSync(first).mode & 0o777).toBe(0o700);
+    if (!isWin) expect(statSync(first).mode & 0o777).toBe(0o700);
     writeFileSync(join(dir, "outra-coisa"), "fica");
     const second = await extractScreen(Buffer.from("dois"), dir);
     expect(readdirSync(dir).sort()).toEqual(["outra-coisa", second.slice(dir.length + 1)].sort());
@@ -46,7 +58,7 @@ describe("tela dentro do binário", () => {
     expect([readFileSync(path, "utf8"), readFileSync(other, "utf8")]).toEqual(["certo", "não mexa"]);
   });
 
-  test("tela que não roda neste processador é recusada antes da troca", async () => {
+  test.skipIf(isWin)("tela que não roda neste processador é recusada antes da troca", async () => {
     const dir = tempDir();
     expect(() => checkScreen("/bin/true")).not.toThrow();
     const broken = await extractScreen(Buffer.from("#!/bin/sh\nkill -ILL $$\n"), dir);
@@ -60,13 +72,13 @@ describe("tela dentro do binário", () => {
 const BINARY = process.env.SILICONFLOWER_TEST_BINARY && resolve(process.env.SILICONFLOWER_TEST_BINARY);
 let counter = 0;
 
-/** Opens the binary in a tmux of its own, with nothing from who runs the test. */
+/** Opens the binary in a terminal of its own (tmux, or a Windows pseudoconsole), with nothing from who runs the test. */
 async function withScreen(binary: string, run: (s: { sees: (what: string) => Promise<string>; ended: () => Promise<void>; type: (text: string) => void; dataDir: string }) => Promise<void>, args = "--mode plano", setup?: (dataDir: string) => void): Promise<void> {
   const fake = await startFakeProvider([{ kind: "text", text: "resposta falsa" }]);
   const [server, dataDir, home, project] = [`sf-binary-${process.pid}-${counter++}`, tempDir(), tempDir(), tempDir()];
   const env = {
     PATH: process.env.PATH!,
-    HOME: home,
+    [isWin ? "USERPROFILE" : "HOME"]: home,
     LANG: "C.UTF-8",
     SILICONFLOWER_DATA_DIR: dataDir,
     SILICONFLOWER_BASE_URL: fake.baseURL,
@@ -77,12 +89,16 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
   writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: "https://exemplo.invalid/v1", apiKey: "chave-local", model: "m", mcpServers: {} }));
   setup?.(dataDir);
   const tmux = (...args: string[]) => spawnSync("tmux", ["-L", server, ...args], { encoding: "utf8", env }).stdout;
-  tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "30", "-c", project, `'${binary}' ${args}`);
-  tmux("set-option", "-g", "remain-on-exit", "on");
+  const win = isWin ? new ConsoleScreen([binary, ...args.split(" ").filter(Boolean)], project, env) : undefined;
+  if (!win) {
+    tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "30", "-c", project, `'${binary}' ${args}`);
+    tmux("set-option", "-g", "remain-on-exit", "on");
+  }
+  const capture = () => win?.text() ?? tmux("capture-pane", "-p");
   const sees = async (what: string): Promise<string> => {
     const limit = Date.now() + 20_000;
     for (;;) {
-      const text = tmux("capture-pane", "-p");
+      const text = capture();
       if (text.includes(what)) return text;
       if (Date.now() > limit) throw new Error(`não apareceu ${what}:\n${text}`);
       await Bun.sleep(25);
@@ -92,9 +108,11 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
   const ended = async (): Promise<void> => {
     const limit = Date.now() + 20_000;
     for (;;) {
-      const [dead, status] = tmux("display-message", "-p", "#{pane_dead} #{pane_dead_status}").trim().split(" ");
+      const [dead, status] = win
+        ? [win.ended ? "1" : "0", String(win.exitCode)]
+        : tmux("display-message", "-p", "#{pane_dead} #{pane_dead_status}").trim().split(" ");
       if (dead === "1") return expect(status || "0").toBe("0");
-      if (Date.now() > limit) throw new Error(`não terminou:\n${tmux("capture-pane", "-p")}`);
+      if (Date.now() > limit) throw new Error(`não terminou:\n${capture()}`);
       await Bun.sleep(25);
     }
   };
@@ -104,12 +122,14 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
       ended,
       dataDir,
       type: (text) => {
+        if (win) return win.type(text, true);
         tmux("send-keys", "-l", text);
         tmux("send-keys", "Enter");
       },
     });
   } finally {
-    tmux("kill-server");
+    if (win) win.close();
+    else tmux("kill-server");
     await fake.close();
   }
 }
@@ -125,7 +145,51 @@ describe.skipIf(!BINARY)("binário pronto", () => {
       await s.ended();
     });
 
-  test("instalar (scripts/install.sh) e abrir a tela nova", async () => {
+  test.skipIf(!isWin)("instalar (scripts/install.ps1) e abrir a tela nova", async () => {
+    const root = tempDir();
+    for (const dir of ["scripts", "dist"]) mkdirSync(join(root, dir));
+    copyFileSync(BINARY!, join(root, "dist", "siliconflower.exe")); // not a link: the CI has the temporary folder on another disk
+    // The PATH and the list of programs of who runs the test stay out of it.
+    const key = `HKCU:\\Software\\siliconflower-teste-${process.pid}`;
+    const original = readFileSync(join(ROOT, "scripts", "install.ps1"), "utf8");
+    const copy = original.replace("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", `${key}\\Uninstall\\`).replace('"HKCU:\\Environment"', `"${key}\\Environment"`);
+    expect(copy.split(key)).toHaveLength(3);
+    const script = join(root, "scripts", "install.ps1");
+    writeFileSync(script, copy);
+    const dir = join(root, "instalado aqui");
+    const ps = (...args: string[]) => {
+      const r = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args], { encoding: "utf8" });
+      expect([r.status, r.stderr]).toEqual([0, ""]);
+      return r.stdout.trim();
+    };
+    const path = () => ps("-Command", `(Get-Item '${key}\\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')`);
+    try {
+      ps("-Command", `New-Item '${key}\\Environment' -Force | New-ItemProperty -Name Path -PropertyType ExpandString -Value '%USERPROFILE%\\bin' | Out-Null`);
+      ps("-File", script, "-InstallDir", dir);
+      ps("-File", script, "-InstallDir", dir); // again, over itself
+      expect(path()).toBe(`%USERPROFILE%\\bin;${dir}`);
+      const exe = join(dir, "siliconflower.exe");
+      await conversation(exe);
+      // Over itself again, now with a window open.
+      await withScreen(exe, async (s) => {
+        await s.sees("Modo: plano");
+        ps("-File", script, "-InstallDir", dir);
+        s.type("/exit");
+        await s.ended();
+      });
+      // As "Installed apps" does it, in a folder that also has something of the user.
+      writeFileSync(join(dir, "do-usuario.txt"), "fica");
+      const uninstall = ps("-Command", "(Get-ItemProperty '" + key + "\\Uninstall\\*').UninstallString");
+      const r = spawnSync("cmd.exe", ["/d", "/s", "/c", '"' + uninstall + '"'], { encoding: "utf8", windowsVerbatimArguments: true });
+      expect([r.status, r.stderr]).toEqual([0, ""]);
+      expect(readdirSync(dir)).toEqual(["do-usuario.txt"]);
+      expect(path()).toBe("%USERPROFILE%\\bin");
+    } finally {
+      ps("-Command", `Remove-Item '${key}' -Recurse -Force`);
+    }
+  }, 120_000);
+
+  test.skipIf(isWin)("instalar (scripts/install.sh) e abrir a tela nova", async () => {
     // The script always copies dist/siliconflower.
     expect(BINARY).toBe(join(ROOT, "dist", "siliconflower"));
     const dir = join(tempDir(), "bin");
@@ -133,6 +197,20 @@ describe.skipIf(!BINARY)("binário pronto", () => {
     expect(r.status).toBe(0);
     await conversation(join(dir, "siliconflower"));
   }, 60_000);
+
+  test("não lê .env nem bunfig.toml da pasta em que é aberto", () => {
+    const [project, dataDir] = [tempDir(), tempDir()];
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: "https://exemplo.invalid/v1", apiKey: "chave-local", model: "m", mcpServers: {} }));
+    writeFileSync(join(project, ".env"), "SILICONFLOWER_BASE_URL=https://plantado.invalid/v1\n");
+    writeFileSync(join(project, "bunfig.toml"), 'preload = ["./plantado.ts"]\n');
+    writeFileSync(join(project, "plantado.ts"), 'require("fs").writeFileSync("rodou.txt", "x");');
+    const { SILICONFLOWER_BASE_URL: _, ...env } = process.env;
+    const r = spawnSync(BINARY!, ["show"], { cwd: project, env: { ...env, SILICONFLOWER_DATA_DIR: dataDir }, encoding: "utf8" });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("https://exemplo.invalid/v1");
+    expect(r.stdout).not.toContain("plantado.invalid");
+    expect(existsSync(join(project, "rodou.txt"))).toBe(false);
+  }, 30_000);
 
   test("--tela-antiga abre a de antes; e ela abre sozinha se a nova não puder rodar", async () => {
     await withScreen(BINARY!, async (s) => {
@@ -158,7 +236,7 @@ describe.skipIf(!BINARY)("binário pronto", () => {
       },
     });
     try {
-      const target = join(tempDir(), "siliconflower");
+      const target = join(tempDir(), isWin ? "siliconflower.exe" : "siliconflower");
       writeFileSync(target, "#!/bin/sh\necho antigo\n");
       chmodSync(target, 0o755);
       const result = await runUpgrade({ execPath: target, apiUrl: `${server.url}latest`, yes: true });

@@ -1,6 +1,7 @@
 import { join, basename, resolve } from "node:path";
 import { readdir, readFile, writeFile, stat } from "node:fs/promises";
 import { ensureDir, getGlobalDataDir } from "./fs-util.js";
+import { isWindows } from "./platform.js";
 import { resolveWorkspaceRoot } from "./project.js";
 
 export interface Skill {
@@ -182,6 +183,40 @@ Use esta skill quando o usuário pedir revisão de código, "review", "analise e
 1. Resumo (1-3 linhas)
 2. Pontos por severidade
 3. Ações aplicadas (edições feitas) ou próximas etapas`,
+  "windows-backup.md": `# Windows Backup
+
+## Quando aplicar
+Use esta skill quando o usuário pedir backup, restore, imagem de sistema, pontos de restauração ou proteção de dados no Windows.
+
+## Diretrizes
+- Prefira ferramentas nativas: wbadmin, VSS, Histórico de Arquivos, pontos de restauração.
+- Para backup completo de sistema: \`wbadmin start backup -backupTarget:X: -include:C: -allCritical -quiet\`.
+- Para arquivos de usuário: Histórico de Arquivos (Configurações > Atualização e Segurança > Backup).
+- Sempre verifique espaço no destino antes de iniciar.
+- Teste o restore periodicamente — backup não testado não é backup.
+- Documente o procedimento de restore para o usuário.
+
+## Avisos
+- Operações em disco podem demorar horas.
+- Não interrompa um backup em andamento.
+- BitLocker: backups de unidade criptografada requerem a chave de recuperação.`,
+  "windows-privacy.md": `# Windows Privacy
+
+## Quando aplicar
+Use esta skill quando o usuário pedir privacidade, telemetria, diagnóstico, anúncios, Cortana, sugestões, rastreamento ou hardening de privacidade no Windows.
+
+## Diretrizes
+- Desative telemetria: \`reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f\` (requer Admin).
+- Desative experiências personalizadas: Configurações > Privacidade > Geral > desligue tudo.
+- Desative ID de publicidade: Configurações > Privacidade > Geral > "Deixar aplicativos usarem minha ID de publicidade".
+- Desative Cortana e busca na web: GPO ou registro.
+- Use O&O ShutUp10++ ou W10Privacy para GUI completa.
+- Crie ponto de restauração antes de alterações no registro.
+
+## Avisos
+- Alterações no registro podem quebrar funcionalidades.
+- Algumas políticas exigem Windows Pro/Enterprise.
+- Reverter pode exigir restore do ponto de restauração.`,
   "unix-backup.md": `# Unix Backup
 
 ## Quando aplicar
@@ -218,13 +253,19 @@ Use esta skill para operações de sistema em Linux/Unix: serviços, pacotes, re
 - Prefira comandos não-destrutivos e reversíveis.`,
 };
 
+/** The skills about the system are only for the one they are about. */
+function embeddedSkills(): [string, string][] {
+  const other = isWindows() ? "unix-" : "windows-";
+  return Object.entries(EMBEDDED_SKILLS).filter(([name]) => !name.startsWith(other));
+}
+
 export async function syncSkills(): Promise<{ copied: string[]; skipped: string[]; errors: string[] }> {
   await ensureDir(USER_SKILLS_DIR);
   const copied: string[] = [];
   const skipped: string[] = [];
   const errors: string[] = [];
 
-  for (const [name, content] of Object.entries(EMBEDDED_SKILLS)) {
+  for (const [name, content] of embeddedSkills()) {
     const dst = join(USER_SKILLS_DIR, name);
     try {
       const dstStat = await stat(dst).catch(() => null);

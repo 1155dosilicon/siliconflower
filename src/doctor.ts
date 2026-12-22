@@ -6,7 +6,7 @@ import { ignoredRepoHooksFile, resolveHooks, workspaceHooksFile } from "./core/h
 import { ensureDir, getGlobalDataDir, getWorkspaceDataDir } from "./fs-util.js";
 import { logFile, redactSecrets } from "./logger.js";
 import { McpManager, type McpServerStatus } from "./mcp.js";
-import { getDefaultShell } from "./platform.js";
+import { getDefaultShell, isLinux, isWindows } from "./platform.js";
 import { findProject } from "./project.js";
 import { resolveProfileModel } from "./providers/profiles.js";
 import { checkProvider } from "./provider-check.js";
@@ -81,9 +81,9 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 function checkSystem(): DoctorCheck {
   const runtime = process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.versions.node}`;
   const check = { id: "system", title: "Sistema", detail: `siliconflower ${APP_VERSION} em ${process.platform}/${process.arch}, ${runtime}` };
-  const supported = process.platform === "linux" && process.arch === "x64";
+  const supported = (isLinux() || isWindows()) && process.arch === "x64";
   if (!supported) {
-    return { ...check, status: "warn", hint: "Só Linux em x86_64 é suportado: nesta plataforma nada é testado." };
+    return { ...check, status: "warn", hint: "Só Linux e Windows em x86_64 são suportados: nesta plataforma nada é testado." };
   }
   return { ...check, status: "ok" };
 }
@@ -106,6 +106,8 @@ async function checkDataDir(fix: boolean): Promise<DoctorCheck> {
   } finally {
     await rm(probe, { force: true }).catch(() => {});
   }
+  // Windows has no permission bits to look at: Node always shows 666.
+  if (isWindows()) return { ...check, status: "ok", detail: `${dir}${fromEnv}` };
   // Conversations are saved there in plain text and follow the umask (see SECURITY.md).
   const mode = (await stat(dir)).mode & 0o777;
   if ((mode & 0o077) === 0) return { ...check, status: "ok", detail: `${dir}${fromEnv}` };
@@ -288,7 +290,9 @@ async function checkShell(): Promise<DoctorCheck> {
       ...check,
       status: "fail",
       detail: `${shell} não executou um comando simples: ${failure ?? "saída inesperada"}${res.stderr.trim() ? ` (${res.stderr.trim().slice(0, 300)})` : ""}`,
-      hint: "O agente usa o shell da variável SHELL (ou /bin/bash): confira se ela aponta para um shell que aceita `-c`.",
+      hint: isWindows()
+        ? "O agente usa o Windows PowerShell 5.1: confira se powershell.exe abre no terminal."
+        : "O agente usa o shell da variável SHELL (ou /bin/bash): confira se ela aponta para um shell que aceita `-c`.",
     };
   }
   if (!res.stdout.includes(`${SHELL_MARKER}-${SHELL_ACCENTS}`)) {

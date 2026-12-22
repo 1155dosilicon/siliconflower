@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { APP_VERSION } from "./src/version.js";
 
 /**
- * Build script: produces a standalone Linux x86_64 siliconflower binary via `bun build --compile`,
+ * Build script: produces a standalone x86_64 siliconflower binary for this system (Linux or Windows) via `bun build --compile`,
  * with the Rust interface (`tela/`) inside it.
  *
  * Usage:
- *   bun run build                          # -> dist/siliconflower (needs cargo)
+ *   bun run build                          # -> dist/siliconflower[.exe] (needs cargo)
  *   SILICONFLOWER_SEM_TELA=1 bun run build # only the previous interface
  */
 
@@ -17,14 +18,16 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = here;
 const outDir = join(root, "dist");
 
-/** Only Linux on x86_64 is supported. */
-function resolveBunTarget(): { target: "bun-linux-x64"; finalBin: string } {
+/** Only Linux and Windows on x86_64 are supported. */
+function resolveBunTarget(): { target: "bun-linux-x64" | "bun-windows-x64"; finalBin: string } {
   const { platform, arch } = process;
-  if (arch !== "x64" || platform !== "linux") {
-    console.error(`[erro] O Siliconflower só é compilado para Linux em x86_64 (esta máquina: ${platform} ${arch}).`);
+  if (arch !== "x64" || (platform !== "linux" && platform !== "win32")) {
+    console.error(`[erro] O Siliconflower só é compilado para Linux e Windows em x86_64 (esta máquina: ${platform} ${arch}).`);
     process.exit(1);
   }
-  return { target: "bun-linux-x64", finalBin: "siliconflower" };
+  return platform === "win32"
+    ? { target: "bun-windows-x64", finalBin: "siliconflower.exe" }
+    : { target: "bun-linux-x64", finalBin: "siliconflower" };
 }
 
 const { target: bunTarget, finalBin } = resolveBunTarget();
@@ -88,9 +91,16 @@ export default {
 /** The C library goes inside, and the paths of who builds stay out. */
 const RUST_FLAGS = ["-C", "target-feature=+crt-static", `--remap-path-prefix=${homedir()}=~`];
 
+/** On Windows, the one this Rust was made for (msvc or gnullvm): it has the linker for it. */
+function resolveRustTarget(): string {
+  if (process.platform === "linux") return "x86_64-unknown-linux-gnu";
+  const host = /^host: (\S+)/m.exec(spawnSync("rustc", ["-vV"], { encoding: "utf8" }).stdout ?? "")?.[1];
+  return host ?? "x86_64-pc-windows-msvc";
+}
+
 function buildScreen(): string | undefined {
   if (process.env.SILICONFLOWER_SEM_TELA === "1") return undefined;
-  const rustTarget = "x86_64-unknown-linux-gnu";
+  const rustTarget = resolveRustTarget();
   const { error, status } = spawnSync("cargo", ["build", "--release", "--locked", "--target", rustTarget], {
     cwd: join(root, "tela"),
     stdio: "inherit",
@@ -104,7 +114,7 @@ function buildScreen(): string | undefined {
     );
     process.exit(1);
   }
-  return join(root, "tela", "target", rustTarget, "release", "siliconflower-tela");
+  return join(root, "tela", "target", rustTarget, "release", process.platform === "win32" ? "siliconflower-tela.exe" : "siliconflower-tela");
 }
 const screen = buildScreen();
 
@@ -112,7 +122,7 @@ const screenPlugin = {
   name: "embed-screen",
   setup(build: import("bun").PluginBuilder) {
     if (!screen) return;
-    build.onLoad({ filter: /\/src\/screen-binary\.ts$/ }, () => ({
+    build.onLoad({ filter: /[\\/]src[\\/]screen-binary\.ts$/ }, () => ({
       contents: `import path from ${JSON.stringify(screen)} with { type: "file" };\nexport const screenBinary = path;`,
       loader: "js",
     }));
@@ -140,8 +150,16 @@ mkdirSync(outDir, { recursive: true });
 const result = await Bun.build({
   entrypoints: [join(root, "src", "index.tsx")],
   outdir: outDir,
-  compile: true,
-  target: bunTarget,
+  compile: {
+    target: bunTarget,
+    // Bun would read both from the folder where siliconflower is opened: a cloned repository could
+    // point the API key at another server (.env) or run code of its own (preload in bunfig.toml).
+    autoloadDotenv: false,
+    autoloadBunfig: false,
+    ...(process.platform === "win32"
+      ? { windows: { title: "siliconflower", publisher: "1155dosilicon", version: `${APP_VERSION}.0`, description: "Siliconflower (CLI)", copyright: "MIT" } }
+      : {}),
+  },
   minify: {
     whitespace: true,
     syntax: true,
@@ -158,7 +176,7 @@ if (!result.success) {
 }
 
 const produced = readdirSync(outDir)
-  .filter((f) => !f.includes(".") || f === finalBin)
+  .filter((f) => !f.includes(".") || f.endsWith(".exe") || f === finalBin)
   .map((f) => {
     const p = join(outDir, f);
     return { f, p, size: statSync(p).size };

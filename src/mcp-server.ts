@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -7,7 +6,8 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import { ConversationStore, VALID_ID } from "./services/conversations.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
 import { untilAborted } from "./abort.js";
-import { killProcessTree } from "./shell.js";
+import { terminationSignals } from "./platform.js";
+import { killProcessTree, spawnTree } from "./shell.js";
 import { log } from "./logger.js";
 import { APP_VERSION } from "./version.js";
 import { MODES } from "./modes.js";
@@ -229,16 +229,17 @@ export interface AskDeps {
   onProgress?: (line: string) => void;
 }
 
-/** Runs one `ask` in a child `siliconflower run --json` and reads its JSON line. */
+/**
+ * Runs one `ask` in a child `siliconflower run --json` and reads its JSON line. It has its own
+ * process group, so a cancel also reaches the commands the agent started.
+ */
 export function runAsk(req: AskRequest, deps: AskDeps): Promise<AskOutcome> {
   return new Promise((done) => {
     if (deps.signal?.aborted) return done({ result: null, cancelled: true });
     const [file, ...prefix] = deps.command;
-    const child = spawn(file!, [...prefix, ...buildRunArgs(req)], {
+    const child = spawnTree(file!, [...prefix, ...buildRunArgs(req)], {
       cwd: req.cwd,
       env: deps.env ?? process.env,
-      // Its own process group, so a cancel also reaches the commands the agent started.
-      detached: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -606,8 +607,7 @@ export async function startMcpServer(options: McpServerOptions = {}): Promise<vo
     void server.close();
   });
   // Each run is in its own process group: a signal to the server does not reach it.
-  const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-  for (const signal of signals) process.once(signal, () => void server.close());
+  for (const signal of ["SIGINT", ...terminationSignals()] as const) process.once(signal, () => void server.close());
   await closed;
   await server.stopRuns?.();
 }

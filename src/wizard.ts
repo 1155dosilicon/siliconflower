@@ -1,6 +1,7 @@
 import { select, input, password, editor, confirm } from "@inquirer/prompts";
 import { ALIBABA_ENDPOINTS, saveConfig, loadConfig, loadStoredConfig, isValid, configFile, configDir } from "./config.js";
 import type { AppConfig, McpServerConfig, ReasoningLevel } from "./types.js";
+import { isWindows } from "./platform.js";
 import { CHAT_MODELS, isChatModel, modelNotice } from "./providers/catalog.js";
 import { isAlibabaEndpoint, reasoningOptions } from "./reasoning.js";
 
@@ -121,7 +122,7 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
   while (addMcp) {
     const name = await input({ message: "MCP server name:", validate: (v) => (v.trim() ? true : "required") });
     const command = await input({ message: "Command:", default: "npx", validate: (v) => (v.trim() ? true : "required") });
-    const argsRaw = await input({ message: "Arguments (space-separated):", default: "-y @modelcontextprotocol/server-filesystem /" });
+    const argsRaw = await input({ message: "Arguments (space-separated):", default: `-y @modelcontextprotocol/server-filesystem ${isWindows() ? "C:/" : "/"}` });
     mcpServers[name.trim()] = {
       command: command.trim(),
       args: argsRaw.trim() ? argsRaw.trim().split(/\s+/) : [],

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -90,7 +90,7 @@ describe("ciclo de vida dos servidores MCP", () => {
     expect(mcp.status()[0]!.error).toContain("não listou as ferramentas");
   });
 
-  test("fechar encerra também o servidor por trás de um sh -c que ignora o fim do stdin", async () => {
+  test("fechar encerra também o servidor por trás de um shell que ignora o fim do stdin", async () => {
     const server = fake({ shell: true, ignoreEof: true });
     const mcp = await connected(server);
     expect(server.alive()).toHaveLength(1);
@@ -197,7 +197,7 @@ describe("ciclo de vida dos servidores MCP", () => {
 });
 
 describe("stdout e encerramento da CLI", () => {
-  async function cli(args: string, opts: { servers?: Record<string, McpServerConfig>; provider?: FakeProvider; pipe?: string } = {}) {
+  async function cli(args: string, opts: { servers?: Record<string, McpServerConfig>; provider?: FakeProvider; slowReader?: boolean } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "sf-mcp-cli-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     mkdirSync(join(dir, "data"));
@@ -208,11 +208,12 @@ describe("stdout e encerramento da CLI", () => {
     );
     const env: NodeJS.ProcessEnv = { ...process.env, SILICONFLOWER_DATA_DIR: join(dir, "data"), SILICONFLOWER_NO_UPDATE_CHECK: "1" };
     for (const name of ["MODEL", "BASE_URL", "API_KEY"]) delete env[`SILICONFLOWER_${name}`];
-    const child: ChildProcess = spawn("bash", ["-c", `${opts.pipe ? "" : "exec "}"${process.execPath}" "${ENTRY}" ${args}${opts.pipe ?? ""}`], {
-      cwd: join(dir, "projeto"),
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const options: SpawnOptions = { cwd: join(dir, "projeto"), env, stdio: ["pipe", "pipe", "pipe"] };
+    // The slow reader is another program, joined by the pipe of the system shell (sh or cmd.exe).
+    const reader = `"${process.execPath}" -e "setTimeout(() => process.stdin.pipe(process.stdout), 2500)"`;
+    const child: ChildProcess = opts.slowReader
+      ? spawn(`"${process.execPath}" "${ENTRY}" ${args} | ${reader}`, { ...options, shell: true })
+      : spawn(process.execPath, [ENTRY, ...args.split(" ")], options);
     cleanups.push(() => child.kill("SIGKILL"));
     const output = { stdout: "", stderr: "" };
     child.stdout!.on("data", (chunk) => { output.stdout += chunk; });
@@ -231,7 +232,7 @@ describe("stdout e encerramento da CLI", () => {
   };
 
   test("run --json chega inteiro a um leitor lento", async () => {
-    const run = await cli("run --json oi", { provider: await provider({ kind: "text", text: "x".repeat(300_000) }), pipe: " | (sleep 2.5; cat)" });
+    const run = await cli("run --json oi", { provider: await provider({ kind: "text", text: "x".repeat(300_000) }), slowReader: true });
     run.child.stdin!.end();
     await run.closed;
     expect((JSON.parse(run.output.stdout) as { text: string }).text).toHaveLength(300_000);
@@ -252,7 +253,8 @@ describe("stdout e encerramento da CLI", () => {
     expect((await Promise.all(runs.map((r) => r.exit))).map((e) => e.code)).toEqual([0, 0]);
   }, 20_000);
 
-  test("Ctrl+C enquanto o MCP conecta responde em JSON e encerra o servidor", async () => {
+  // Windows has no signal to send: kill() ends the process at once.
+  test.skipIf(process.platform === "win32")("Ctrl+C enquanto o MCP conecta responde em JSON e encerra o servidor", async () => {
     const server = fake({ ignoreEof: true });
     server.control({ hang: ["initialize"] });
     const run = await cli("run --json oi", { servers: { x: server.config } });

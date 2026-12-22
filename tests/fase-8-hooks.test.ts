@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { hookBlockReason, hooksOverview, resolveHooks } from "../src/core/hooks.js";
 import { AgentSession } from "../src/session.js";
 import type { AppConfig, StreamEvent } from "../src/types.js";
+import { isWin } from "./helpers/processes.js";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -57,7 +58,9 @@ describe("Fase 8 — hooks de ciclo de vida", () => {
     const cwd = tempDir();
     const out = join(cwd, "prompt.txt");
     // Allows "deixa" and blocks anything else with a custom reason.
-    const command = `printf '%s' "$SILICONFLOWER_PROMPT" > "${out}"; case "$SILICONFLOWER_PROMPT" in deixa*) exit 0;; *) printf 'block: bloqueado pelo gancho (%s)' "$SILICONFLOWER_PROMPT";; esac`;
+    const command = isWin
+      ? `[IO.File]::WriteAllText('${out}', $env:SILICONFLOWER_PROMPT); if ($env:SILICONFLOWER_PROMPT -like 'deixa*') { exit 0 }; "block: bloqueado pelo gancho ($env:SILICONFLOWER_PROMPT)"`
+      : `printf '%s' "$SILICONFLOWER_PROMPT" > "${out}"; case "$SILICONFLOWER_PROMPT" in deixa*) exit 0;; *) printf 'block: bloqueado pelo gancho (%s)' "$SILICONFLOWER_PROMPT";; esac`;
     const { session, events, calls } = makeSession(cwd, { onPromptSubmit: command });
     try {
       await session.send("proibido");
@@ -80,7 +83,7 @@ describe("Fase 8 — hooks de ciclo de vida", () => {
   test("onTurnEnd recebe o status do turno (completed, error, cancelled, limit)", async () => {
     const cwd = tempDir();
     const out = join(cwd, "turnos.log");
-    const command = `printf '%s\\n' "$SILICONFLOWER_TURN_STATUS" >> "${out}"`;
+    const command = isWin ? `Add-Content '${out}' $env:SILICONFLOWER_TURN_STATUS` : `printf '%s\\n' "$SILICONFLOWER_TURN_STATUS" >> "${out}"`;
     let releaseCancel = () => {};
     const cancelledGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
     const { session } = makeSession(cwd, { onTurnEnd: command }, [
@@ -109,7 +112,7 @@ describe("Fase 8 — hooks de ciclo de vida", () => {
       releaseCancel();
       await running;
       await session.send("quatro");
-      expect(readFileSync(out, "utf8").trim().split("\n")).toEqual(["completed", "error", "cancelled", "limit"]);
+      expect(readFileSync(out, "utf8").trim().split(/\r?\n/)).toEqual(["completed", "error", "cancelled", "limit"]);
     } finally {
       await session.close();
     }
@@ -118,7 +121,7 @@ describe("Fase 8 — hooks de ciclo de vida", () => {
   test("onCompact recebe SILICONFLOWER_COMPACT_MODE e SILICONFLOWER_DROPPED_MESSAGES (semântico e determinístico)", async () => {
     const cwd = tempDir();
     const out = join(cwd, "compact.log");
-    const hooks = { onCompact: `printf '%s|%s\\n' "$SILICONFLOWER_COMPACT_MODE" "$SILICONFLOWER_DROPPED_MESSAGES" >> "${out}"` };
+    const hooks = { onCompact: isWin ? `Add-Content '${out}' "$env:SILICONFLOWER_COMPACT_MODE|$env:SILICONFLOWER_DROPPED_MESSAGES"` : `printf '%s|%s\\n' "$SILICONFLOWER_COMPACT_MODE" "$SILICONFLOWER_DROPPED_MESSAGES" >> "${out}"` };
     const make = (summarize: () => Promise<string | undefined>) =>
       new AgentSession({ ...BASE, contextTokens: 8000, hooks }, {}, {
         cwd,
@@ -143,7 +146,7 @@ describe("Fase 8 — hooks de ciclo de vida", () => {
     expect(fallback.method).toBe("deterministic");
     await fallbackSession.close();
 
-    const lines = readFileSync(out, "utf8").trim().split("\n");
+    const lines = readFileSync(out, "utf8").trim().split(/\r?\n/);
     expect(lines.some((line) => line.startsWith("semantic|") && Number(line.split("|")[1]) > 0)).toBe(true);
     // Deterministic compression trims the content even when no message is removed (dropped = 0).
     expect(lines.some((line) => line.startsWith("deterministic|") && /^\d+$/.test(line.split("|")[1] ?? ""))).toBe(true);

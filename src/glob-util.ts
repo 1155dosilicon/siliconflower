@@ -1,6 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { isPathBlocked } from "./fs-util.js";
+import { blockedInside } from "./fs-util.js";
 
 /** Splits `a,b{c,d}` at the commas outside nested braces. */
 function splitAlternatives(content: string): string[] {
@@ -143,6 +143,7 @@ export async function search(root: string, pattern: string, includeHidden = fals
   const results: string[] = [];
   const re = globToRegex(pattern);
   const limit = 1000;
+  const blocked = blockedInside(root);
 
   async function walk(dir: string, depth: number) {
     if (results.length >= limit || signal?.aborted) return;
@@ -159,7 +160,7 @@ export async function search(root: string, pattern: string, includeHidden = fals
       if (!includeHidden && e.name.startsWith(".") && e.name !== ".") continue;
       const full = join(dir, e.name);
       // Not even the names inside /etc, .ssh, System32...: the same rule as the path given.
-      if (isPathBlocked(full)) continue;
+      if (blocked(full)) continue;
       const rel = relative(root, full).replace(/\\/g, "/");
       if (re.test(rel)) results.push(full);
       if (e.isDirectory()) {

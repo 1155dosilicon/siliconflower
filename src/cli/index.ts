@@ -3,6 +3,7 @@ import { createInterface } from "node:readline/promises";
 import { renderLogo } from "../ascii.js";
 import { getWorkspaceDataDir } from "../fs-util.js";
 import { log } from "../logger.js";
+import { terminationSignals } from "../platform.js";
 import { ConversationStore } from "../services/conversations.js";
 import { AgentSession, type SessionOverrides, type SessionQuestion } from "../session.js";
 import type { AppConfig } from "../types.js";
@@ -98,7 +99,7 @@ async function askInlineQuestion(question: SessionQuestion, styler = createStyle
 }
 
 /**
- * Starts the interactive terminal CLI (Linux, pure ANSI, continuous scrollback).
+ * Starts the interactive terminal CLI (pure ANSI, continuous scrollback).
  */
 export async function startCli(
   config: AppConfig,
@@ -231,8 +232,7 @@ export async function startCli(
     session.cancel();
     void shutdown().finally(() => process.exit(0));
   };
-  process.once("SIGTERM", onTerminate);
-  process.once("SIGHUP", onTerminate);
+  for (const signal of terminationSignals()) process.once(signal, onTerminate);
 
   try {
     for (;;) {
@@ -299,8 +299,7 @@ export async function startCli(
       refreshCommands();
     }
   } finally {
-    process.off("SIGTERM", onTerminate);
-    process.off("SIGHUP", onTerminate);
+    for (const signal of terminationSignals()) process.off(signal, onTerminate);
     await shutdown();
     await log("info", "=== siliconflower CLI encerrado ===");
   }

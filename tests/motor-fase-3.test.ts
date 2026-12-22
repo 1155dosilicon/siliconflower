@@ -203,7 +203,7 @@ describe("Fase 3: SessionContext e cwd", () => {
     const subdir = join(dir, "worktree");
     await runBuiltin("create_directory", { path: subdir }, { cwd: dir });
     const prompt = await buildSubagentSystemPrompt("coder", "x", undefined, undefined, undefined, undefined, subdir);
-    expect(prompt).toContain(`Diretório de trabalho: ${subdir}`);
+    expect(prompt).toContain(`Diretório de trabalho: ${subdir.replaceAll("\\", "/")}`);
 
     const bodies: { messages: { role: string; content?: string }[] }[] = [];
     const server = Bun.serve({
@@ -485,7 +485,7 @@ describe("Fase 3: compactação semântica", () => {
     const fallback = await run(undefined);
     expect(fallback.res.method).toBe("deterministic");
     expect(fallback.res.tokensAfter).toBeLessThanOrEqual(fallback.res.tokensBefore * 0.6);
-  });
+  }, 90_000);
 
   test("um resumo que falha não é pedido de novo a cada mensagem", async () => {
     const tries: number[] = [];

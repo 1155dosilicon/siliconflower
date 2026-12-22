@@ -31,7 +31,7 @@ import { missingPathHint } from "./services/path-hint.js";
 import { knownSecrets, redactKnownSecrets } from "./config.js";
 import { MAX_TOOL_OUTPUT_CHARS, processToolOutput } from "./context.js";
 import { tailLogs } from "./logger.js";
-import { getShellLabel } from "./platform.js";
+import { getShellLabel, isWindows } from "./platform.js";
 import { resolveMcpToolName, toolNotFoundMessage, type McpManager } from "./mcp.js";
 import { isElevationAllowed, isReadOnlyMcpTool } from "./tool-policy.js";
 import type { AppConfig, McpTool, Mode, ReasoningLevel, TodoItem, ToolResult } from "./types.js";
@@ -1433,7 +1433,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   },
   {
     name: "execute_command",
-    description: `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos. sudo não funciona: para administrador, use pkexec, que pede a senha ao usuário em uma janela (2 min para digitá-la; depois, até 30 min para terminar).`,
+    description: isWindows()
+      ? `Executa um comando no ${getShellLabel()}, sem perfil e sem interação (não existem &&, ||, ?: nem ??; use ';' ou if ($?) { ... }). Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos. Roda com as permissões do usuário: se for preciso administrador, mostre o comando para ele mesmo rodar.`
+      : `Executa um comando em ${getShellLabel()}, com -c, sem carregar .bashrc/.zshrc/.profile e sem interação. Retorna o código de saída, stdout e stderr. Use runInBackground=true para o que pode passar de 2 minutos. sudo não funciona: para administrador, use pkexec, que pede a senha ao usuário em uma janela (2 min para digitá-la; depois, até 30 min para terminar).`,
     inputSchema: {
       type: "object",
       properties: {

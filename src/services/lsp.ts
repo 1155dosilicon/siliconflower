@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { access, constants, readFile, stat } from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { log } from "../logger.js";
-import { killProcessTree, withoutSecrets } from "../shell.js";
+import { executableCandidates, withExtensions } from "../platform.js";
+import { killProcessTree, spawnTree, withoutSecrets } from "../shell.js";
 import { APP_VERSION } from "../version.js";
 
 /**
@@ -104,26 +105,15 @@ export function resetExecutableCache(): void {
 async function findExecutable(command: string): Promise<string | null> {
   if (executableCache.has(command)) return executableCache.get(command) ?? null;
   let found: string | null = null;
-  if (command.includes("/")) {
+  for (const candidate of command.includes("/") || command.includes(sep) ? withExtensions(command) : executableCandidates(command)) {
     try {
-      await access(command, constants.X_OK);
-      if ((await stat(command)).isFile()) found = command;
-    } catch {
-      /* not executable */
-    }
-  } else {
-    for (const dir of (process.env.PATH ?? "").split(":")) {
-      if (!dir) continue;
-      const candidate = join(dir, command);
-      try {
-        await access(candidate, constants.X_OK);
-        if ((await stat(candidate)).isFile()) {
-          found = candidate;
-          break;
-        }
-      } catch {
-        /* keep looking */
+      await access(candidate, constants.X_OK);
+      if ((await stat(candidate)).isFile()) {
+        found = candidate;
+        break;
       }
+    } catch {
+      /* not there, or not executable: keep looking */
     }
   }
   executableCache.set(command, found);
@@ -211,11 +201,10 @@ class LspClient {
     }
   ) {
     this.commandLabel = `${basename(opts.command)}`;
-    this.proc = spawn(opts.command, opts.args, {
+    this.proc = spawnTree(opts.command, opts.args, {
       cwd: opts.rootDir,
       env: { ...withoutSecrets(), ...(opts.env ?? {}) },
       stdio: ["pipe", "pipe", "pipe"],
-      detached: true,
     });
     this.proc.stdout?.on("data", (chunk: Buffer) => this.onData(chunk));
     this.proc.stderr?.on("data", (chunk: Buffer) => {

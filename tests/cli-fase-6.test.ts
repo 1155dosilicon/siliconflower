@@ -14,6 +14,7 @@ import { AgentSession } from "../src/session.js";
 import { runBuiltin } from "../src/tools.js";
 import type { ChatOptions } from "../src/llm.js";
 import type { AppConfig, StreamEvent, ToolResult } from "../src/types.js";
+import { isWin } from "./helpers/processes.js";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -232,7 +233,7 @@ describe("Fase 6 — autocomplete de @arquivo e /comando", () => {
 describe("Fase 6 — streaming de saída e progresso", () => {
   test("runShell entrega chunks em tempo real via onOutput", async () => {
     const chunks: string[] = [];
-    const res = await runShell("printf 'linha1\\nlinha2\\n'", {
+    const res = await runShell(isWin ? "echo linha1; echo linha2" : "printf 'linha1\\nlinha2\\n'", {
       onOutput: (_stream, chunk) => chunks.push(chunk),
     });
     expect(res.exitCode).toBe(0);

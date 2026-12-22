@@ -1,18 +1,23 @@
 #!/usr/bin/env node
 /**
- * Linux install launcher -> scripts/install.sh
+ * Install launcher: Linux -> scripts/install.sh; Windows -> scripts/install.ps1
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-if (process.platform !== "linux") {
-  console.error("O Siliconflower suporta apenas Linux x86_64.");
+const here = dirname(fileURLToPath(import.meta.url));
+const installers = {
+  linux: ["bash", join(here, "install.sh")],
+  win32: ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(here, "install.ps1")],
+};
+const installer = installers[process.platform];
+if (!installer) {
+  console.error("O Siliconflower suporta apenas Linux e Windows em x86_64.");
   process.exit(1);
 }
 
-const here = dirname(fileURLToPath(import.meta.url));
-const result = spawnSync("bash", [join(here, "install.sh")], {
+const result = spawnSync(installer[0], installer.slice(1), {
   stdio: "inherit",
   shell: false,
 });

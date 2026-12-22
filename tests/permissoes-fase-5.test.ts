@@ -68,7 +68,14 @@ describe("avaliação de regras de permissão", () => {
     expect(evaluateToolPermission({ allow: ["path:src/**"] }, request("write_file", { path: "src/a/b.ts" })).decision).toBe("allow");
     expect(evaluateToolPermission({ allow: ["path:src/**"] }, request("write_file", { path: "docs/a.md" })).decision).toBe("allow");
     expect(evaluateToolPermission({ deny: ["path:*.env"] }, request("write_file", { path: "/projeto/.env" })).decision).toBe("deny");
-    expect(evaluateToolPermission({ deny: ["path:/etc/**"] }, request("read_file", { path: "/etc/passwd" })).decision).toBe("deny");
+    // A rule that starts with "/" is an absolute path, and on Windows those start with the drive.
+    if (process.platform !== "win32") expect(evaluateToolPermission({ deny: ["path:/etc/**"] }, request("read_file", { path: "/etc/passwd" })).decision).toBe("deny");
+    if (process.platform === "win32") {
+      const denied = (rule: string, path: string) => evaluateToolPermission({ deny: [rule] }, { ...request("read_file", { path }), cwd: "C:\\proj" }).decision === "deny";
+      expect(denied("path:C:/Users/x/**", "c:\\users\\X\\a")).toBe(true);
+      expect(denied("path:C:/Users/x/**", "C:\\Users\\y\\a")).toBe(false);
+      for (const path of [".env", ".ENV", ".env::$DATA", ".env.", "\\\\?\\C:\\proj\\.env", "\\\\localhost\\c$\\proj\\.env"]) expect([path, denied("path:**/.env", path)]).toEqual([path, true]);
+    }
     // destination/source of move_path also count as paths.
     expect(evaluateToolPermission({ deny: ["path:segredo/**"] }, request("move_path", { source: "a", destination: "segredo/b" })).decision).toBe("deny");
   });

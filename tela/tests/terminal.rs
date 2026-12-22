@@ -1,5 +1,6 @@
 //! A tela de verdade dentro de um terminal de verdade (tmux, num servidor só
 //! do teste). Sem tmux instalado, estes testes são pulados.
+#![cfg(unix)]
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};

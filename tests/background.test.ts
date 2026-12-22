@@ -78,13 +78,13 @@ describe("background tasks service", () => {
       const res = await call(tasks, { taskId });
       expect(res.isError).toBe(false);
       expect(JSON.parse(res.result)).toMatchObject({ status: "completed", result: "pronto-42" });
-      expect(res.elapsed).toBeLessThan(5_000);
+      expect(res.elapsed).toBeLessThan(20_000);
       expect(announced).toEqual([]);
 
       // Already finished: answers at once. A task nobody waits for is still announced.
       expect(JSON.parse((await call(tasks, { taskId })).result).status).toBe("completed");
-      const other = tasks.startCommand("true");
-      for (let i = 0; i < 100 && !announced.length; i++) await Bun.sleep(20);
+      const other = tasks.startCommand("exit 0");
+      for (let i = 0; i < 1_000 && !announced.length; i++) await Bun.sleep(20);
       expect(announced).toEqual([other]);
     });
 

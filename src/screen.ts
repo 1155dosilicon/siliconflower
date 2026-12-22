@@ -3,12 +3,14 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { getGlobalDataDir, tempSiblingPath } from "./fs-util.js";
+import { isWindows } from "./platform.js";
 import { screenBinary } from "./screen-binary.js";
 
 /** Missing in the types of this version of Bun. */
 type ExecProcess = NodeJS.Process & { execve(file: string, args: string[], env: Record<string, string>): never };
 
 const PREFIX = "siliconflower-tela-";
+const SUFFIX = isWindows() ? ".exe" : "";
 
 /**
  * Puts the program in `dir`, under a name that has its hash, and returns the path. What is
@@ -16,7 +18,7 @@ const PREFIX = "siliconflower-tela-";
  * interface still running from one of them is not affected.
  */
 export async function extractScreen(bytes: Uint8Array, dir: string): Promise<string> {
-  const path = join(dir, PREFIX + createHash("sha256").update(bytes).digest("hex").slice(0, 16));
+  const path = join(dir, PREFIX + createHash("sha256").update(bytes).digest("hex").slice(0, 16) + SUFFIX);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const current = await readFile(path).catch(() => undefined);
   if (!current || Buffer.compare(current, bytes) !== 0) {
@@ -30,7 +32,7 @@ export async function extractScreen(bytes: Uint8Array, dir: string): Promise<str
     }
   }
   for (const name of await readdir(dir)) {
-    if (/^siliconflower-tela-[0-9a-f]{16}$/.test(name) && name !== basename(path)) await rm(join(dir, name), { force: true }).catch(() => {});
+    if (/^siliconflower-tela-[0-9a-f]{16}(\.exe)?$/.test(name) && name !== basename(path)) await rm(join(dir, name), { force: true }).catch(() => {});
   }
   return path;
 }
@@ -51,14 +53,21 @@ export function hasScreen(): boolean {
 /**
  * Opens the Rust interface in place of this process, so that the terminal, the signals and
  * Ctrl+Z reach it directly. It starts this same binary again as its engine (`bridge.ts`).
- * Only returns by throwing.
+ * Only returns by throwing. Windows cannot replace a process: this one waits, out of the way,
+ * and leaves with the same code.
  */
 export async function openScreen(args: string[]): Promise<void> {
   const path = await extractScreen(await readFile(screenBinary!), join(getGlobalDataDir(), "bin"));
   checkScreen(path);
   const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
+  env.SILICONFLOWER_ENGINE = process.execPath;
   try {
-    (process as ExecProcess).execve(path, ["siliconflower", ...args], { ...env, SILICONFLOWER_ENGINE: process.execPath });
+    if (isWindows()) {
+      const { error, status } = spawnSync(path, args, { stdio: "inherit", env });
+      if (error) throw error;
+      process.exit(status ?? 1);
+    }
+    (process as ExecProcess).execve(path, ["siliconflower", ...args], env);
   } catch (e) {
     throw new Error(`não consegui abrir a tela (${path}): ${e instanceof Error ? e.message : String(e)}. A pasta ${dirname(path)} precisa permitir programas.`);
   }

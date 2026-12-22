@@ -1,10 +1,10 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { settleWithin } from "./abort.js";
-import { killProcessTree, processGroupAlive } from "./shell.js";
+import { killProcessTree, killTreeNow, processGroupAlive, spawnTree } from "./shell.js";
 
 /** After stdin closes, how long a server has to leave by itself before being killed. */
 const EXIT_GRACE_MS = 2_000;
@@ -16,9 +16,7 @@ const liveGroups = new Set<number>();
 let exitHookInstalled = false;
 
 function killLiveGroups(): void {
-  for (const pid of liveGroups) {
-    try { process.kill(-pid, "SIGTERM"); } catch { /* already gone */ }
-  }
+  for (const pid of liveGroups) killTreeNow(pid);
 }
 
 export interface StdioServerParams {
@@ -51,11 +49,10 @@ export class StdioTransport implements Transport {
   start(): Promise<void> {
     if (this.child) throw new Error("StdioTransport já iniciado");
     return new Promise<void>((resolve, reject) => {
-      const child = spawn(this.params.command, this.params.args, {
+      const child = spawnTree(this.params.command, this.params.args, {
         cwd: this.params.cwd,
         env: this.params.env,
         stdio: ["pipe", "pipe", "pipe"],
-        detached: true,
       });
       this.child = child;
       const pid = child.pid;

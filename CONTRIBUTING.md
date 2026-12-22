@@ -20,7 +20,7 @@ SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts  # o 
 bun start       # roda sem compilar, com a tela anterior
 ```
 
-Requisitos: Linux em x86_64 (sem Windows, macOS nem ARM), Bun (recomendado) ou Node com `tsx`; Rust para a tela (`tela/`) e para o `bun run build`; `tmux` para os testes dela (sem ele, são pulados). Requisitos e convenções de sistema em [docs/PLATAFORMAS.md](docs/PLATAFORMAS.md). O CI roda typecheck, testes e build em `ubuntu-24.04`.
+Requisitos: Linux ou Windows em x86_64 (sem macOS nem ARM), Bun (recomendado) ou Node com `tsx`; Rust para a tela (`tela/`) e para o `bun run build`; no Linux, `tmux` para os testes dela (sem ele, são pulados). Requisitos e convenções de sistema em [docs/PLATAFORMAS.md](docs/PLATAFORMAS.md). O CI roda typecheck, testes e build em `ubuntu-24.04` e `windows-2025`.
 
 O mapa do código, os comandos e as regras que já evitaram bugs estão em [AGENTS.md](AGENTS.md). A arquitetura detalhada está em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -35,7 +35,7 @@ O mapa do código, os comandos e as regras que já evitaram bugs estão em [AGEN
 ## Fluxo de pull request
 
 1. Para contribuições externas, faça um fork e crie uma branch a partir de `main`, abrindo PR com o CI verde.
-2. `bun run typecheck` e `bun test` precisam passar.
+2. `bun run typecheck` e `bun test` (no Windows, `bun test --timeout 30000`) precisam passar.
 3. Adicione ou atualize testes do comportamento alterado. Correções de bug ganham um teste em `tests/regressions.test.ts`.
 4. Registre a mudança em `CHANGELOG.md`, seção `[Unreleased]`, com **uma linha** por item. O CI recusa mudanças em `src/`, `scripts/`, `bin/` ou `tela/src/` sem linha no CHANGELOG; refatorações e testes que não afetam ninguém levam `[skip changelog]` na mensagem do commit.
 5. Confira as docs, mesmo que não precisem mudar: o template do PR lista quais. `tests/docs-sync.test.ts` pega versão, ferramentas e comandos fora do README.
@@ -56,7 +56,8 @@ bun run build && mkdir -p dist/release && cp dist/siliconflower dist/release/sil
 (cd dist/release && sha256sum siliconflower-linux-x64 > SHA256SUMS)
 git push origin main vX.Y.Z
 bun scripts/release-notes.ts vX.Y.Z > dist/release/notas.md
-gh release create vX.Y.Z --latest --title "Siliconflower X.Y.Z" --notes-file dist/release/notas.md dist/release/siliconflower-linux-x64 dist/release/SHA256SUMS
+# falta o Windows: gere lá o dist/siliconflower.exe, copie-o como dist/release/siliconflower-windows-x64.exe e refaça o SHA256SUMS com os dois
+gh release create vX.Y.Z --latest --title "Siliconflower X.Y.Z" --notes-file dist/release/notas.md dist/release/siliconflower-linux-x64 dist/release/siliconflower-windows-x64.exe dist/release/SHA256SUMS
 ```
 
 Depois, baixe o que foi publicado, atualize uma cópia separada e abra a tela.

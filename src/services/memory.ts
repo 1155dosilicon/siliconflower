@@ -1,6 +1,7 @@
 import { readFile, writeFile, unlink, readdir, access } from "fs/promises";
 import { join, resolve, basename } from "path";
 import { ensureDir, getWorkspaceDataDir, getGlobalDataDir } from "../fs-util.js";
+import { isWindows } from "../platform.js";
 import { findProject, readProjectInstructions, PROJECT_MARKERS, DEFAULT_MARKER, type ProjectInfo } from "../project.js";
 
 export type MemoryType = "user" | "feedback" | "project" | "reference";
@@ -42,7 +43,8 @@ export function noProjectMessage(cwd: string): string {
 
 export function fileNameFor(name: string): string {
   const base = name.replace(/[^a-zA-Z0-9_-]/g, "_").toLowerCase();
-  return `${base}.md`;
+  // To Windows `memory.md` is the index, MEMORY.md, which is written next and would erase it.
+  return isWindows() && base === "memory" ? "memory_.md" : `${base}.md`;
 }
 
 /** Frontmatter values must stay on one line, otherwise the file can't be parsed back. */

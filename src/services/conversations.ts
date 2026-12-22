@@ -58,7 +58,8 @@ function validSnapshot(value: any): SnapshotInfo | undefined {
   // The hash goes to the git command line.
   if (typeof value?.tree !== "string" || !/^[0-9a-f]{40,64}$/.test(value.tree)) return undefined;
   if (typeof value.repoRoot !== "string" || typeof value.capturedAt !== "number") return undefined;
-  return { tree: value.tree, repoRoot: value.repoRoot, capturedAt: value.capturedAt };
+  const lf = Array.isArray(value.lf) ? value.lf.filter((path: unknown) => typeof path === "string") : undefined;
+  return { tree: value.tree, repoRoot: value.repoRoot, capturedAt: value.capturedAt, ...(lf ? { lf } : {}) };
 }
 
 export function newRevision(): string {

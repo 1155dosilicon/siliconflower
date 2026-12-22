@@ -45,7 +45,7 @@ describe("Fase 4: grep_content com ripgrep, .gitignore e opções", () => {
     const dir = await makeGrepTree();
     for (const useRipgrep of [true, false]) {
       const matches = await searchContent({ basePath: dir, pattern: "needle", useRipgrep });
-      const files = matches.map((m) => m.file.replace(dir, "")).sort();
+      const files = matches.map((m) => m.file.replace(dir, "").replaceAll("\\", "/")).sort();
       expect(files).toEqual(["/src/a.ts", "/src/a.ts", "/src/b.ts"]);
       expect(files.some((f) => f.includes("ignored") || f.includes("node_modules") || f.includes(".log") || f.includes(".hidden"))).toBe(false);
     }
@@ -81,7 +81,7 @@ describe("Fase 4: grep_content com ripgrep, .gitignore e opções", () => {
     const dir = await makeGrepTree();
     for (const useRipgrep of [true, false]) {
       const matches = await searchContent({ basePath: dir, pattern: "needle", filesOnly: true, useRipgrep });
-      expect(matches.map((m) => m.file.replace(dir, "")).sort()).toEqual(["/src/a.ts", "/src/b.ts"]);
+      expect(matches.map((m) => m.file.replace(dir, "").replaceAll("\\", "/")).sort()).toEqual(["/src/a.ts", "/src/b.ts"]);
       expect(matches.every((m) => m.line === 0 && m.content === "")).toBe(true);
     }
     const res = await runBuiltin("grep_content", { path: dir, pattern: "needle", filesOnly: true });

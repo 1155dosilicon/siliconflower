@@ -1,4 +1,4 @@
-# Typecheck, tests (TypeScript and Rust) and standalone build on Linux x86_64.
+# Typecheck, tests (TypeScript and Rust) and standalone build on Linux and Windows x86_64.
 name: CI
 
 on:
@@ -80,4 +80,47 @@ jobs:
         with:
           name: siliconflower-linux-x64
           path: dist/siliconflower
+          retention-days: 7
+
+  windows:
+    name: windows-x64
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Interface (Rust)
+        working-directory: tela
+        shell: bash
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo build --locked
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        # PowerShell takes a second or more to open, and many tests open several.
+        run: bun test --timeout 30000
+
+      - name: Build CLI
+        run: bun run build
+
+      - name: Test the binary
+        env:
+          SILICONFLOWER_TEST_BINARY: dist/siliconflower.exe
+        run: bun test --timeout 30000 tests/binary.test.ts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: siliconflower-windows-x64
+          path: dist/siliconflower.exe
           retention-days: 7

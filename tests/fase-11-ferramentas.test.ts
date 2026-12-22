@@ -10,11 +10,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { LspManager, resetExecutableCache } from "../src/services/lsp.js";
 import { SnapshotManager } from "../src/services/snapshot.js";
 import { runBuiltin } from "../src/tools.js";
 import { resetRipgrepCache, searchContent } from "../src/grep.js";
+import { isWin } from "./helpers/processes.js";
 
 const dirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -119,6 +120,13 @@ function writeFakeLsp(dir: string): string {
 }
 
 function writeFakeRg(dir: string, marker: string, sleepSeconds: number, emitMatch = true): string {
+  if (isWin) {
+    const program = join(dir, "rg.js");
+    const line = JSON.stringify({ type: "match", data: { path: { text: "needle.txt" }, line_number: 1, lines: { text: "needle" } } });
+    writeFileSync(program, `require("fs").appendFileSync(${JSON.stringify(marker)}, process.pid + "\\n");${emitMatch ? `console.log(${JSON.stringify(line)});` : ""}setTimeout(() => {}, ${sleepSeconds * 1000});`);
+    writeFileSync(join(dir, "rg.cmd"), `@"${process.execPath}" "${program}"\r\n`);
+    return join(dir, "rg.cmd");
+  }
   const script = join(dir, "rg");
   const matchLine = `printf '%s\\n' '{"type":"match","data":{"path":{"text":"needle.txt"},"line_number":1,"lines":{"text":"needle"}}}'\n`;
   writeFileSync(
@@ -134,7 +142,7 @@ ${emitMatch ? matchLine : ""}sleep ${sleepSeconds}
 
 function withPathPrefix<T>(dir: string, run: () => Promise<T>): Promise<T> {
   const oldPath = process.env.PATH;
-  process.env.PATH = `${dir}:${oldPath ?? ""}`;
+  process.env.PATH = `${dir}${delimiter}${oldPath ?? ""}`;
   resetRipgrepCache();
   return run().finally(() => {
     if (oldPath === undefined) delete process.env.PATH;

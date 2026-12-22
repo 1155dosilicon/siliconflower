@@ -554,7 +554,8 @@ impl App {
         let (antes, cursor) = (self.entrada.len(), self.cursor);
         let (mut lembrou, escolhia) = (false, self.escolhendo());
         match k.code {
-            KeyCode::Char('v') if ctrl => self.pedidos.push(Pedido::Colar(Area::Copia)),
+            // no Windows Terminal o Ctrl+V é dele, e ele só cola texto
+            KeyCode::Char('v') if ctrl || cfg!(windows) && alt => self.pedidos.push(Pedido::Colar(Area::Copia)),
             KeyCode::Char('d') if ctrl && self.entrada.is_empty() => self.sair = true,
             KeyCode::Char('d') if ctrl => self.apagar(self.cursor..self.depois()),
             KeyCode::Char('a') if ctrl => self.cursor = self.comeco_da_linha(),
@@ -948,6 +949,11 @@ impl App {
             ("/sair" | "/exit" | "/quit" | "/q", _) => {
                 self.sair = true;
                 return;
+            }
+            ("/ajuda", _) if cfg!(windows) => {
+                return self.nota(
+                    AJUDA.replace("vira anexo.", "vira anexo.\n  No Windows Terminal, o Ctrl+V só cola texto: para uma imagem, use Alt+V."),
+                );
             }
             ("/ajuda", _) => return self.nota(AJUDA.into()),
             ("/copiar", o) => return self.comando_copiar(o, agora),
@@ -1452,7 +1458,7 @@ fn escolha(p: &Pergunta, t: &str) -> Option<usize> {
 
 const AJUDA: &str = "\
 Escrever
-  Enter envia. Alt+Enter, Ctrl+J ou \\ no fim e Enter: linha nova.
+  Enter envia. Ctrl+J, Alt+Enter ou \\ no fim e Enter: linha nova.
   Durante uma resposta, o que você envia ajusta o que está sendo feito.
   / no começo abre os comandos, @ abre os arquivos. Setas escolhem, Tab completa, Esc fecha.
   Seta para cima traz o que você já enviou.
@@ -1922,7 +1928,9 @@ mod tests {
         let p = pedidos(&mut a);
         assert!(p.iter().all(|p| matches!(p, Envia::Command { .. })) && p.len() == 3, "{p:?}");
         a.mandar("/etc/hosts tem o quê?".into(), Instant::now());
-        a.mandar("/tmp".into(), Instant::now());
+        // uma pasta que existe na raiz: `/tmp`, ou a primeira do caminho deste projeto no Windows
+        let raiz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).components().nth(2).unwrap().as_os_str().to_str().unwrap();
+        a.mandar(if cfg!(windows) { format!("/{raiz}") } else { "/tmp".into() }, Instant::now());
         assert!(matches!(&pedidos(&mut a)[..], [Envia::Send { .. }, Envia::Steer { .. }]));
     }
 

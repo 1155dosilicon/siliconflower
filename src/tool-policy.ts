@@ -1,4 +1,7 @@
-import { isAbsolute, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { plainWindowsPath } from "./fs-util.js";
+import { isWindows } from "./platform.js";
 import type { McpTool, Mode, PermissionRules } from "./types.js";
 import { globToRegex } from "./glob-util.js";
 import { commandRisk, usesTerminalElevation } from "./command-risk.js";
@@ -132,24 +135,38 @@ function matchesWildcard(pattern: string, value: string): boolean {
   return wildcardRegex(pattern).test(value);
 }
 
+/** Short names of Windows (`SEGRED~1`) written in full; a file that does not exist yet, by its folder. */
+function withoutShortNames(path: string): string {
+  if (!isWindows() || !/~\d/.test(path)) return path;
+  try {
+    return realpathSync.native(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(withoutShortNames(parent), basename(path));
+  }
+}
+
 function pathCandidates(value: string, cwd: string): { abs: string; rel: string } {
-  const abs = isAbsolute(value) ? resolve(value) : resolve(cwd, value);
-  const rel = relative(cwd, abs).replace(/\\/g, "/");
+  const plain = isWindows() ? plainWindowsPath(value) : value;
+  const abs = withoutShortNames(isAbsolute(plain) ? resolve(plain) : resolve(cwd, plain));
+  const rel = relative(withoutShortNames(cwd), abs).replace(/\\/g, "/");
   return { abs: abs.replace(/\\/g, "/"), rel };
 }
 
 function matchesPath(pattern: string, value: string, cwd: string): boolean {
   const { abs, rel } = pathCandidates(value, cwd);
-  if (pattern.startsWith("=")) return pattern.slice(1) === abs || pattern.slice(1) === rel;
+  // Windows does not tell case apart: neither may a rule that protects a file.
+  const same = (a: string, b: string) => (isWindows() ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (pattern.startsWith("=")) return same(pattern.slice(1), abs) || same(pattern.slice(1), rel);
   let re: RegExp;
   try {
-    re = globToRegex(pattern.replace(/\\/g, "/"));
+    re = new RegExp(globToRegex(pattern.replace(/\\/g, "/")).source, isWindows() ? "i" : "");
   } catch {
     // A hand-edited or old config may hold an invalid glob (e.g. `path:[z-a]`): an unusable
     // rule must never throw and break every tool call that carries a path.
     return false;
   }
-  return re.test(pattern.startsWith("/") ? abs : rel);
+  return re.test(pattern.startsWith("/") || (isWindows() && /^[a-z]:/i.test(pattern)) ? abs : rel);
 }
 
 function pathArguments(args: Record<string, unknown>): string[] {
@@ -229,7 +246,7 @@ function requestRisk(req: PermissionRequest): string | undefined {
  * - tool name globs (`edit_file`, `mcp_*`), or `tool:<glob>`;
  * - `mcp:<servidor>/<ferramenta>` (either side may be `*` or omitted);
  * - `command:<glob>` / `shell:<glob>` against `execute_command` (prefix `=` for exact text);
- * - `path:<glob>` against file arguments (relative to cwd; absolute when starting with `/`).
+ * - `path:<glob>` against file arguments (relative to cwd; absolute when starting with `/` or, on Windows, `C:`).
  * A chained command is checked piece by piece (see evaluateChainedCommand).
  */
 export function evaluateToolPermission(rules: PermissionRules | undefined, req: PermissionRequest): PermissionEvaluation {

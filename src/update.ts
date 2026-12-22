@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { chmod, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { ensureDir, getGlobalDataDir } from "./fs-util.js";
 import { log } from "./logger.js";
+import { isWindows } from "./platform.js";
 import { APP_VERSION, compareVersions } from "./version.js";
 
 export const RELEASES_API_URL = "https://api.github.com/repos/1155dosilicon/siliconflower/releases/latest";
-export const BINARY_ASSET = "siliconflower-linux-x64";
+export const BINARY_ASSET = isWindows() ? "siliconflower-windows-x64.exe" : "siliconflower-linux-x64";
 export const CHECKSUM_ASSET = "SHA256SUMS";
 /** The passive check asks GitHub at most once a day. */
 export const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
@@ -249,10 +250,11 @@ export function runningFromSource(execPath: string = process.execPath): boolean 
 /**
  * Replaces `target` with `bytes` atomically: a temporary file in the same folder gets mode 755,
  * the old binary is kept as `<target>.old`, and the swap is a rename. On failure the old binary
- * stays in place.
+ * stays in place. On Windows a window opened before the last upgrade still runs from the `.old`,
+ * which then cannot be replaced: this one gets another name, removed by a later upgrade.
  */
 export async function installBinary(target: string, bytes: Uint8Array): Promise<{ target: string; backup: string }> {
-  const backup = `${target}.old`;
+  let backup = `${target}.old`;
   const temp = `${target}.${process.pid}.tmp`;
   try {
     await writeFile(temp, bytes, { mode: 0o755 });
@@ -262,6 +264,11 @@ export async function installBinary(target: string, bytes: Uint8Array): Promise<
     throw e;
   }
   let movedOld = false;
+  if (isWindows()) {
+    const previous = (await readdir(dirname(target)).catch(() => [])).filter((name) => name.startsWith(`${basename(target)}.old`));
+    for (const name of previous) await rm(join(dirname(target), name), { force: true }).catch(() => {});
+    if (await access(backup).then(() => true, () => false)) backup = `${target}.old-${process.pid}`;
+  }
   try {
     await rename(target, backup);
     movedOld = true;
@@ -284,11 +291,14 @@ export async function installBinary(target: string, bytes: Uint8Array): Promise<
 function installErrorMessage(target: string, error: unknown): string {
   const code = (error as NodeJS.ErrnoException)?.code;
   const dir = dirname(target);
-  if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS" || code === "EBUSY") {
     return (
       `Não consegui trocar o binário em ${target}: o diretório ${dir} não é gravável (${code}). ` +
-      `Nada foi alterado. Rode com sudo (\`sudo siliconflower upgrade\`) ou baixe ${BINARY_ASSET} e ${CHECKSUM_ASSET} ` +
-      "da release e troque o arquivo à mão (confira com `sha256sum -c`)."
+      (isWindows()
+        ? `Nada foi alterado. Feche as outras janelas do siliconflower e tente de novo, em um terminal de administrador se a pasta exigir, ou baixe ${BINARY_ASSET} e ${CHECKSUM_ASSET} ` +
+          "da release e troque o arquivo à mão (confira com `Get-FileHash`)."
+        : `Nada foi alterado. Rode com sudo (\`sudo siliconflower upgrade\`) ou baixe ${BINARY_ASSET} e ${CHECKSUM_ASSET} ` +
+          "da release e troque o arquivo à mão (confira com `sha256sum -c`).")
     );
   }
   return `Não consegui trocar o binário em ${target}: ${reason(error)}. O binário anterior continua valendo.`;

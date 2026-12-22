@@ -9,6 +9,7 @@ import { readProjectMcp, resolveProjectMcpServers, trustedMcpFile } from "../src
 import { ConversationStore, type ConversationBody } from "../src/services/conversations.js";
 import { runBuiltin } from "../src/tools.js";
 import type { AppConfig } from "../src/types.js";
+import { isWin } from "./helpers/processes.js";
 
 const ROOT = join(import.meta.dir, "..");
 const ENTRY = join(ROOT, "src", "index.tsx");
@@ -334,7 +335,7 @@ describe("B12 — /proc bloqueado no acesso a arquivos", () => {
     }
   });
 
-  test("read_file recusa /proc/self/environ, mem e cmdline e continua lendo arquivos normais", async () => {
+  test.skipIf(isWin)("read_file recusa /proc/self/environ, mem e cmdline e continua lendo arquivos normais", async () => {
     for (const path of ["/proc/self/environ", "/proc/self/mem", "/proc/self/cmdline"]) {
       const res = await runBuiltin("read_file", { path });
       expect(res.isError).toBe(true);
@@ -348,7 +349,7 @@ describe("B12 — /proc bloqueado no acesso a arquivos", () => {
     expect(ok.result).toContain("conteúdo normal");
   });
 
-  test("um symlink para /proc/self/environ também é bloqueado", async () => {
+  test.skipIf(isWin)("um symlink para /proc/self/environ também é bloqueado", async () => {
     const dir = tempDir("sf-proc-link-");
     const link = join(dir, "link-environ");
     symlinkSync("/proc/self/environ", link);

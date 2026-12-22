@@ -1,6 +1,6 @@
 # Guia de uso do Siliconflower
 
-O [README](../README.md) é o resumo. Este guia traz os detalhes: instalação no Linux, a tela, configuração completa, `siliconflower run`, servidor MCP e o que fazer quando algo dá errado.
+O [README](../README.md) é o resumo. Este guia traz os detalhes: instalação no Linux e no Windows, a tela, configuração completa, `siliconflower run`, servidor MCP e o que fazer quando algo dá errado.
 
 - [Instalação](#instalação)
 - [A tela](#a-tela)
@@ -29,6 +29,23 @@ chmod +x siliconflower-linux-x64
 mv siliconflower-linux-x64 ~/.local/bin/siliconflower
 ```
 
+### Binário standalone (Windows x86_64)
+
+No PowerShell, sem precisar de administrador:
+
+```powershell
+$base = "https://github.com/1155dosilicon/siliconflower/releases/latest/download"
+curl.exe -fLO "$base/siliconflower-windows-x64.exe" -fLO "$base/SHA256SUMS"
+(Get-FileHash siliconflower-windows-x64.exe).Hash                       # os dois precisam ser iguais
+Select-String windows SHA256SUMS
+$dir = "$env:LOCALAPPDATA\Programs\siliconflower"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Move-Item siliconflower-windows-x64.exe "$dir\siliconflower.exe"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
+```
+
+Abra outro terminal para o `PATH` novo valer.
+
 ### Atualizar o binário
 
 ```bash
@@ -37,7 +54,7 @@ siliconflower upgrade           # pergunta e troca o binário
 siliconflower upgrade --yes     # sem perguntar (scripts)
 ```
 
-O `upgrade` consulta a última release no GitHub, baixa `siliconflower-linux-x64` e `SHA256SUMS` do mesmo release, confere o SHA-256 (checksum ausente ou divergente aborta sem tocar no binário) e troca o executável atomicamente: grava um temporário no mesmo diretório com permissão `755`, guarda o anterior como `siliconflower.old` e faz `rename`. Sem terminal e sem `--yes`, só imprime o que faria. Se o diretório não for gravável, ele diz para usar `sudo` ou trocar à mão. Rodando pelo código-fonte (`bun start`), ele recusa: atualize com `git pull && bun install && bun run build && npm run install:bin`.
+O `upgrade` consulta a última release no GitHub, baixa o binário do seu sistema (`siliconflower-linux-x64` ou `siliconflower-windows-x64.exe`) e `SHA256SUMS` do mesmo release, confere o SHA-256 (checksum ausente ou divergente aborta sem tocar no binário) e troca o executável atomicamente: grava um temporário no mesmo diretório com permissão `755`, guarda o anterior com `.old` no fim do nome e faz `rename`. Sem terminal e sem `--yes`, só imprime o que faria. Se o diretório não for gravável, ele diz para usar `sudo` ou trocar à mão. Rodando pelo código-fonte (`bun start`), ele recusa: atualize com `git pull && bun install && bun run build && npm run install:bin`.
 
 Ao abrir, a tela consulta o cache de 24 h (`~/.siliconflower/update-check.json`) sem bloquear e mostra uma linha discreta quando há versão maior (`nova versão X.Y.Z — siliconflower upgrade`); `SILICONFLOWER_NO_UPDATE_CHECK=1` desliga isso (e nunca checa em `run`, `mcp` ou `doctor --offline`).
 
@@ -49,10 +66,12 @@ Requer [Bun](https://bun.sh) e, para o `bun run build`, o [Rust](https://rustup.
 git clone https://github.com/1155dosilicon/siliconflower.git
 cd siliconflower
 bun install
-bun run build            # gera dist/siliconflower
+bun run build            # gera dist/siliconflower (.exe no Windows)
 npm run install:bin      # copia para ~/.local/bin/siliconflower
 bun start                # roda sem compilar, com a tela anterior
 ```
+
+No Windows, o `npm run install:bin` usa o `scripts/install.ps1`: instala em `%LOCALAPPDATA%\Programs\siliconflower`, põe a pasta no `PATH` do usuário e registra em Aplicativos instalados, por onde também se desinstala.
 
 ---
 
@@ -70,7 +89,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 | Plano, tarefas, o que está ligado, cada servidor MCP e comandos | `/painel` (`Esc` fecha) |
 | Responder a uma pergunta ou permissão | número da opção e `Enter`; só vale depois que a pergunta aparece e você para de digitar |
 
-Copiar e colar usam o `xclip` (`sudo apt install xclip`). Sem ele, a tela avisa, e `Shift` com o mouse ainda copia pelo terminal.
+No Linux, copiar e colar usam o `xclip` (`sudo apt install xclip`). Sem ele, a tela avisa, e `Shift` com o mouse ainda copia pelo terminal. No Windows não é preciso nada; no Windows Terminal o `Ctrl+V` é do próprio terminal e só cola texto: para uma imagem, use `Alt+V` ou o botão direito dentro da caixa.
 
 O programa vem dentro do binário e é gravado em `~/.siliconflower/bin/` na primeira vez. A tela anterior continua em `siliconflower --tela-antiga` por mais uma versão, abre sozinha se a nova não puder rodar e é a do código-fonte (`bun start`).
 
@@ -80,7 +99,7 @@ Valem nas duas telas.
 
 | Ação | Como |
 | :--- | :--- |
-| Enviar / quebrar linha | `Enter` / `Alt+Enter` (na tela nova, também `Ctrl+J` ou `\` no fim da linha e `Enter`) |
+| Enviar / quebrar linha | `Enter` / `Alt+Enter` (na tela nova, também `Ctrl+J` ou `\` no fim da linha e `Enter`; no Windows Terminal, use estes, porque `Alt+Enter` é a tela cheia dele) |
 | Ajustar o rumo durante a resposta | digite e tecle `Enter` (entra no próximo passo do turno) |
 | Cancelar resposta em andamento | `Esc` ou `Ctrl+C` |
 | Alternar modo (`PROG`, `SISTEMA`, `PLANO`) | `Shift+Tab`, `/mode` (abre a lista; na tela antiga, passa ao próximo) ou `/mode <prog\|sistema\|plano>` |
@@ -163,7 +182,7 @@ Exemplo completo do `config.json`:
 
 ### Variáveis de ambiente e chaves
 
-- `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem os campos do `config.json` sem serem gravadas nele.
+- `SILICONFLOWER_API_KEY`, `SILICONFLOWER_BASE_URL` e `SILICONFLOWER_MODEL` substituem os campos do `config.json` sem serem gravadas nele. O arquivo ainda precisa existir, mesmo que só com `{}`: sem ele, o programa pede para configurar.
 - `SILICONFLOWER_DATA_DIR` troca a pasta de dados (padrão: `~/.siliconflower`).
 - `SILICONFLOWER_BYPASS_PERMISSIONS=1` pula as confirmações de permissão, como `--bypass-permissions`.
 - `SILICONFLOWER_NO_UPDATE_CHECK=1` desliga o aviso passivo de nova versão e a verificação `update` do `doctor`.
@@ -199,6 +218,10 @@ Exemplo completo do `config.json`:
 - **Perfis (`modelProfiles`)**: `main`, `subagent` e `compaction`; os dois últimos herdam `main`, que herda `model`. O resumo de compactação e os subagentes usam o modelo do perfil, então dá para usar um modelo barato para resumir/explorar sem trocar o principal.
 - **`/model`**: sem argumento abre a lista dos modelos testados, com o atual e os perfis marcados (durante uma resposta, e na tela antiga, só mostra essas informações); com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
 
+### Comandos e hooks no Windows
+
+O `execute_command` e os hooks rodam no **Windows PowerShell 5.1**, sem carregar o seu perfil. Escreva os hooks nessa sintaxe: as variáveis são `$env:SILICONFLOWER_PROMPT` (e não `$SILICONFLOWER_PROMPT`), um script é chamado com `& .\scripts\checa-prompt.ps1`, e `&&` não existe (use `;` ou `if ($?) { ... }`).
+
 ### Permissões e hooks bloqueantes
 
 `permissions` tem três listas de regras (`allow`, `ask`, `deny`). Uma regra pode ser:
@@ -212,9 +235,11 @@ Exemplo completo do `config.json`:
 
 Precedência: `deny` > `allow` > `ask`.
 
+**No Windows**, os caminhos são comparados com `/`. Para uma pasta fora do projeto, use o caminho inteiro (`path:C:/Pasta/**`). Como no próprio Windows, maiúsculas não contam, e as outras formas de escrever o mesmo arquivo (`.env::$DATA`, `\\?\C:\...`, nome curto) caem na mesma regra.
+
 **Sem regra que case**, só perguntam as ferramentas destrutivas (`delete_path`, MCP com `destructiveHint: true`), `pkexec`, instalações fora do projeto (`pip install`, `npm -g`, `cargo install`, `curl | sh`...) e comandos que mexem no `config.json` do próprio siliconflower. O resto roda.
 
-**Administrador:** `sudo`, `su` e `doas` são recusados, porque não há terminal para a senha: o modelo é orientado a usar `pkexec`, que abre a janela de senha do sistema (2 min para digitá-la e, depois de autorizado, até 30 min para o comando terminar). Para liberar, use por exemplo `/permissions allow command:pkexec apt*` (ou `command:sudo *`, se o seu sudo não pede senha).
+**Administrador:** `sudo`, `su` e `doas` são recusados, porque não há terminal para a senha: o modelo é orientado a usar `pkexec`, que abre a janela de senha do sistema (2 min para digitá-la e, depois de autorizado, até 30 min para o comando terminar). Para liberar, use por exemplo `/permissions allow command:pkexec apt*` (ou `command:sudo *`, se o seu sudo não pede senha). No Windows não há `pkexec`: o modelo mostra o comando para você rodar em um PowerShell de administrador.
 
 **Comandos encadeados** (`;`, `&&`, `||`, `|`, `&`, `$(...)`, crases): `deny` e `ask` valem se qualquer parte casar, e um `allow` com `*` só vale se todas as partes estiverem liberadas: com `command:pkexec apt*`, `pkexec apt update; pkexec id` ainda pergunta.
 
@@ -386,16 +411,16 @@ O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --l
 
 ## Problemas comuns
 
-- **Copiar ou colar não funciona:** instale o `xclip`. Para copiar sem ele, segure `Shift` e use o mouse do terminal.
+- **Copiar ou colar não funciona no Linux:** instale o `xclip`. Para copiar sem ele, segure `Shift` e use o mouse do terminal.
 - **A tela abre diferente, sem ocupar o terminal todo:** é a anterior, que entra quando a nova não pode rodar. `siliconflower logs --level error` diz o motivo.
 - **HTTP 401:** confira a chave no `config.json` e em `SILICONFLOWER_API_KEY`.
 - **HTTP 404:** confira o endereço base (normalmente termina em `/v1`) e o nome exato do modelo.
 - **`config.json` com erro:** a CLI mostra o problema e não mexe no arquivo, para não perder hooks e servidores MCP. Corrija-o num editor ou apague-o para configurar do zero.
 - **Hooks pararam depois de atualizar:** `<projeto>/.siliconflower/hooks.json` não roda mais, porque um repositório clonado poderia executar comandos assim. Mova o arquivo para `~/.siliconflower/workspaces/<workspace-id>/hooks.json`; `show_hooks` mostra o caminho exato.
 - **MCP não conecta:** a CLI mostra o aviso e as ferramentas nativas continuam. `Executable not found in $PATH` no log quer dizer que o agente não acha o `command` (comum com `npx` do nvm, já que os comandos rodam sem carregar `.bashrc`/`.zshrc`): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH`.
-- **Alias ou função do shell não funciona em `execute_command` :** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc`. Use caminhos completos.
+- **Alias ou função do shell não funciona em `execute_command` :** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc` (no Windows, no PowerShell sem o `$PROFILE`). Use caminhos completos.
 - **Memória de outro projeto, ou nenhuma:** a memória de projeto só existe dentro de uma pasta com `SILICONFLOWER.md`/`AGENTS.md`. Confira com `siliconflower show` (linha `Project`).
-- **Comando em background parou ao fechar:** sair da CLI (ou terminar o `run`) encerra as tarefas em background da sessão. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`).
+- **Comando em background parou ao fechar:** sair da CLI (ou terminar o `run`) encerra as tarefas em background da sessão. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`; no Windows, o Agendador de Tarefas).
 - **Resposta ou arquivo cortado:** o limite de saída segue o catálogo (32768 por padrão; 393216 em DeepSeek V4; 262144 no qwen4 com raciocínio e 131072 sem; 131072 em Qwen3.8/3.7/3.6 e GLM; 16384 se o modelo recusar o valor). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com menos pensamento (`reasoning_effort` `low` ou o parâmetro de pensamento desligado quando o modelo permite); se acontecer de novo, baixe o raciocínio (`/reasoning`) ou divida o pedido.
 - **A conexão caiu no meio da resposta (`ECONNRESET`):** o passo é repetido até duas vezes, e a interface mostra "a conexão caiu; repetindo". Nenhuma ferramenta roda em dobro, porque elas só executam depois que a resposta termina.
 - **O agente não para de chamar ferramentas:** não há limite fixo de passos por mensagem, para tarefas longas irem até o fim. A mesma chamada com o mesmo resultado, ou o mesmo erro de uma ferramenta com argumentos diferentes, leva um aviso ao modelo na 3ª vez, uma instrução para mudar de abordagem na 5ª e para a resposta na 8ª (na CLI, pergunta antes); buscas seguidas sem resultado também são avisadas. Além disso, os [limites por resposta](#limites-por-resposta) fazem a interface perguntar se deve continuar. A qualquer momento, `Esc` encerra a resposta: o que as ferramentas já fizeram fica no histórico.

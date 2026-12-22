@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
 import { PTY_AVAILABLE, ptyTestName, startPty, type PtyProcess } from "./helpers/pty.js";
+import { isWin, processIds } from "./helpers/processes.js";
 
 const ROOT = join(import.meta.dir, "..");
 const ENTRY = join(ROOT, "src", "index.tsx");
@@ -269,7 +270,8 @@ describe("Fase 7 — fluxos sem TTY", () => {
     expect(JSON.parse(res.stdout).ok).toBe(true);
     expect(JSON.stringify(fake.requests[1]!.messages)).toContain("encerrada quando você der a resposta final");
     expect(res.stderr).toContain("foi encerrada: Comando: sleep 47");
-    expect(spawnSync("pgrep", ["-fx", "sleep 47"]).status).toBe(1);
+    if (isWin) expect(processIds(/sleep 47\b/)).toEqual([]);
+    else expect(spawnSync("pgrep", ["-fx", "sleep 47"]).status).toBe(1);
   }, 30_000);
 
   test("siliconflower run --json -q devolve uma linha de JSON válida contra o provedor falso", async () => {

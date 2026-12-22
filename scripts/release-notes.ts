@@ -15,4 +15,8 @@ console.log(`${body}
 
 ### Instalação (Linux x86_64)
 
-- \`siliconflower-linux-x64\`: binário standalone da CLI. Baixe, dê \`chmod +x siliconflower-linux-x64\` e mova para \`~/.local/bin/siliconflower\`.`);
+- \`siliconflower-linux-x64\`: binário standalone da CLI. Baixe, dê \`chmod +x siliconflower-linux-x64\` e mova para \`~/.local/bin/siliconflower\`.
+
+### Instalação (Windows x86_64)
+
+- \`siliconflower-windows-x64.exe\`: renomeie para \`siliconflower.exe\` e coloque numa pasta do \`PATH\`, por exemplo \`%LOCALAPPDATA%\\Programs\\siliconflower\`.`);

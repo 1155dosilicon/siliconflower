@@ -1,7 +1,7 @@
 import type { McpServerInstructions } from "./mcp.js";
 import type { Skill } from "./skills.js";
 import type { Mode } from "./types.js";
-import { getDefaultShell, getOsLabel } from "./platform.js";
+import { getDefaultShell, getOsLabel, isWindows } from "./platform.js";
 
 export { type Mode };
 
@@ -10,7 +10,9 @@ export const MODES: Mode[] = ["programação", "sistema", "plano"];
 const IDENTITY = `# Identidade
 Você é o siliconflower, um agente de IA para ${getOsLabel()} com acesso real ao sistema de arquivos, ao shell e às ferramentas MCP configuradas. Responda em português do Brasil, salvo se o usuário pedir outro idioma. Seja direto e técnico e formate em Markdown, com parágrafos curtos.`;
 
-const SISTEMA_FOCUS = `MODO SISTEMA (Linux). Foco em scripts e operações do sistema: shell (bash/sh), systemd, pacotes, backup, privacidade, configurações, serviços, rede e perfis de usuário. Consulte o estado atual antes de alterar algo e prefira comandos não destrutivos. Antes de mudar um arquivo em /etc, faça uma cópia de segurança dele.`;
+const SISTEMA_FOCUS = isWindows()
+  ? `MODO SISTEMA (Windows). Foco em scripts e operações do sistema: PowerShell, batch, backup, privacidade, configurações, registro, serviços, rede e perfis de usuário. Consulte o estado atual antes de alterar algo e prefira comandos não destrutivos. Antes de mudar o registro, faça um backup da chave ou crie um ponto de restauração.`
+  : `MODO SISTEMA (Linux). Foco em scripts e operações do sistema: shell (bash/sh), systemd, pacotes, backup, privacidade, configurações, serviços, rede e perfis de usuário. Consulte o estado atual antes de alterar algo e prefira comandos não destrutivos. Antes de mudar um arquivo em /etc, faça uma cópia de segurança dele.`;
 
 const MODE_FOCUS: Record<Mode, string> = {
   programação: `MODO PROGRAMAÇÃO. Foco em código: escrever, revisar, refatorar e explicar código e configuração em qualquer linguagem. Siga as convenções do projeto, prefira as bibliotecas já em uso e escreva código idiomático e seguro.`,
@@ -27,7 +29,9 @@ const EXECUTION_RULES = `## Execução
 - Se uma ferramenta falhar, leia o erro e mude a abordagem em vez de repetir a mesma chamada.
 - Cada resposta tem limite de saída, e os argumentos das ferramentas contam nele. Para um arquivo muito grande, crie-o com a primeira parte e acrescente o restante com edit_file, em chamadas separadas.`;
 
-const SHELL_RULE = `execute_command roda \`${getDefaultShell()} -c\`, sem carregar .bashrc/.zshrc/.profile: aliases e funções do usuário não existem. Escreva para esse shell. Para algo que precise de administrador, use pkexec (nunca sudo), e só quando a tarefa exigir. Não instale programas no sistema sem o usuário pedir.`;
+const SHELL_RULE = isWindows()
+  ? `execute_command roda o Windows PowerShell 5.1, sem perfil: não existem \`&&\`, \`||\`, \`?:\` nem \`??\`. Encadeie com \`;\` ou \`if ($?) { ... }\`. Os comandos rodam com as permissões do usuário: se a tarefa exigir administrador, mostre o comando para ele mesmo rodar. Não instale programas no sistema sem o usuário pedir.`
+  : `execute_command roda \`${getDefaultShell()} -c\`, sem carregar .bashrc/.zshrc/.profile: aliases e funções do usuário não existem. Escreva para esse shell. Para algo que precise de administrador, use pkexec (nunca sudo), e só quando a tarefa exigir. Não instale programas no sistema sem o usuário pedir.`;
 
 const TOOL_RULES = `## Ferramentas
 - Para localizar: search_files (nomes), grep_content (conteúdo), find_symbol (símbolos) e repo_map (visão geral). Prefira-as a execute_command.
@@ -125,7 +129,7 @@ function contextSections(
     );
   }
   parts.push(
-    `# Ambiente\n- Data: ${localDate(new Date())}\n- Diretório de trabalho: ${cwd}\n- Ao citar caminhos, prefira absolutos.`
+    `# Ambiente\n- Data: ${localDate(new Date())}\n- Diretório de trabalho: ${isWindows() ? cwd.replaceAll("\\", "/") : cwd}\n- Ao citar caminhos, prefira absolutos.`
   );
   return parts;
 }

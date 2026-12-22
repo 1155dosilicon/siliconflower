@@ -11,6 +11,9 @@ mod menu;
 mod motor;
 mod painel;
 mod pintor;
+#[cfg_attr(unix, path = "unix/mod.rs")]
+#[cfg_attr(windows, path = "windows/mod.rs")]
+mod so;
 mod tela;
 mod tema;
 mod terminal;
@@ -21,8 +24,6 @@ use anyhow::Result;
 use app::Pedido;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use motor::{DoMotor, Envia, Motor};
-use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -34,7 +35,7 @@ enum Aviso {
     Terminal(Event, Instant),
     /// De qual motor veio: depois de religar, o anterior não conta mais.
     Motor(u32, DoMotor),
-    Sinal(i32),
+    Sinal(Sinal),
     Colado(transferencia::Colado),
     /// A cópia falhou.
     NaoCopiou(String),
@@ -42,6 +43,19 @@ enum Aviso {
     /// O terminal foi fechado.
     Fim,
 }
+
+/// O que o sistema pede.
+pub enum Sinal {
+    /// Com o número do sinal, para o código de saída.
+    Sair(i32),
+    #[cfg_attr(windows, allow(dead_code))]
+    Pausar,
+    #[cfg_attr(windows, allow(dead_code))]
+    Voltar,
+}
+
+/// O terminal foi fechado.
+pub const SIGHUP: i32 = 1;
 
 const AJUDA: &str = "siliconflower-tela: a tela do siliconflower
 
@@ -131,7 +145,10 @@ fn separar(args: Vec<String>) -> Result<(Vec<String>, String), String> {
 /// Roda até sair. Devolve o sinal que encerrou a tela, ou 0.
 fn rodar(opcoes: Vec<String>, primeira: String) -> Result<i32> {
     let (tx, rx) = channel();
-    ouvir_sinais(tx.clone())?;
+    let sinal = tx.clone();
+    so::sinais::ouvir(move |s| {
+        let _ = sinal.send(Aviso::Sinal(s));
+    })?;
     terminal::iniciar()?;
     ouvir_terminal(tx.clone());
 
@@ -228,15 +245,15 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
         for aviso in std::iter::once(primeiro).chain(rx.try_iter()) {
             match aviso {
                 Aviso::Fim => return Ok(SIGHUP),
-                Aviso::Sinal(SIGTSTP) => {
+                Aviso::Sinal(Sinal::Pausar) => {
                     terminal::soltar();
-                    let _ = signal_hook::low_level::raise(libc::SIGSTOP);
+                    so::sinais::pausar();
                 }
-                Aviso::Sinal(SIGCONT) => {
+                Aviso::Sinal(Sinal::Voltar) => {
                     terminal::entrar()?;
                     pintor.repintar_tudo();
                 }
-                Aviso::Sinal(s) => return Ok(s),
+                Aviso::Sinal(Sinal::Sair(s)) => return Ok(s),
                 Aviso::Terminal(Event::Resize(..), _) => {
                     // mesmo que o tamanho volte ao que era, o terminal já mexeu na tela
                     pintor.repintar_tudo();
@@ -327,7 +344,7 @@ fn atender(p: Pedido, tx: Sender<Aviso>, copiadora: &Copiadora) {
     });
 }
 
-/// Fica na memória (`/run/user`), só o dono lê, e some quando a tela fecha.
+/// Fica na memória (`/run/user`; no Windows, na pasta temporária do usuário), só o dono lê, e some quando a tela fecha.
 fn pasta_de_anexos() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     base.join(format!("siliconflower-tela-{}", std::process::id()))
@@ -335,42 +352,26 @@ fn pasta_de_anexos() -> PathBuf {
 
 fn guardar_anexo(b: &[u8], nome: &str) -> std::io::Result<PathBuf> {
     let pasta = pasta_de_anexos();
-    match std::fs::DirBuilder::new().mode(0o700).create(&pasta) {
+    match so::criar_pasta(&pasta) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
     // `create_new`: nunca escreve por cima nem segue um atalho deixado ali
     let caminho = pasta.join(nome);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&caminho)?;
+    let mut f = so::criar_arquivo(&caminho)?;
     std::io::Write::write_all(&mut f, b)?;
     Ok(caminho)
 }
 
 fn ouvir_terminal(tx: Sender<Aviso>) {
     std::thread::spawn(move || {
-        while let Ok(e) = crossterm::event::read() {
+        while let Ok(e) = terminal::ler_evento() {
             if tx.send(Aviso::Terminal(e, Instant::now())).is_err() {
                 return;
             }
         }
         let _ = tx.send(Aviso::Fim);
     });
-}
-
-fn ouvir_sinais(tx: Sender<Aviso>) -> Result<()> {
-    let mut sinais = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGCONT])?;
-    std::thread::spawn(move || {
-        for s in sinais.forever() {
-            let _ = tx.send(Aviso::Sinal(s));
-            if ![SIGTSTP, SIGCONT].contains(&s) {
-                // se a tela estiver presa escrevendo num terminal travado, sai
-                // assim mesmo; o vigia devolve o terminal
-                std::thread::sleep(Duration::from_secs(2));
-                std::process::exit(128 + s);
-            }
-        }
-    });
-    Ok(())
 }
 
 #[cfg(test)]

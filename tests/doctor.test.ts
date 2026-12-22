@@ -353,7 +353,7 @@ describe("siliconflower doctor", () => {
     rmSync(updateCacheFile(), { force: true });
   }, 90_000);
 
-  test("a data folder other users can read is a warning that --fix closes", async () => {
+  test.skipIf(isWin)("a data folder other users can read is a warning that --fix closes", async () => {
     writeConfig(VALID);
     const dir = getGlobalDataDir();
     chmodSync(dir, 0o755);

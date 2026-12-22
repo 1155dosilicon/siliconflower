@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { rm, access } from "node:fs/promises";
+import { rm, access, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { ensureDir, getWorkspaceId, getWorkspaceDataDir, getGlobalDataDir, isPathBlocked } from "../src/fs-util.js";
+import { resetRipgrepCache } from "../src/grep.js";
+import { runBuiltin } from "../src/tools.js";
+import { isWin } from "./helpers/processes.js";
 
 describe("fs-util", () => {
   test("getWorkspaceId generates consistent hash and slug", () => {
@@ -13,10 +16,14 @@ describe("fs-util", () => {
     expect(id1).toContain("myapp-");
   });
 
-  test("getWorkspaceId preserves path case on Linux (no collision)", () => {
+  test.skipIf(isWin)("getWorkspaceId preserves path case on Linux (no collision)", () => {
     const a = getWorkspaceId("/home/user/Projects/MyApp");
     const b = getWorkspaceId("/home/user/Projects/myapp");
     expect(a).not.toBe(b);
+  });
+
+  test.skipIf(!isWin)("getWorkspaceId is the same however a Windows path is written", () => {
+    expect(getWorkspaceId("C:\\Projects\\MyApp")).toBe(getWorkspaceId("c:/projects/myapp"));
   });
 
   test("getWorkspaceDataDir returns path in ~/.siliconflower/workspaces", () => {
@@ -56,6 +63,40 @@ describe("fs-util", () => {
       expect(isPathBlocked(path)).toBe(false);
     }
   });
+
+  test.skipIf(!isWin)("isPathBlocked on Windows: any slash and any case", () => {
+    for (const path of ["C:\\Windows\\System32\\drivers", "c:/windows/syswow64", "C:\\Users\\u\\.SSH\\id_rsa", join(getGlobalDataDir(), "CONFIG.json"), "\\\\?\\C:\\Windows\\System32\\x", "//./c:/windows/system32", "\\\\localhost\\C$\\Windows\\System32\\x", "C:\\Windows\\System32.\\x", join(getGlobalDataDir(), "config.json") + "::$DATA"]) {
+      expect([path, isPathBlocked(path)]).toEqual([path, true]);
+    }
+    for (const path of ["C:\\Windows\\Temp", "C:\\Users\\u\\projeto", "C:\\projeto\\config.json"]) {
+      expect([path, isPathBlocked(path)]).toEqual([path, false]);
+    }
+  });
+
+  for (const engine of ["rg", "busca própria"]) {
+    test("a search that starts at another spelling of a blocked folder shows nothing of it: " + engine, async () => {
+      const path = process.env.PATH;
+      const dir = await mkdtemp(join(tmpdir(), "sf-bloqueio-"));
+      const config = join(getGlobalDataDir(), "config.json");
+      try {
+        if (engine !== "rg") process.env.PATH = "";
+        resetRipgrepCache();
+        await mkdir(getGlobalDataDir(), { recursive: true });
+        await writeFile(config, '{"model":"marca-do-config"}');
+        await symlink(getGlobalDataDir(), join(dir, "link"), "junction");
+        for (const start of [join(dir, "link"), ...(isWin ? ["\\\\?\\", "\\\\.\\"].map((prefix) => prefix + getGlobalDataDir()) : [])]) {
+          const found = await runBuiltin("grep_content", { path: start, pattern: "marca-do-config" });
+          const names = await runBuiltin("search_files", { path: start, pattern: "**/*.json" });
+          expect([start, found.result.includes("marca-do-config"), names.result.includes("config.json")]).toEqual([start, false, false]);
+        }
+      } finally {
+        process.env.PATH = path;
+        resetRipgrepCache();
+        await rm(config, { force: true });
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  }
 
   test("isPathBlocked covers only the global config.json, not other config.json files", () => {
     const dir = getGlobalDataDir();

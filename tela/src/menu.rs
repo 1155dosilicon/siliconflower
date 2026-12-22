@@ -190,7 +190,11 @@ pub fn listar(raiz: &Path) -> Vec<String> {
             match e.file_type() {
                 Ok(t) if t.is_dir() => pastas.push(e.path()),
                 Ok(t) if t.is_file() => {
-                    let a = e.path().strip_prefix(raiz).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+                    let a = e
+                        .path()
+                        .strip_prefix(raiz)
+                        .map(|a| a.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+                        .unwrap_or_default();
                     if visivel(&a) {
                         out.push(a);
                     }

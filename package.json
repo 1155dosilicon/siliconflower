@@ -1,12 +1,13 @@
 {
   "name": "siliconflower",
   "version": "0.25.4",
-  "description": "AI coding agent CLI for Linux x86_64 with MCP, reasoning control and skills, for Alibaba Cloud Model Studio (Qwen, DeepSeek, GLM).",
+  "description": "AI coding agent CLI for Linux and Windows x86_64 with MCP, reasoning control and skills, for Alibaba Cloud Model Studio (Qwen, DeepSeek, GLM).",
   "cpu": [
     "x64"
   ],
   "os": [
-    "linux"
+    "linux",
+    "win32"
   ],
   "type": "module",
   "license": "MIT",
@@ -48,10 +49,13 @@
     "@inquirer/prompts": "^7.2.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "commander": "^12.1.0",
+    "cross-spawn": "^7.0.6",
     "openai": "^4.73.0",
     "tsx": "^4.19.2"
   },
   "devDependencies": {
+    "@types/cross-spawn": "^6.0.6",
+    "@xterm/headless": "^6.0.0",
     "bun-types": "^1.2.0",
     "typescript": "^5.7.2"
   }

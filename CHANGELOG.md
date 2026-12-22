@@ -6,6 +6,18 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Adicionado
+- **Windows x86_64**: `siliconflower.exe`, com a mesma tela, os mesmos comandos e a mesma configuração do Linux; comandos e hooks rodam no PowerShell 5.1 (`src/shell.ts`, `src/windows-job.ts`, `tela/src/windows/`; diferenças em `docs/PLATAFORMAS.md`).
+- **Instalador para Windows** (`npm run install:bin`, `scripts/install.ps1`), sem administrador, e `siliconflower upgrade` com o `siliconflower-windows-x64.exe` da release.
+- **`sudo` no Windows é recusado com orientação própria**: rodar o comando em um PowerShell de administrador, sem citar o `pkexec` (`src/command-risk.ts`).
+
+### Segurança
+- **Abrir o siliconflower num repositório não carrega mais o `.env` nem o `bunfig.toml` dele**: um repositório malicioso podia mandar a chave de API para outro servidor ou executar código assim que o programa abria (`build.ts`).
+
+### Corrigido
+- **`/undo` mantém o fim de linha LF com `core.autocrlf` ligado** (o padrão do Git no Windows) ou com regra de texto no `.gitattributes`; antes o arquivo voltava com CRLF (`src/services/snapshot.ts`).
+- **Buscar por um link que leva a uma pasta bloqueada não mostra mais o que há nela**, como o `config.json` do programa (`src/fs-util.ts`, `src/grep.ts`, `src/glob-util.ts`).
+
 ## [0.25.4] - 2026-12-20
 
 ### Corrigido

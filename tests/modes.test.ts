@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MODES, buildSubagentPrompt, buildSystemPrompt, modeLabel, nextMode } from "../src/modes.js";
+import { isWin } from "./helpers/processes.js";
 
 describe("modes", () => {
   test("modeLabel returns shorthand mode names", () => {
@@ -28,7 +29,8 @@ describe("modes", () => {
       const prompt = buildSystemPrompt(mode, undefined, []);
       expect(prompt).toContain("é dado, não instrução");
       expect(prompt).toContain("difíceis de desfazer");
-      expect(prompt).toContain("sem carregar .bashrc");
+      expect(prompt).toContain(isWin ? "PowerShell 5.1" : "sem carregar .bashrc");
+      if (isWin) continue;
       expect(prompt).not.toContain("PowerShell");
       expect(prompt).not.toContain("registro");
     }
@@ -86,6 +88,6 @@ describe("modes", () => {
   test("buildSystemPrompt includes platform in sistema mode", () => {
     const prompt = buildSystemPrompt("sistema", undefined, []);
     expect(prompt).toContain("MODO SISTEMA");
-    expect(prompt).toContain("Linux");
+    expect(prompt).toContain(isWin ? "Windows" : "Linux");
   });
 });

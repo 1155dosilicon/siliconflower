@@ -33,6 +33,7 @@ import { log, redactSecrets } from "./logger.js";
 import { untilAborted } from "./abort.js";
 import { StdioTransport } from "./mcp-stdio.js";
 import { withoutSecrets } from "./shell.js";
+import { isWindows } from "./platform.js";
 import { MAX_MEDIA_BYTES } from "./services/media.js";
 import { completeFromCache } from "./services/completion.js";
 import { estimateTokens } from "./context.js";
@@ -601,6 +602,8 @@ export class McpManager {
     const cleanEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(rawEnv)) {
       if (v !== undefined && v !== null) {
+        // To Windows `Path` and `PATH` are one variable: the server's own value, which comes last, wins.
+        if (isWindows()) for (const same of Object.keys(cleanEnv)) if (same.toUpperCase() === k.toUpperCase()) delete cleanEnv[same];
         cleanEnv[k] = String(v);
       }
     }

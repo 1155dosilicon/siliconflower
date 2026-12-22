@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServerConfig } from "../../src/types.js";
+import { isWin } from "./processes.js";
 
 /** How the fake server misbehaves; read again on every request, so a test can change it. */
 export interface FakeMcpControl {
@@ -23,7 +24,8 @@ export interface FakeMcpServer {
 
 /**
  * A stdio MCP server (this same file, run as a program) with `tools` tools named t0, t1...
- * `die` exits in the middle of the call, leaving a process that holds its stdout.
+ * `die` exits in the middle of the call, leaving a process that holds its stdout. With `shell`,
+ * the server is the child of a shell that waits for it (on Windows a .cmd, as `npx` is).
  */
 export function fakeMcp(opts: { tools?: number; ignoreEof?: boolean; shell?: boolean } = {}): FakeMcpServer {
   const dir = mkdtempSync(join(tmpdir(), "sf-fake-mcp-"));
@@ -31,13 +33,15 @@ export function fakeMcp(opts: { tools?: number; ignoreEof?: boolean; shell?: boo
   const pids = join(dir, "pids");
   writeFileSync(control, "{}");
   writeFileSync(pids, "");
+  const script = join(dir, "server.cmd");
+  if (opts.shell && isWin) writeFileSync(script, `@"${process.execPath}" "${import.meta.path}"\r\n`);
   const spawned = () => readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number);
   const alive = () => spawned().filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
   const kill = () => { for (const pid of alive()) process.kill(pid, "SIGKILL"); };
   const env = { FAKE_MCP_DIR: dir, FAKE_MCP_TOOLS: String(opts.tools ?? 2), ...(opts.ignoreEof ? { FAKE_MCP_IGNORE_EOF: "1" } : {}) };
   return {
     config: opts.shell
-      ? { command: "sh", args: ["-c", `"${process.execPath}" "${import.meta.path}"; true`], env }
+      ? { ...(isWin ? { command: script, args: [] } : { command: "sh", args: ["-c", `"${process.execPath}" "${import.meta.path}"; true`] }), env }
       : { command: process.execPath, args: [import.meta.path], env },
     control: (value) => writeFileSync(control, JSON.stringify(value)),
     spawned,
@@ -65,7 +69,7 @@ function serve(dir: string): void {
     }
     if (m.method === "tools/list") return send({ id, result: { tools: names.map((name) => ({ name, inputSchema: { type: "object" } })) } });
     if (m.method === "tools/call" && m.params.name === "die") {
-      spawn("sleep", ["20"], { stdio: ["ignore", "inherit", "inherit"] });
+      spawn(process.execPath, ["-e", "setTimeout(() => {}, 20_000)"], { stdio: ["ignore", "inherit", "inherit"] });
       setTimeout(() => process.exit(3), 50);
       return;
     }

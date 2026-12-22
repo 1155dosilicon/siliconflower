@@ -1,8 +1,9 @@
 import { access, mkdir, open, realpath, rm, stat } from "node:fs/promises";
 import { constants, realpathSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { join, basename, dirname, resolve, sep } from "node:path";
+import { join, basename, dirname, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import { isWindows } from "./platform.js";
 import { resolveWorkspaceRoot } from "./project.js";
 
 /**
@@ -28,14 +29,35 @@ const BLOCKED_PATHS = [
   "/proc",
 ];
 
+const BLOCKED_PATHS_WINDOWS = ["c:/windows/system32", "c:/windows/syswow64"];
+
+/**
+ * Windows opens the same file by other spellings: `\\?\C:\x`, `\\pc\C$\x`, `C:\x.` and
+ * `C:\x::$DATA` are all `C:/x`, the form that comes back.
+ */
+export function plainWindowsPath(p: string): string {
+  const path = p
+    .replace(/\\/g, "/")
+    .replace(/^(?:\/\/[?.]|\/\?\?)\/(unc\/)?/i, (_, unc) => (unc ? "//" : ""))
+    .replace(/^\/\/[^/]+\/([a-z])\$(?=\/|$)/i, "$1:");
+  const drive = /^[a-z]:/i.exec(path)?.[0] ?? "";
+  const names = path.slice(drive.length).split("/");
+  return drive + names.map((name) => (name === "." || name === ".." ? name : name.replace(/:.*$/, "").replace(/[. ]+$/, ""))).join("/");
+}
+
+/** A path in the form the rules compare: with `/` and, on Windows, without telling case apart. */
+function comparable(p: string): string {
+  return isWindows() ? plainWindowsPath(p).toLowerCase() : p.replace(/\\/g, "/");
+}
+
 /**
  * Sensitive folders the file, search and grep tools never touch: neither as the path they get
  * nor when a recursive walk reaches them. Use isPathBlockedSafe (tools.ts) for a path from the
  * model, which also resolves links.
  */
 export function isPathBlocked(p: string): boolean {
-  const normalized = p.replace(/\\/g, "/");
-  for (const blocked of BLOCKED_PATHS) {
+  const normalized = comparable(p);
+  for (const blocked of isWindows() ? [...BLOCKED_PATHS, ...BLOCKED_PATHS_WINDOWS] : BLOCKED_PATHS) {
     const normalizedBlocked = blocked.replace(/\/$/, "");
     if (normalized === normalizedBlocked || normalized.startsWith(`${normalizedBlocked}/`)) return true;
   }
@@ -45,15 +67,29 @@ export function isPathBlocked(p: string): boolean {
 }
 
 /**
+ * `isPathBlocked` for what a walk of `root` finds, also by the real place of `root`: it may be a
+ * link to a blocked folder, or its short name on Windows (`C:\Users\JOAOSI~1`).
+ */
+export function blockedInside(root: string): (path: string) => boolean {
+  let real = root;
+  try {
+    real = realpathSync.native(root);
+  } catch {
+    /* the walk itself will fail */
+  }
+  return (path) => isPathBlocked(path) || (real !== root && isPathBlocked(join(real, relative(root, path))));
+}
+
+/**
  * The global config.json (it holds the API key) and the temporary copies written while saving
  * it (`config.json.<pid>.<random>.tmp`). Only this exact file: other config.json files stay accessible.
  * The program itself (config.ts, doctor.ts) reads it directly, without this check.
  */
 function isGlobalConfigFile(p: string): boolean {
-  const target = resolve(p);
+  const target = comparable(resolve(p));
   // The default folder too: SILICONFLOWER_DATA_DIR must not expose the keys of the usual config.
   for (const dir of [...globalDataDirForms(), join(homedir(), ".siliconflower")]) {
-    const config = `${dir.replace(/\/$/, "")}/config.json`;
+    const config = `${comparable(dir).replace(/\/$/, "")}/config.json`;
     if (target === config || target.startsWith(`${config}.`)) return true;
   }
   return false;
@@ -67,7 +103,7 @@ function globalDataDirForms(): string[] {
   if (dirFormsCache?.dir !== dir) {
     const forms = [dir];
     try {
-      const real = realpathSync(dir);
+      const real = realpathSync.native(dir);
       if (real !== dir) forms.push(real);
     } catch {
       /* the folder may not exist yet */
@@ -87,10 +123,11 @@ export function getGlobalDataDir(): string {
 
 /**
  * Generates a unique, deterministic, filesystem-safe workspace ID for a given directory path.
- * Format: `<sanitized-folder-name>-<sha256-short-hash>` (e.g., `my-project-8f3a1b2c`)
+ * Format: `<sanitized-folder-name>-<sha256-short-hash>` (e.g., `my-project-8f3a1b2c`). On Windows
+ * the same folder in another case, or with `/`, is the same workspace.
  */
 export function getWorkspaceId(cwd: string = process.cwd()): string {
-  const resolved = resolve(cwd);
+  const resolved = isWindows() ? comparable(resolve(cwd)) : resolve(cwd);
   const folderName = basename(resolved).replace(/[^a-zA-Z0-9_-]/g, "_").toLowerCase() || "workspace";
   const hash = createHash("sha256").update(resolved).digest("hex").slice(0, 8);
   return `${folderName}-${hash}`;
@@ -161,12 +198,16 @@ const LOCK_RETRY_MS = 15;
 
 /** Runs `work` while this process holds the file `lock`, which other siliconflower processes respect. */
 export async function withLockFile<T>(lock: string, work: () => Promise<T>): Promise<T> {
+  const started = Date.now();
   for (;;) {
     try {
       await (await open(lock, "wx")).close();
       break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      // Windows refuses for an instant the name of a file that another process is deleting.
+      const leaving = isWindows() && ["EPERM", "EACCES", "EBUSY"].includes(code) && Date.now() - started < LOCK_STALE_MS;
+      if (code !== "EEXIST" && !leaving) throw error;
     }
     const held = await stat(lock).catch(() => undefined);
     if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await rm(lock, { force: true });

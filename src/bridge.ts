@@ -1,12 +1,13 @@
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { createStyler, extractDiffFromToolResult } from "./cli/ansi.js";
 import { handleSlashCommand, SLASH_COMMANDS } from "./cli/commands.js";
 import { loadCommands } from "./commands.js";
 import { formatTokenCount } from "./context.js";
 import { getWorkspaceDataDir } from "./fs-util.js";
 import { log } from "./logger.js";
+import { isWindows, terminationSignals } from "./platform.js";
 import { reasoningLabel, reasoningOptions } from "./reasoning.js";
 import { readUploads } from "./run.js";
 import { ConversationStore, type ToolActivity } from "./services/conversations.js";
@@ -53,7 +54,7 @@ export interface Choices {
 
 const MODE_HINTS: Record<(typeof MODES)[number], string> = {
   programação: "foco em código",
-  sistema: "foco em scripts, serviços e configuração do Linux",
+  sistema: `foco em scripts, serviços e configuração do ${isWindows() ? "Windows" : "Linux"}`,
   plano: "somente leitura: analisa e propõe, sem alterar nada",
 };
 
@@ -158,8 +159,8 @@ export function readLines(input: Readable, onLine: (line: string) => void): void
 
 /** Paths of the diff header as the user knows them: relative to the folder the session is in. */
 function shortPath(line: string, mark: string, path: string): string {
-  const root = `${process.cwd()}/`;
-  return path.startsWith(root) ? `${mark} ${path.slice(root.length)}` : line;
+  const root = `${process.cwd()}${sep}`;
+  return path.startsWith(root) ? `${mark} ${path.slice(root.length).replaceAll(sep, "/")}` : line;
 }
 
 function toolDiff(name: string, result: string): string | undefined {
@@ -562,7 +563,7 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
     input.once("close", finish);
     input.once("error", finish);
     output.once("error", finish);
-    for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.once(signal, finish);
+    for (const signal of ["SIGINT", ...terminationSignals()] as const) process.once(signal, finish);
   });
 
   const started = (async () => {

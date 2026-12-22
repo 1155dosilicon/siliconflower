@@ -1,5 +1,5 @@
 import { access } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { isPathBlocked } from "../fs-util.js";
 import { editDistance } from "../mcp.js";
 import { listWorkspaceFiles } from "./file-list.js";
@@ -10,7 +10,7 @@ const LISTING_TIMEOUT_MS = 2_000;
 
 /** How many path segments match, counting from the end (`conf/a.ini` × `app/conf/a.ini` = 2). */
 function commonTail(a: string, b: string): number {
-  const left = a.toLowerCase().split("/").reverse();
+  const left = a.toLowerCase().split(sep === "\\" ? /[\\/]/ : "/").reverse();
   const right = b.toLowerCase().split("/").reverse();
   let count = 0;
   while (count < left.length && count < right.length && left[count] === right[count]) count++;

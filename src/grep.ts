@@ -1,11 +1,12 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { globToRegex } from "./glob-util.js";
-import { IGNORED_SOURCE_DIRS, isPathBlocked } from "./fs-util.js";
-import { killProcessTree } from "./shell.js";
+import { blockedInside, IGNORED_SOURCE_DIRS } from "./fs-util.js";
+import { executableCandidates } from "./platform.js";
+import { killProcessTree, spawnTree } from "./shell.js";
 
 export const GREP_MAX_MATCHES = 200;
 export const GREP_MAX_CONTEXT_LINES = 20;
@@ -478,9 +479,7 @@ export function resetRipgrepCache(): void {
 export function ripgrepPath(): string | null {
   if (ripgrepCache !== undefined) return ripgrepCache;
   ripgrepCache = null;
-  for (const dir of (process.env.PATH ?? "").split(":")) {
-    if (!dir) continue;
-    const candidate = join(dir, "rg");
+  for (const candidate of executableCandidates("rg")) {
     try {
       accessSync(candidate, constants.X_OK);
       ripgrepCache = candidate;
@@ -601,6 +600,7 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
   const rg = ripgrepPath();
   if (!rg) throw new Error("rg indisponível");
   const basePath = resolve(opts.basePath);
+  const blocked = blockedInside(basePath);
   const args = opts.filesOnly
     ? ["--null", "-l", ...rgBaseArgs({ ...opts, contextLines: 0 }), "--", opts.pattern, basePath]
     : ["--json", ...rgBaseArgs(opts), "--", opts.pattern, basePath];
@@ -630,11 +630,11 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
       if (error) return rejectPromise(error);
       if (opts.filesOnly) {
         return resolvePromise(
-          filesSeen.filter((file) => !isPathBlocked(file)).map((file) => ({ file, line: 0, content: "" }))
+          filesSeen.filter((file) => !blocked(file)).map((file) => ({ file, line: 0, content: "" }))
         );
       }
       resolvePromise(
-        buildMatchesFromRg(entriesByFile, opts.contextLines).filter((match) => !isPathBlocked(match.file))
+        buildMatchesFromRg(entriesByFile, opts.contextLines).filter((match) => !blocked(match.file))
       );
     };
 
@@ -651,10 +651,9 @@ async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<GrepMatch[
       return;
     }
 
-    const proc = spawn(rg, args, {
+    const proc = spawnTree(rg, args, {
       cwd: basePath,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
     });
     child = proc;
 
@@ -932,6 +931,7 @@ function searchWithJs(opts: {
     return text.length > MAX_TESTED_LINE_CHARS ? text.slice(0, MAX_TESTED_LINE_CHARS) : text;
   };
 
+  const blocked = blockedInside(root);
   async function walk(dir: string): Promise<void> {
     if (matches.length >= maxMatches || signal?.aborted) return;
     await ensureIgnore(dir);
@@ -950,11 +950,11 @@ function searchWithJs(opts: {
 
       if (entry.isDirectory()) {
         if (IGNORED_SOURCE_DIRS.has(entry.name)) continue;
-        if (isPathBlocked(fullPath)) continue;
+        if (blocked(fullPath)) continue;
         if (ignore.isIgnored(fullPath, true)) continue;
         await walk(fullPath);
       } else if (entry.isFile()) {
-        if (isPathBlocked(fullPath)) continue;
+        if (blocked(fullPath)) continue;
         if (includePattern && includeRe) {
           const relPath = relative(root, fullPath).replace(/\\/g, "/");
           if (!matchesGlob(relPath, entry.name, includePattern, includeRe)) continue;

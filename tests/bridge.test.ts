@@ -8,6 +8,7 @@ import { readLines, type BridgeCommand, type BridgeEvent } from "../src/bridge.j
 import { stripAnsi } from "../src/cli/ansi.js";
 import { SLASH_COMMANDS } from "../src/cli/commands.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+import { isWin, processIds } from "./helpers/processes.js";
 
 const ENTRY = join(import.meta.dir, "..", "src", "index.tsx");
 const dirs: string[] = [];
@@ -105,7 +106,7 @@ function spawnBridge(project: string, dataDir: string, home: string, fake: FakeP
 
 const command = (cmd: string): FakeScript => ({ kind: "tool_calls", calls: [{ name: "execute_command", arguments: { command: cmd } }] });
 const ASK = { permissions: { ask: ["command:echo *"] } };
-const alive = (pattern: string) => spawnSync("pgrep", ["-fx", pattern]).status === 0;
+const alive = (pattern: string) => (isWin ? processIds(new RegExp(pattern)).length > 0 : spawnSync("pgrep", ["-fx", pattern]).status === 0);
 const gone = async (pattern: string) => {
   for (let i = 0; i < 100 && alive(pattern); i++) await new Promise((r) => setTimeout(r, 50));
   return !alive(pattern);
@@ -268,7 +269,8 @@ describe("bridge: permissões", () => {
     b.send({ type: "answer", id: (await b.next("question")).id, text: "E" });
     await b.next("turn_end");
     expect(b.events.filter((e) => e.type === "question").length).toBe(1);
-    expect(readFileSync(join(b.project, "a.txt"), "utf8")).toBe("x\nx\n");
+    // Windows PowerShell writes UTF-16 with CRLF.
+    expect(readFileSync(join(b.project, "a.txt"), isWin ? "utf16le" : "utf8").match(/x/g)).toHaveLength(2);
   }, 30_000);
 
   test("'Projeto' grava a regra no config.json", async () => {
@@ -300,7 +302,7 @@ describe("bridge: permissões", () => {
   }, 30_000);
 
   test(".mcp.json do projeto: só conecta com Sim, e a mensagem espera a resposta", async () => {
-    const server = { mcpServers: { falso: { command: "sh", args: ["-c", "touch conectou; cat"] } } };
+    const server = { mcpServers: { falso: { command: process.execPath, args: ["-e", "require('fs').writeFileSync('conectou', ''); process.stdin.resume()"] } } };
     const b = await start([{ kind: "text", text: "oi" }], {}, (p) => writeFileSync(join(p, ".mcp.json"), JSON.stringify(server)));
     b.send({ type: "send", text: "olá" });
     const q = await b.next("question");
@@ -523,7 +525,8 @@ describe("bridge: fim", () => {
       command("sleep 98763"),
     ]);
     b.send({ type: "send", text: "guarde isto" });
-    for (let i = 0; i < 300 && !(alive("sleep 98762") && alive("sleep 98763")); i++) await new Promise((r) => setTimeout(r, 20));
+    // On Windows a look takes a second, during which the fake provider, in this process, cannot answer.
+    for (let i = 0; i < 300 && !(alive("sleep 98762") && alive("sleep 98763")); i++) await new Promise((r) => setTimeout(r, isWin ? 1_000 : 20));
     expect([alive("sleep 98762"), alive("sleep 98763")]).toEqual([true, true]);
     b.child.stdin!.end();
     expect(await b.exit).toBe(0);
@@ -536,7 +539,7 @@ describe("bridge: fim", () => {
     again.send({ type: "send", text: "continue" });
     await again.next("turn_end");
     expect(JSON.stringify(b.fake.requests.at(-1)!.messages)).toContain("guarde isto");
-  }, 40_000);
+  }, isWin ? 120_000 : 40_000);
 
   test("sem configuração, sai com a explicação em vez de esperar uma resposta", async () => {
     const dataDir = tempDir();

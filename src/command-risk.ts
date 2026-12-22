@@ -3,6 +3,7 @@
  * a convenience for the default permission, not a sandbox (a script can hide anything).
  */
 
+import { isWindows } from "./platform.js";
 import { hasRootProcess } from "./shell.js";
 
 /** Where a command name may appear: start, after an operator, inside `sh -c "..."` or a wrapper. */
@@ -19,10 +20,12 @@ const INSTALLS = [
   startsWith("(?:apt|apt-get|dnf|zypper)(?: -\\S+)* install|pacman -S\\S*"),
   startsWith("(?:npm|pnpm|bun)(?= [^\\n;&|]*(?:-g|--global)(?:\\s|$)) (?:[^\\n;&|]* )?(?:install|i|add)|yarn global add"),
   /\b(?:curl|wget)\b[^\n;&]*\|\s*(?:\S*\/)?(?:ba|z|da)?sh\b/,
+  // PowerShell's version of it, in either order: `irm url | iex`, `iex (irm url)`.
+  /^(?=[\s\S]*\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget|downloadstring)\b)[\s\S]*\b(?:iex|invoke-expression)\b/i,
 ];
 
 /** siliconflower's own config (keys and permission rules) or a run of it without permissions. */
-const OWN_SETTINGS = /\.siliconflower\b[^\n]*\bconfig\.json|\bsiliconflower\b[^\n;&|]*--bypass-permissions/;
+const OWN_SETTINGS = /\.siliconflower\b[^\n]*\bconfig\.json|\bsiliconflower\b[^\n;&|]*--bypass-permissions/i;
 
 /** `sudo`, `doas` and `su` ask for the password in a terminal, which the model's commands do not have. */
 export function usesTerminalElevation(command: string): boolean {
@@ -37,13 +40,18 @@ export function usesPkexec(command: string): boolean {
 /** Why the command asks before running when no permission rule matches; undefined when it runs. */
 export function commandRisk(command: string): string | undefined {
   if (usesPkexec(command)) return "roda como administrador (a senha é pedida em uma janela)";
-  if (INSTALLS.some((pattern) => pattern.test(command))) return "instala programas fora do projeto";
+  // On Windows the same program may be written with its extension: `npm.cmd`, `pip.exe`.
+  const plain = command.replace(/\.(?:cmd|exe)(?=[\s"']|$)/gi, "");
+  if (INSTALLS.some((pattern) => pattern.test(plain))) return "instala programas fora do projeto";
   if (OWN_SETTINGS.test(command)) return "mexe na configuração do próprio siliconflower (chaves e permissões)";
   return undefined;
 }
 
 /** Answer to a refused `sudo`, so the next call gets it right. */
-export function elevationAdvice(env: NodeJS.ProcessEnv = process.env): string {
+export function elevationAdvice(env: NodeJS.ProcessEnv = process.env, windows = isWindows()): string {
+  if (windows) {
+    return "sudo não é executado por aqui: no Windows, um comando de administrador precisa da confirmação do usuário na janela do sistema (UAC). Mostre o comando para ele mesmo rodar em um PowerShell aberto como administrador.";
+  }
   if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
     return "sudo, su e doas não funcionam aqui: não há terminal para digitar a senha, e sem interface gráfica o pkexec também não tem onde pedi-la. Mostre o comando ao usuário para ele mesmo rodar.";
   }

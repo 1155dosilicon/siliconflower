@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { chmod, readFile, realpath, rename, rm, stat, writeFile, access } from "node:fs/promises";
 import { ensureDir, getGlobalDataDir, tempSiblingPath } from "./fs-util.js";
 import { contextBudget } from "./context.js";
+import { isWindows } from "./platform.js";
 import { parsePrices } from "./cost.js";
 import { DEFAULT_WEIGHTS, type TokenWeights } from "./turn-limits.js";
 import type { AppConfig, McpOAuthConfig, McpServerConfig, Mode, ModelProfiles, PermissionRules, ProviderId } from "./types.js";
@@ -85,6 +86,7 @@ async function readConfigFile(applyEnv: boolean): Promise<AppConfig | null> {
 
 /** Fixes files saved by older versions. May fail on a read-only target (Nix store): that is fine. */
 async function restrictConfigAccess(): Promise<void> {
+  if (isWindows()) return; // no permission bits: the user's folder is already only theirs
   try {
     if (((await stat(CONFIG_FILE)).mode & 0o077) !== 0) await chmod(CONFIG_FILE, CONFIG_MODE);
   } catch {
