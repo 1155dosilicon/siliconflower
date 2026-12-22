@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-22
+
 ### Adicionado
 - **Windows x86_64**: `siliconflower.exe`, com a mesma tela, os mesmos comandos e a mesma configuração do Linux; comandos e hooks rodam no PowerShell 5.1 (`src/shell.ts`, `src/windows-job.ts`, `tela/src/windows/`; diferenças em `docs/PLATAFORMAS.md`).
 - **Instalador para Windows** (`npm run install:bin`, `scripts/install.ps1`), sem administrador, e `siliconflower upgrade` com o `siliconflower-windows-x64.exe` da release.

@@ -9,7 +9,7 @@ Depois de configurado, o modelo pode usar ferramentas que:
 - leem, criam, editam, movem e listam arquivos (caminhos relativos são resolvidos a partir do `cwd`);
 - buscam arquivos e conteúdo recursivamente;
 - excluem arquivos e pastas (`delete_path`);
-- executam qualquer comando de shell (`execute_command`: `$SHELL -c` no Linux) com os mesmos privilégios do usuário;
+- executam qualquer comando de shell (`execute_command`: `$SHELL -c` no Linux, PowerShell no Windows) com os mesmos privilégios do usuário;
 - iniciam os servidores MCP configurados, seja qual for o executável.
 
 **Não há sandbox.** O agente tem os mesmos privilégios de quem roda o `siliconflower`.
@@ -17,7 +17,7 @@ Depois de configurado, o modelo pode usar ferramentas que:
 ## Proteções embutidas
 
 - **`delete_path`** exige `confirm: true` em qualquer exclusão. Raízes de disco, a pasta do usuário, o diretório atual e as pastas acima deles não podem ser removidos por essa ferramenta.
-- **Caminhos sensíveis** (`/etc`, `/root`, `/boot`, `/proc`, `.ssh`, `.aws` e o `config.json` da pasta de dados, com a chave de API, inclusive via link simbólico) são bloqueados no caminho passado às ferramentas de arquivo, busca e grep, e as buscas recursivas (`grep_content`, `search_files`, `repo_map`, `find_symbol`) não entram neles a partir de uma pasta acima. Em `/proc`, isso barra a leitura de `environ`, `cmdline`, `mem` e dos demais arquivos de processos do mesmo usuário.
+- **Caminhos sensíveis** (`/etc`, `/root`, `/boot`, `/proc`, `.ssh`, `.aws` e o `config.json` da pasta de dados, com a chave de API, inclusive via link simbólico; no Windows, também `System32` e `SysWOW64`) são bloqueados no caminho passado às ferramentas de arquivo, busca e grep, e as buscas recursivas (`grep_content`, `search_files`, `repo_map`, `find_symbol`) não entram neles a partir de uma pasta acima. Em `/proc`, isso barra a leitura de `environ`, `cmdline`, `mem` e dos demais arquivos de processos do mesmo usuário.
   - Nas buscas recursivas, `grep_content` sempre pula pastas e arquivos ocultos (no ripgrep e no fallback JS) e ambos os caminhos filtram resultados em caminhos bloqueados; o `.gitignore` é respeitado como filtro de conveniência do projeto, não como barreira de segurança.
   - `search_files` pula pastas ocultas, a menos que receba `includeHidden: true`; nesse caso pode **listar nomes** dentro delas (menos em `.ssh` e `.aws`), mas a leitura continua bloqueada.
 - **`web_fetch`** bloqueia:
@@ -73,6 +73,8 @@ A CLI guarda as conversas em `~/.siliconflower/workspaces/<projeto>/sessions/`, 
 `SILICONFLOWER.md` e `AGENTS.md` são enviados ao modelo como instruções do projeto, procurados na pasta atual e nas pastas acima dela. Num repositório clonado de terceiros, esses arquivos podem conter instruções maliciosas (*prompt injection*), por exemplo para rodar comandos ou enviar arquivos para fora. Leia esses arquivos antes de abrir o agente num repositório que você não conhece. O mesmo vale para memórias antigas em `<raiz>/.siliconflower/memory/` (local usado por versões antigas), que ainda entram no índice de memórias do prompt.
 
 **Instruções, skills, agentes e comandos vêm do repositório.** Além de `SILICONFLOWER.md`/`AGENTS.md`, o agente lê `.agents/skills/<nome>/SKILL.md`, `.siliconflower/agents/*.md` (inclusive quando delegados por `run_task` com `agent`) e `.siliconflower/commands/*.md` (comandos `/` próprios) da pasta atual e da raiz do projeto. Esses arquivos entram no prompt de sistema ou no texto da mensagem e podem conter instruções maliciosas (*prompt injection*): revise-os antes de abrir o agente num repositório de terceiros.
+
+**O `.env` e o `bunfig.toml` do repositório não são lidos pelo binário** (desde a 0.26.0). Antes, um projeto clonado podia trocar o endereço do provedor, e receber a chave de API, ou executar código assim que o programa abria. No Windows, um `git.cmd` ou `git.exe` deixado na pasta do projeto também não roda no lugar do Git: os programas que o siliconflower chama são procurados só no `PATH` e no `System32`.
 
 **Hooks nunca vêm do repositório.** Um `<raiz>/.siliconflower/hooks.json`, lido até a 0.8.0, é ignorado: um projeto clonado rodaria comandos seus a cada `execute_command`, mesmo um `git status`. Os hooks só vêm do `config.json` e de `hooks.json` dentro de `~/.siliconflower/` (do workspace ou global); `show_hooks` avisa quando há um arquivo ignorado e diz para onde movê-lo.
 
