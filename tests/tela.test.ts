@@ -99,7 +99,7 @@ class Screen {
   /** Names as tmux has them. */
   press(...keys: string[]): void {
     if (this.console) this.console.press(...keys);
-    else for (const key of keys) this.press(key);
+    else this.tmux("send-keys", ...keys);
   }
   type(text: string, enter = true): void {
     if (this.console) return this.console.type(text, enter);

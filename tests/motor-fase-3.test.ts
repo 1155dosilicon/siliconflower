@@ -1,6 +1,6 @@
 import { runTurn } from "../src/run.js";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -24,7 +24,8 @@ import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.
 
 const dirs: string[] = [];
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "sf-fase3-"));
+  // The real path is what a shell prints: on Windows the temp folder may have a short name (RUNNER~1).
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "sf-fase3-")));
   dirs.push(dir);
   return dir;
 }

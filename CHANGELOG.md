@@ -16,6 +16,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ### Corrigido
 - **`/undo` mantém o fim de linha LF com `core.autocrlf` ligado** (o padrão do Git no Windows) ou com regra de texto no `.gitattributes`; antes o arquivo voltava com CRLF (`src/services/snapshot.ts`).
+- **`exit_worktree` reconhece o worktree pedido por um link ou pelo nome curto do Windows** (`C:\Users\JOAOSI~1`); antes dizia que ele não estava registrado (`src/services/worktree.ts`).
 - **Buscar por um link que leva a uma pasta bloqueada não mostra mais o que há nela**, como o `config.json` do programa (`src/fs-util.ts`, `src/grep.ts`, `src/glob-util.ts`).
 
 ## [0.25.4] - 2026-12-20

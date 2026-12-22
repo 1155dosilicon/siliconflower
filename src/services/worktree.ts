@@ -118,21 +118,22 @@ export async function exitWorktree(
 ): Promise<{ result: string; isError: boolean }> {
   try {
     const requestedPath = resolve(cwd, worktreePath);
-    const worktrees = await listWorktrees(cwd);
+    const target = await realpathOrSelf(requestedPath);
+    // By the real path: Git answers with it, and the one asked for may go through a link or, on
+    // Windows, have a short name (`C:\Users\JOAOSI~1`).
+    const worktrees = await Promise.all((await listWorktrees(cwd)).map(async (tree) => ({ ...tree, path: await realpathOrSelf(tree.path) })));
     // Case folding is only right on case-insensitive filesystems: on Linux two paths that differ
     // in case are different folders, so a wrong-case path must not match a registered worktree.
     const comparable = (path: string) => (process.platform === "linux" ? path : path.toLowerCase());
-    const wanted = comparable(requestedPath);
-    const registered = worktrees.find((tree) => comparable(resolve(tree.path)) === wanted);
+    const registered = worktrees.find((tree) => comparable(tree.path) === comparable(target));
     if (!registered) {
       return { result: `Worktree não registrado neste repositório: ${requestedPath}`, isError: true };
     }
-    const target = await realpathOrSelf(requestedPath);
     if (isInside(target, await realpathOrSelf(cwd))) {
       return { result: `O worktree ${requestedPath} é o diretório de trabalho atual e não pode ser removido daqui.`, isError: true };
     }
     // Git ignores .worktrees/, so it would erase a nested worktree without asking for --force.
-    const nested = worktrees.filter((tree) => resolve(tree.path) !== target && isInside(target, resolve(tree.path)));
+    const nested = worktrees.filter((tree) => tree.path !== target && isInside(target, tree.path));
     if (nested.length) {
       return { result: `Há outro worktree dentro de ${requestedPath}; remova-o antes: ${nested.map((tree) => tree.path).join(", ")}`, isError: true };
     }

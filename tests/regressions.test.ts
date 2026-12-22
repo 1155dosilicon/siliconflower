@@ -4054,6 +4054,21 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       }
     });
 
+    test("exit_worktree reconhece o worktree pedido por um link para o repositório", async () => {
+      const cwd = repo();
+      const context = mainContext(cwd);
+      await runBuiltin("enter_worktree", { branchName: "fora" }, context);
+      const link = `${cwd}-link`;
+      symlinkSync(cwd, link, "junction");
+      try {
+        const exit = await runBuiltin("exit_worktree", { worktreePath: join(link, ".worktrees", "fora") }, context);
+        expect(exit).toMatchObject({ isError: false, result: expect.stringContaining("removido com sucesso") });
+        expect(existsSync(join(cwd, ".worktrees", "fora"))).toBe(false);
+      } finally {
+        rmSync(link, { force: true, recursive: false });
+      }
+    });
+
     test("exit_worktree recusa worktree em uso, o atual e o que tem outro dentro", async () => {
       const cwd = repo();
       const context = mainContext(cwd);

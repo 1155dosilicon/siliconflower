@@ -75,8 +75,9 @@ describe("fs-util", () => {
 
   for (const engine of ["rg", "busca própria"]) {
     test("a search that starts at another spelling of a blocked folder shows nothing of it: " + engine, async () => {
-      const path = process.env.PATH;
+      const { PATH: path, SILICONFLOWER_DATA_DIR: dataDir } = process.env;
       const dir = await mkdtemp(join(tmpdir(), "sf-bloqueio-"));
+      process.env.SILICONFLOWER_DATA_DIR = join(dir, "dados"); // the shared one has files of other tests
       const config = join(getGlobalDataDir(), "config.json");
       try {
         if (engine !== "rg") process.env.PATH = "";
@@ -87,12 +88,13 @@ describe("fs-util", () => {
         for (const start of [join(dir, "link"), ...(isWin ? ["\\\\?\\", "\\\\.\\"].map((prefix) => prefix + getGlobalDataDir()) : [])]) {
           const found = await runBuiltin("grep_content", { path: start, pattern: "marca-do-config" });
           const names = await runBuiltin("search_files", { path: start, pattern: "**/*.json" });
-          expect([start, found.result.includes("marca-do-config"), names.result.includes("config.json")]).toEqual([start, false, false]);
+          expect([start, found.result]).toEqual([start, expect.not.stringContaining("marca-do-config")]);
+          expect([start, names.result]).toEqual([start, expect.not.stringContaining("config.json")]);
         }
       } finally {
         process.env.PATH = path;
+        process.env.SILICONFLOWER_DATA_DIR = dataDir;
         resetRipgrepCache();
-        await rm(config, { force: true });
         await rm(dir, { recursive: true, force: true });
       }
     });
