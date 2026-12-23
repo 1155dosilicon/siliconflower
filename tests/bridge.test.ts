@@ -487,12 +487,14 @@ describe("bridge: comandos", () => {
 
   test("cancelar o aviso de uma tarefa não perde o de outra", async () => {
     const late = (name: string) => ({ name: "execute_command", arguments: { command: `sleep 1; echo ${name}`, runInBackground: true } });
+    // Holds only the first turn, until both tasks end: in the last one it would hold the end of the bridge.
+    const onTurnEnd = isWin ? "if (!(Test-Path marca)) { New-Item marca; sleep 6 }" : "[ -e marca ] || { touch marca; sleep 6; }";
     const b = await start([
       { kind: "tool_calls", calls: [late("AVISO_A"), late("AVISO_B")] },
       { kind: "text", text: "deixei rodando" },
       { kind: "text", text: "lento ".repeat(200), chunks: 200, chunkDelayMs: 100 },
       { kind: "text", text: "certo" },
-    ], { hooks: { onTurnEnd: "sleep 6" } });
+    ], { hooks: { onTurnEnd } });
     b.send({ type: "send", text: "rode atrás" });
     await b.next("note");
     await b.next("note");
