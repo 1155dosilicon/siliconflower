@@ -1,6 +1,6 @@
 import { describe, expect, test, afterAll, afterEach } from "bun:test";
 import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
-import { statSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, statSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -38,6 +38,7 @@ import { LiveRegion, tailLines } from "../src/cli/index.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "../src/cli/markdown.js";
 import { isWin, processIds } from "./helpers/processes.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+import { fakeMcp } from "./helpers/fake-mcp.js";
 import { PTY_AVAILABLE, ptyTestName, startPty, type PtyProcess } from "./helpers/pty.js";
 
 const tmp = join(tmpdir(), `sf_regressions_${Date.now()}`);
@@ -3764,6 +3765,79 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       }
     });
 
+    test("ajuste que um erro deixou sem entregar fica na conversa dele, e não vai para outra", async () => {
+      const seen: ChatMessage[][] = [];
+      let fail!: () => void;
+      const failing = new Promise<void>((resolve) => { fail = resolve; });
+      const session = new AgentSession(configFor("http://127.0.0.1:1/v1"), {}, {
+        cwd: tempDir(),
+        stream: async function* (opts): AsyncGenerator<StreamEvent> {
+          const adjustments = opts.takeSteering?.() ?? [];
+          seen.push([...opts.messages, ...adjustments.map((content): ChatMessage => ({ role: "user", content }))]);
+          if (seen.length === 1) {
+            await failing;
+            yield { type: "error", message: "HTTP 500" };
+            return;
+          }
+          yield { type: "done", content: "ok", reasoning: "", messages: [{ role: "assistant", content: "ok" }] };
+        },
+      });
+      const turn = session.send("A");
+      await until(() => seen.length === 1);
+      expect(session.steer("AJUSTE X")).toBe(true);
+      fail();
+      await turn;
+      await session.send("B");
+      expect(seen[1]!.map((m) => m.content).filter((c) => c === "AJUSTE X" || c === "B")).toEqual(["AJUSTE X", "B"]);
+      (session as unknown as { steering: string[] }).steering.push("AJUSTE Y");
+      session.newConversation();
+      await session.send("C");
+      expect(seen[2]!.map((m) => m.content)).toEqual(["C"]);
+      await session.close();
+    });
+
+    test("hook que bloqueia a mensagem tira da tela ela, e não o ajuste", async () => {
+      const cwd = tempDir();
+      const session = new AgentSession(configFor("http://127.0.0.1:1/v1", { hooks: { onPromptSubmit: isWin ? "sleep 1; exit 2" : "sleep 0.5; exit 2" } }), {}, { cwd });
+      const turn = session.send("BLOQUEADA");
+      await until(() => session.getState().streaming);
+      expect(session.steer("AJUSTE")).toBe(true);
+      await turn;
+      expect(session.getState().error).toContain("bloqueada pelo hook");
+      expect(session.getState().messages).toEqual([]);
+      expect((session as unknown as { steering: string[] }).steering).toEqual([]);
+      await session.close();
+    });
+
+    test("cancelar no meio de um passo não perde a imagem que ele já leu", async () => {
+      const cwd = tempDir();
+      const image = join(cwd, "a.png");
+      writeFileSync(image, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+      const fake = await startFakeProvider([
+        { kind: "tool_calls", calls: [
+          { name: "read_media", arguments: { path: image } },
+          { name: "execute_command", arguments: { command: "sleep 30" } },
+          { name: "write_file", arguments: { path: join(cwd, "x"), content: "x" } },
+        ] },
+        { kind: "text", text: "vi" },
+      ]);
+      const session = new AgentSession({ ...configFor(fake.baseURL), model: "qwen3-vl-plus" }, {}, { cwd });
+      try {
+        const turn = session.send("olhe");
+        await until(() => session.getState().status.includes("execute_command"));
+        session.cancel();
+        await turn;
+        await session.send("e então?");
+        const sent = fake.requests.at(-1)!.messages as { role: string; content: unknown }[];
+        const last = sent.findLastIndex((m) => m.role === "tool");
+        expect(sent.filter((m) => m.role === "tool")).toHaveLength(3);
+        expect(JSON.stringify(sent[last + 1])).toContain("image_url");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
     test("ajuste já injetado continua no histórico se o turno é cancelado depois", async () => {
       const cwd = tempDir();
       const fake = await startFakeProvider([
@@ -3970,6 +4044,126 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       writeFileSync(join(cwd, "x.bat"), "mudou\r\n");
       await manager.restore(before);
       expect(readFileSync(join(cwd, "x.bat"), "utf8")).toBe("echo 1\r\necho 2\r\n");
+    });
+
+    test("depois de um /compact que resumiu passos do próprio turno, o modelo sabe que foi desfeito", async () => {
+      const cwd = repo();
+      const fake = await startFakeProvider([
+        { kind: "text", text: "um ".repeat(400) },
+        ...[1, 2, 3].map((i) => write(join(cwd, `n${i}.txt`), "x ".repeat(3000))),
+        { kind: "text", text: "FIM" },
+      ]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd, summarize: async () => "RESUMO: criei n1.txt" });
+      try {
+        await session.send("antes");
+        await session.send("PEDIDO");
+        expect((await session.compact()).method).toBe("semantic");
+        expect(historyOf(session).some((m) => m.content === "PEDIDO")).toBe(true);
+        expect((await session.undoLastTurn()).ok).toBe(true);
+        expect(existsSync(join(cwd, "n1.txt"))).toBe(false);
+        expect(historyOf(session).at(-1)!.content).toContain("desfez com /undo");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("não apaga um worktree aninhado cujo commit mudou", async () => {
+      const cwd = repo();
+      git(cwd, "worktree", "add", "-q", "wt");
+      const wt = join(cwd, "wt");
+      const manager = new SnapshotManager(cwd);
+      const before = (await manager.capture())!;
+      writeFileSync(join(wt, "a.txt"), "novo commit\n");
+      git(wt, "commit", "-qam", "dentro");
+      writeFileSync(join(wt, "solto.txt"), "não commitado\n");
+      const res = await manager.restore(before);
+      expect(statSync(wt).isDirectory()).toBe(true);
+      expect(readFileSync(join(wt, "solto.txt"), "utf8")).toBe("não commitado\n");
+      expect(res).toEqual({ restored: [], deleted: [], skipped: ["wt"] });
+    });
+
+    test("não apaga um worktree feito à mão que enter_worktree passou a ignorar", async () => {
+      const cwd = repo();
+      git(cwd, "worktree", "add", "-q", ".worktrees/meu");
+      const loose = join(cwd, ".worktrees", "meu", "solto.txt");
+      writeFileSync(loose, "x\n");
+      const manager = new SnapshotManager(cwd);
+      const before = (await manager.capture())!;
+      const { todos: _todos, ...context } = new SessionContext(cwd);
+      expect((await runBuiltin("enter_worktree", { branchName: "outro" }, { ...context, cwd })).isError).toBe(false);
+      await manager.restore(before);
+      expect(readFileSync(loose, "utf8")).toBe("x\n");
+    });
+
+    test("não apaga arquivo ignorado que o turno passou a versionar", async () => {
+      const cwd = repo({ ".gitignore": ".env\n", "a.txt": "a\n" });
+      writeFileSync(join(cwd, ".env"), "SEGREDO=1\n");
+      mkdirSync(join(cwd, "sub"));
+      writeFileSync(join(cwd, "sub", "x"), "x\n");
+      writeFileSync(join(cwd, "sub", ".env"), "SEGREDO=2\n");
+      const manager = new SnapshotManager(cwd);
+      const before = (await manager.capture())!;
+      git(cwd, "add", "-f", ".env");
+      git(cwd, "commit", "-qm", "env");
+      git(join(cwd, "sub"), "init", "-q");
+      git(join(cwd, "sub"), "add", "x");
+      git(join(cwd, "sub"), "commit", "-qm", "sub");
+      await manager.restore(before);
+      expect(readFileSync(join(cwd, ".env"), "utf8")).toBe("SEGREDO=1\n");
+      expect(readFileSync(join(cwd, "sub", ".env"), "utf8")).toBe("SEGREDO=2\n");
+      expect(readFileSync(join(cwd, "sub", "x"), "utf8")).toBe("x\n");
+    });
+
+    test("arquivo que não volta é erro, e o turno continua podendo ser desfeito", async () => {
+      const cwd = repo();
+      const path = join(cwd, "a.txt");
+      writeFileSync(path, "só no snapshot\n");
+      const fake = await startFakeProvider([write(path, "do turno\n"), { kind: "text", text: "pronto" }]);
+      const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
+      try {
+        await session.send("mude");
+        const id = spawnSync("git", ["hash-object", "--stdin"], { cwd, input: "só no snapshot\n", encoding: "utf8" }).stdout.trim();
+        const object = join(cwd, ".git", "objects", id.slice(0, 2), id.slice(2));
+        const bytes = readFileSync(object);
+        rmSync(object, { force: true });
+        const failed = await session.undoLastTurn();
+        expect(failed.ok).toBe(false);
+        expect(failed.detail).toContain("a.txt");
+        expect(session.getState().messages).toHaveLength(2);
+        writeFileSync(object, bytes);
+        expect((await session.undoLastTurn()).ok).toBe(true);
+        expect(readFileSync(path, "utf8")).toBe("só no snapshot\n");
+      } finally {
+        await session.close();
+        await fake.close();
+      }
+    });
+
+    test("sem core.symlinks, o link versionado volta como o texto que era", async () => {
+      const cwd = repo();
+      git(cwd, "config", "core.symlinks", "false");
+      const id = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd, input: "a.txt", encoding: "utf8" }).stdout.trim();
+      git(cwd, "update-index", "--add", "--cacheinfo", `120000,${id},link`);
+      git(cwd, "commit", "-qm", "link");
+      writeFileSync(join(cwd, "link"), "a.txt");
+      const manager = new SnapshotManager(cwd);
+      const before = (await manager.capture())!;
+      writeFileSync(join(cwd, "link"), "mudou");
+      expect((await manager.restore(before)).restored).toEqual(["link"]);
+      expect(lstatSync(join(cwd, "link")).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(cwd, "link"), "utf8")).toBe("a.txt");
+    });
+
+    test("não remove a pasta em que a sessão trabalha", async () => {
+      const cwd = repo();
+      const dir = join(cwd, "apps", "novo");
+      mkdirSync(join(dir, "src"), { recursive: true });
+      const manager = new SnapshotManager(dir);
+      const before = (await manager.capture())!;
+      writeFileSync(join(dir, "src", "a.txt"), "x");
+      expect((await manager.restore(before)).deleted).toEqual(["apps/novo/src/a.txt"]);
+      expect([existsSync(dir), existsSync(join(dir, "src"))]).toEqual([true, false]);
     });
   });
 
@@ -4257,6 +4451,155 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       await runBuiltin("read_file", { path }, context);
       await runBuiltin("edit_file", { path: join(cwd, "link.txt"), oldText: "A", newText: "A2" }, context);
       expect((await runBuiltin("edit_file", { path, oldText: "B", newText: "B2" }, context)).isError).toBe(false);
+    });
+
+    test("/undo espera parar de verdade o subagente encerrado logo antes", async () => {
+      const cwd = repo();
+      const late = join(cwd, "tarde.txt");
+      const session = new AgentSession(configFor("http://127.0.0.1:1/v1"), {}, {
+        cwd,
+        stream: async function* (opts): AsyncGenerator<StreamEvent> {
+          await opts.executeTool("write_file", { path: join(cwd, "novo.txt"), content: "x" });
+          yield { type: "done", content: "ok", reasoning: "", messages: [{ role: "assistant", content: "ok" }] };
+        },
+      });
+      await session.send("crie");
+      await (session as unknown as { endCapture?: Promise<unknown> }).endCapture;
+      const done = Bun.sleep(300).then(() => writeFileSync(late, "x"));
+      session.context.backgroundTasks.register({ id: "sub_y", type: "subagent", description: "y", status: "running", startedAt: new Date().toISOString(), cancel: () => {}, done });
+      session.context.backgroundTasks.kill("sub_y");
+      // What it wrote after the turn asks for a confirmation.
+      expect((await session.undoLastTurn()).detail).toContain("tarde.txt");
+      expect((await session.undoLastTurn()).ok).toBe(true);
+      await Bun.sleep(300);
+      expect([existsSync(late), existsSync(join(cwd, "novo.txt"))]).toEqual([false, false]);
+      await session.close();
+    });
+
+    test("arquivo com mais de 2 MB aceita duas edições seguidas, e recusa depois de mudar por fora", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "grande.txt");
+      writeFileSync(path, `A\nB\nC\n${"linha\n".repeat(500_000)}`);
+      const context = mainContext(cwd);
+      expect((await runBuiltin("edit_file", { path, oldText: "A", newText: "A2" }, context)).isError).toBe(false);
+      expect((await runBuiltin("edit_file", { path, oldText: "B", newText: "B2" }, context)).isError).toBe(false);
+      appendFileSync(path, "do usuário\n");
+      expect((await runBuiltin("edit_file", { path, oldText: "C", newText: "C2" }, context)).result).toContain("modificado externamente");
+    });
+
+    for (const what of ["arquivo", "pasta"] as const) {
+      test(`mover ${what} não esquece o que foi lido`, async () => {
+        const cwd = tempDir();
+        mkdirSync(join(cwd, "p"));
+        const [from, to] = [join(cwd, "p", "a.txt"), what === "arquivo" ? join(cwd, "b.txt") : join(cwd, "q", "a.txt")];
+        writeFileSync(from, "um\n");
+        const context = mainContext(cwd);
+        await runBuiltin("read_file", { path: from }, context);
+        const move = what === "arquivo" ? { source: from, destination: to } : { source: join(cwd, "p"), destination: join(cwd, "q") };
+        expect((await runBuiltin("move_path", move, context)).isError).toBe(false);
+        writeFileSync(to, "do usuário\n");
+        expect((await runBuiltin("write_file", { path: to, content: "x" }, context)).result).toContain("modificado externamente");
+        expect(readFileSync(to, "utf8")).toBe("do usuário\n");
+        // Untouched since the read, it needs no other one after the move.
+        await runBuiltin("read_file", { path: to }, context);
+        await runBuiltin("move_path", { source: move.destination, destination: move.source }, context);
+        expect((await runBuiltin("edit_file", { path: from, oldText: "do usuário", newText: "x" }, context)).isError).toBe(false);
+      });
+    }
+
+    test("arquivo que não é UTF-8 não é editado, e o BOM de um UTF-8 fica", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "latin1.c");
+      const bytes = Buffer.from("// configuração\nx = 1;\n", "latin1");
+      writeFileSync(path, bytes);
+      const change = { oldText: "x = 1;", newText: "x = 2;" };
+      for (const [tool, args] of [["edit_file", change], ["apply_patch", { changes: [change] }]] as const) {
+        const res = await runBuiltin(tool, { path, ...args }, mainContext(cwd));
+        expect({ tool, isError: res.isError, utf8: res.result.includes("UTF-8"), same: readFileSync(path).equals(bytes) }).toEqual({ tool, isError: true, utf8: true, same: true });
+        const bom = join(cwd, `${tool}.txt`);
+        writeFileSync(bom, "\uFEFFação\nx = 1;\n");
+        expect((await runBuiltin(tool, { path: bom, ...args }, mainContext(cwd))).isError).toBe(false);
+        expect(readFileSync(bom)).toEqual(Buffer.from("\uFEFFação\nx = 2;\n"));
+      }
+    });
+
+    test("edição sem newText é erro, e não remoção", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "a.txt");
+      writeFileSync(path, "foo();\nbar();\n");
+      const wrong = { oldText: "foo();", new_text: "baz();" };
+      expect((await runBuiltin("edit_file", { path, ...wrong }, mainContext(cwd))).isError).toBe(true);
+      expect((await runBuiltin("apply_patch", { path, changes: [{ oldText: "bar();", newText: "" }, wrong] }, mainContext(cwd))).isError).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe("foo();\nbar();\n");
+      expect((await runBuiltin("edit_file", { path, oldText: "foo();\n", newText: "" }, mainContext(cwd))).isError).toBe(false);
+      expect(readFileSync(path, "utf8")).toBe("bar();\n");
+    });
+
+    test("apply_patch usa o fim de linha do trecho trocado", async () => {
+      const cwd = tempDir();
+      const path = join(cwd, "a.txt");
+      const patched = async (text: string, oldText: string, newText: string) => {
+        writeFileSync(path, text);
+        expect((await runBuiltin("apply_patch", { path, changes: [{ oldText, newText }] }, mainContext(cwd))).isError).toBe(false);
+        return readFileSync(path, "utf8");
+      };
+      expect(await patched("um\r\ndois\ntres\nquatro\n", "dois\ntres", "2\n3")).toBe("um\r\n2\n3\nquatro\n");
+      expect(await patched("um\ndois\n", "dois", "2\r\n3")).toBe("um\n2\n3\n");
+      expect(await patched("um\r\ndois\r\n", "um\ndois", "1\n2")).toBe("1\r\n2\r\n");
+    });
+
+    test("/agent não religa o servidor desligado com /mcp off", async () => {
+      const cwd = tempDir();
+      const [a, b] = [fakeMcp(), fakeMcp()];
+      mkdirSync(join(cwd, ".siliconflower", "agents"), { recursive: true });
+      writeFileSync(join(cwd, ".siliconflower", "agents", "revisor.md"), "---\nname: revisor\ndescription: x\nmcp: a\n---\nRevise.");
+      const session = new AgentSession(configFor("http://127.0.0.1:1/v1", { mcpServers: { a: a.config, b: b.config } }), {}, { cwd });
+      try {
+        await session.start();
+        await until(() => session.mcpStatus() !== null);
+        await session.mcpSetEnabled("b", false);
+        await session.setAgent("revisor");
+        await session.setAgent("off");
+        expect(session.mcpStatus()!.map((s) => [s.server, Boolean(s.disabled)])).toEqual([["a", false], ["b", true]]);
+        expect(b.spawned()).toHaveLength(1);
+        await session.mcpSetEnabled("b", true);
+        expect(b.alive()).toHaveLength(1);
+      } finally {
+        await session.close();
+        a.cleanup();
+        b.cleanup();
+      }
+    });
+
+    // Windows has no signal to send, and its jobs end with the program.
+    describe.skipIf(isWin)("sair do run não deixa processo que ignora SIGTERM", () => {
+      const cases: [string, NodeJS.Signals, (pid: string) => FakeScript[], Partial<AppConfig>?][] = [
+        ["comando em primeiro plano, com Ctrl+C", "SIGINT", (pid) => [call("execute_command", { command: `sh -c "${STUBBORN(pid).replaceAll("$", "\\$")}" >/dev/null 2>&1; echo fim` })]],
+        ["tarefa em background, com SIGTERM", "SIGTERM", (pid) => [call("execute_command", { command: STUBBORN(pid), runInBackground: true }), call("execute_command", { command: "sleep 30" })]],
+        ["tarefa em background, com Ctrl+C no onTurnEnd", "SIGINT", (pid) => [call("execute_command", { command: STUBBORN(pid), runInBackground: true }), { kind: "text", text: "pronto" }], { hooks: { onTurnEnd: "touch marca; sleep 5" } }],
+      ];
+      for (const [name, signal, scripts, extra] of cases) {
+        test(name, async () => {
+          const [cwd, dataDir] = [tempDir(), tempDir()];
+          const pidFile = join(cwd, "pid");
+          const fake = await startFakeProvider(scripts(pidFile));
+          writeFileSync(join(dataDir, "config.json"), JSON.stringify(configFor(fake.baseURL, extra)));
+          const child = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.tsx"), "run", "--json", "rode"], {
+            cwd, env: { ...process.env, SILICONFLOWER_DATA_DIR: dataDir }, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+          });
+          try {
+            await until(() => existsSync(extra ? join(cwd, "marca") : pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
+            if (!extra) await Bun.sleep(300);
+            child.kill(signal);
+            await child.exited;
+            await Bun.sleep(200);
+            expect(alive(pidFile)).toBe(false);
+          } finally {
+            child.kill("SIGKILL");
+            await fake.close();
+          }
+        }, 20_000);
+      }
     });
 
     test("/undo recusa enquanto um subagente trabalha em background", async () => {

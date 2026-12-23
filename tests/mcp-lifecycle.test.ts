@@ -158,20 +158,20 @@ describe("ciclo de vida dos servidores MCP", () => {
     expect(up.result).not.toContain("sem conexão");
   });
 
-  test("servidor HTTP que perdeu a sessão é reconectado na chamada seguinte", async () => {
-    let sessions = new Set<string>();
+  /** An HTTP server with one tool. `refuse` answers in its place when it returns something. */
+  async function httpServer(refuse: (req: Request, method: string, id: number | undefined) => Response | undefined, config: Partial<McpServerConfig> = {}) {
     const http = Bun.serve({
       port: 0,
       async fetch(req) {
         if (req.method !== "POST") return new Response(null, { status: 405 });
+        if (new URL(req.url).pathname !== "/mcp") return refuse(req, "", undefined) ?? new Response(null, { status: 404 });
         const m = (await req.json()) as { id?: number; method: string; params?: { protocolVersion?: string } };
+        const refused = refuse(req, m.method, m.id);
+        if (refused) return refused;
         const reply = (result: object, headers = {}) => Response.json({ jsonrpc: "2.0", id: m.id, result }, { headers });
         if (m.method === "initialize") {
-          const id = crypto.randomUUID();
-          sessions.add(id);
-          return reply({ protocolVersion: m.params!.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "h", version: "1" } }, { "mcp-session-id": id });
+          return reply({ protocolVersion: m.params!.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "h", version: "1" } }, { "mcp-session-id": crypto.randomUUID() });
         }
-        if (!sessions.has(req.headers.get("mcp-session-id") ?? "")) return new Response("Session not found", { status: 404 });
         if (m.id === undefined) return new Response(null, { status: 202 });
         return reply(m.method === "tools/list" ? { tools: [{ name: "t0", inputSchema: { type: "object" } }] } : { content: [{ type: "text", text: "ok" }] });
       },
@@ -179,10 +179,77 @@ describe("ciclo de vida dos servidores MCP", () => {
     cleanups.push(() => http.stop(true));
     const mcp = new McpManager(tmpdir());
     cleanups.push(() => mcp.close());
-    await mcp.connectAll({ h: { url: `http://127.0.0.1:${http.port}/mcp` } });
-    sessions = new Set();
-    await expect(mcp.callTool("t0", {})).rejects.toThrow("perdeu a sessão");
+    const oauth = config.oauth && { ...config.oauth, tokenUrl: `http://127.0.0.1:${http.port}/token` };
+    await mcp.connectAll({ h: { url: `http://127.0.0.1:${http.port}/mcp`, ...config, ...(oauth ? { oauth } : {}) } });
+    return mcp;
+  }
+
+  for (const [status, body] of [[404, "Session not found"], [400, "Bad Request: Server not initialized"]] as const) {
+    test(`servidor HTTP que perdeu a sessão é reconectado na chamada seguinte (${status} ${body})`, async () => {
+      let lost = false;
+      const mcp = await httpServer((_req, method) => {
+        if (method === "initialize") lost = false;
+        return lost ? new Response(body, { status }) : undefined;
+      });
+      lost = true;
+      await expect(mcp.callTool("t0", {})).rejects.toThrow("perdeu a sessão");
+      expect((await mcp.callTool("t0", {})).result).toBe("ok");
+    });
+  }
+
+  for (const end of ["fecha", "falha"] as const) {
+    test(`servidor HTTP cujo stream ${end} antes da resposta dá erro na hora`, async () => {
+      let down = true;
+      const mcp = await httpServer((_req, method) => {
+        if (method !== "tools/call" || !down) return undefined;
+        down = false;
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode(": ping\n\n"));
+            await Bun.sleep(100);
+            if (end === "fecha") controller.close();
+            else controller.error(new Error("caiu"));
+          },
+        });
+        return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+      }, { timeoutMs: 6_000 });
+      const start = Date.now();
+      await expect(mcp.callTool("t0", {})).rejects.toThrow("caiu antes da resposta");
+      expect(Date.now() - start).toBeLessThan(3_000);
+      expect((await mcp.callTool("t0", {})).result).toBe("ok");
+    }, 15_000);
+  }
+
+  test("resposta por stream chega inteira, com acento cortado entre dois pedaços", async () => {
+    const mcp = await httpServer((_req, method, id) => {
+      if (method !== "tools/call") return undefined;
+      const bytes = new TextEncoder().encode(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "ação" }] } })}\n\n`);
+      const cut = bytes.indexOf(0xc3) + 1;
+      const stream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(bytes.slice(0, cut));
+          await Bun.sleep(30);
+          controller.enqueue(bytes.slice(cut));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+    });
+    expect((await mcp.callTool("t0", {})).result).toBe("ação");
+  });
+
+  test("token OAuth recusado é trocado na chamada seguinte", async () => {
+    let issued = 0;
+    let valid = "";
+    const mcp = await httpServer((req, method) => {
+      if (!method) return Response.json({ access_token: (valid = `token-${++issued}`), token_type: "bearer", expires_in: 3600 });
+      return req.headers.get("authorization") === `Bearer ${valid}` ? undefined : new Response("expired", { status: 401 });
+    }, { oauth: { tokenUrl: "", clientId: "c", clientSecret: "s" } });
     expect((await mcp.callTool("t0", {})).result).toBe("ok");
+    valid = "revogado";
+    await expect(mcp.callTool("t0", {})).rejects.toThrow("recusou o token");
+    expect((await mcp.callTool("t0", {})).result).toBe("ok");
+    expect(issued).toBe(2);
   });
 
   test("runtime quente tenta de novo o servidor que tinha falhado", async () => {
@@ -247,6 +314,33 @@ describe("stdout e encerramento da CLI", () => {
     expect(JSON.parse(option.output.stdout)).toMatchObject({ ok: false, error: expect.stringContaining("--nope") });
     expect(JSON.parse(resume.output.stdout)).toMatchObject({ ok: false, error: expect.stringContaining("nao-existe") });
   }, 20_000);
+
+  test("run --json termina mesmo que quem lê o stderr vá embora", async () => {
+    const step = { kind: "tool_calls" as const, calls: [{ name: "execute_command", arguments: { command: "sleep 1" } }] };
+    const run = await cli("run --json oi", { provider: await provider(step, step, step, { kind: "text", text: "fim" }) });
+    run.child.stdin!.end();
+    await until(() => run.output.stderr.includes("execute_command"), 15_000);
+    run.child.stderr!.destroy();
+    expect((await run.exit).code).toBe(0);
+    await until(() => run.output.stdout.endsWith("\n"));
+    expect(JSON.parse(run.output.stdout)).toMatchObject({ ok: true, text: "fim" });
+  }, 30_000);
+
+  test("siliconflower mcp termina quando o cliente manda tudo e fecha o stdin na hora", async () => {
+    const server = fake({ ignoreEof: true });
+    const slow = await provider({ kind: "text", text: "lento ".repeat(200), chunks: 200, chunkDelayMs: 100 });
+    const run = await cli("mcp", { servers: { x: server.config }, provider: slow });
+    const messages = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
+      { method: "notifications/initialized" },
+      { id: 2, method: "tools/call", params: { name: "ask", arguments: { message: "oi" } } },
+    ];
+    run.child.stdin!.end(messages.map((m) => `${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`).join(""));
+    const { code, ms } = await run.exit;
+    expect(code).toBe(0);
+    expect(ms).toBeLessThan(12_000);
+    expect(server.alive()).toEqual([]);
+  }, 30_000);
 
   test("--help e --version continuam saindo com 0", async () => {
     const runs = await Promise.all([cli("--version"), cli("run --help")]);

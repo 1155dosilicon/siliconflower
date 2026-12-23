@@ -43,6 +43,27 @@ export function processGroupAlive(pid: number): boolean {
 }
 
 /**
+ * Process groups that must not outlive this process: commands still running, and groups told to
+ * leave (SIGTERM) that did not yet. SIGKILL depends on a timer, and `process.exit` drops timers.
+ * Windows needs none of this: its job ends at once.
+ */
+const runningGroups = new Set<number>();
+const leavingGroups = new Set<number>();
+let exitHookInstalled = false;
+
+function trackGroup(groups: Set<number>, pid: number | undefined): void {
+  if (!pid || isWindows()) return;
+  groups.add(pid);
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.on("exit", () => {
+    for (const group of new Set([...runningGroups, ...leavingGroups])) {
+      try { process.kill(-group, "SIGKILL"); } catch { /* already gone */ }
+    }
+  });
+}
+
+/**
  * Kills a process and all of its descendants. The shell is spawned as a process-group leader
  * (`detached: true`), so signalling the negative PID reaches every descendant; SIGKILL follows
  * if the group outlives SIGTERM. Resolves when the group is gone. Windows has no signal to ask a
@@ -59,9 +80,10 @@ export function killProcessTree(child: ChildProcess): Promise<void> {
       try { child.kill(sig); } catch { /* already gone */ }
     }
   };
+  trackGroup(leavingGroups, pid);
   signalGroup("SIGTERM");
   const deadline = Date.now() + KILL_GRACE_MS;
-  return new Promise((resolve) => {
+  return new Promise<void>((resolve) => {
     const check = () => {
       if (!processGroupAlive(pid)) return resolve();
       if (Date.now() >= deadline) {
@@ -71,7 +93,7 @@ export function killProcessTree(child: ChildProcess): Promise<void> {
       setTimeout(check, KILL_POLL_MS);
     };
     check();
-  });
+  }).finally(() => leavingGroups.delete(pid));
 }
 
 async function killWindowsTree(child: ChildProcess, pid: number): Promise<void> {
@@ -221,6 +243,7 @@ function startProgram(file: string, args: string[], opts: ShellOptions): { child
     env: withoutSecrets(opts.env ?? process.env),
     stdio: ["ignore", "pipe", "pipe"],
   });
+  trackGroup(runningGroups, child.pid);
 
   const done = new Promise<ShellResult>((resolve) => {
     const out: Buffer[] = [];
@@ -280,6 +303,8 @@ function startProgram(file: string, args: string[], opts: ShellOptions): { child
     const finish = (exitCode: number | null) => {
       if (settled) return;
       settled = true;
+      // What a command that ended leaves behind on purpose (a daemon) goes on.
+      if (child.pid) runningGroups.delete(child.pid);
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
       resolve({

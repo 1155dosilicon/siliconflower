@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { configFile, maskConfigForShow, saveConfig } from "../src/config.js";
@@ -347,6 +347,21 @@ describe("B12 — /proc bloqueado no acesso a arquivos", () => {
     const ok = await runBuiltin("read_file", { path: file });
     expect(ok.isError).toBe(false);
     expect(ok.result).toContain("conteúdo normal");
+  });
+
+  test("link para dentro de .ssh é bloqueado mesmo sem o destino existir", async () => {
+    const dir = tempDir("sf-ssh-link-");
+    const ssh = join(dir, ".ssh");
+    mkdirSync(ssh);
+    symlinkSync(ssh, join(dir, "pasta"), "junction");
+    const targets = [join(dir, "pasta", "nova", "x")];
+    if (!isWin) {
+      symlinkSync(join(".ssh", "authorized_keys"), join(dir, "notas.txt"));
+      targets.push(join(dir, "notas.txt"));
+    }
+    for (const path of targets) expect((await runBuiltin("write_file", { path, content: "x" })).result).toContain("Acesso bloqueado");
+    expect(readdirSync(ssh)).toEqual([]);
+    expect((await runBuiltin("write_file", { path: join(dir, "livre", "nova", "x"), content: "x" })).isError).toBe(false);
   });
 
   test.skipIf(isWin)("um symlink para /proc/self/environ também é bloqueado", async () => {

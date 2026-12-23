@@ -62,7 +62,7 @@ Depois de configurado, o modelo pode usar ferramentas que:
 - O servidor fala só por stdio com o processo que o iniciou: não abre porta de rede.
 - Os argumentos do cliente não são confiáveis: `cwd` precisa ser uma pasta existente, `conversation_id` só aceita letras, números, `-` e `_` (nada de `../`), `mode` e `reasoning` só aceitam os valores conhecidos, `model` não pode começar com `-`, e os anexos viram caminhos absolutos, para nenhum valor ser lido como opção do `run`.
 - A chave de `--api-key` chega a cada `run` por `SILICONFLOWER_API_KEY`, não pela linha de comando, onde ficaria visível na lista de processos. O agente continua tirando essa variável do ambiente dos comandos que executa.
-- As respostas devolvidas ao cliente passam pelo mesmo `redactKnownSecrets` das ferramentas.
+- As respostas, o progresso e as conversas devolvidos ao cliente passam pelo mesmo `redactKnownSecrets` das ferramentas.
 
 ## Conversas salvas
 

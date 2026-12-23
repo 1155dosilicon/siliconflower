@@ -1,9 +1,9 @@
-import { readFile, writeFile, readdir, stat, rename, rm, access, realpath, cp, lstat } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat, rename, rm, access, readlink, realpath, cp, lstat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
-import { resolve, isAbsolute, dirname, basename, parse, relative } from "node:path";
+import { resolve, isAbsolute, dirname, basename, join, parse, relative } from "node:path";
 import { homedir } from "node:os";
-import { ensureDir, isPathBlocked, withEditLock, withFileLock } from "./fs-util.js";
+import { ensureDir, isPathBlocked, realpathOrSelf, withEditLock, withFileLock } from "./fs-util.js";
 import { elevationAdvice, PKEXEC_RUN_TIMEOUT_MS, pkexecExtension, pkexecFailureNote, pkexecStoppedNote, usesPkexec, usesTerminalElevation } from "./command-risk.js";
 import { runShell, describeFailure } from "./shell.js";
 import { search } from "./glob-util.js";
@@ -13,7 +13,7 @@ import { runSubagentTask, sendSubagentMessage, type SubagentRegistry } from "./s
 import { defaultBackgroundTasks, type BackgroundTasks } from "./services/background-tasks.js";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "./services/artifact.js";
 import { webFetch, webSearch } from "./services/web.js";
-import { ambiguousSpacingMessage, currentExcerpt, editIgnoringSpacing, smartEditFile, unifiedDiff, FileStateStore, fingerprintFile, staleFileMessage } from "./services/smart-edit.js";
+import { ambiguousSpacingMessage, currentExcerpt, dominantEol, editIgnoringSpacing, eolOf, readUtf8, smartEditFile, withEol, unifiedDiff, FileStateStore, fingerprintFile, staleFileMessage } from "./services/smart-edit.js";
 import {
   defaultDiagnosticsStore,
   diagnosticsFeedback,
@@ -160,18 +160,21 @@ function toAbs(p: string, cwd: string = process.cwd()): string {
   return isAbsolute(p) ? resolve(p) : resolve(cwd, p);
 }
 
-async function isPathBlockedSafe(p: string): Promise<boolean> {
-  if (isPathBlocked(p)) return true;
+/** Where a write to `p` really lands, even when nothing is there yet: a link may point to nothing. */
+async function writeTarget(p: string, hops = 0): Promise<string> {
   try {
-    return isPathBlocked(await realpath(p));
+    return await realpath(p);
   } catch {
-    try {
-      const parent = await realpath(dirname(p));
-      return isPathBlocked(resolve(parent, basename(p)));
-    } catch {
-      return false;
-    }
+    const parent = dirname(p);
+    if (parent === p || hops > 40) return p;
+    const folder = await writeTarget(parent, hops + 1);
+    const link = await readlink(p).catch(() => undefined);
+    return link === undefined ? join(folder, basename(p)) : writeTarget(resolve(folder, link), hops + 1);
   }
+}
+
+async function isPathBlockedSafe(p: string): Promise<boolean> {
+  return isPathBlocked(p) || isPathBlocked(await writeTarget(p));
 }
 
 function isDangerousDeleteTarget(path: string, cwd: string = process.cwd()): boolean {
@@ -457,11 +460,16 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     run: async (a, ctx) => {
       const path = toAbs(String(a.path), cwdOf(ctx));
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
+      // Otherwise a misspelled field erases the stretch and looks like a success.
+      const { newText } = a;
+      if (typeof newText !== "string") {
+        return { result: "Nada foi alterado: edit_file exige newText como texto (use \"\" para remover o trecho).", isError: true };
+      }
       return editAlone([path], ctx, async () => {
         const res = await smartEditFile({
           path,
           oldText: String(a.oldText ?? ""),
-          newText: String(a.newText ?? ""),
+          newText,
           replaceAll: Boolean(a.replaceAll),
           fileStates: fileStatesOf(ctx),
           redact: await redactorOf(ctx),
@@ -501,6 +509,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (!Array.isArray(changes) || changes.length === 0) {
         return { result: "Nenhuma alteração fornecida.", isError: true };
       }
+      const incomplete = changes.findIndex((change) => typeof change?.newText !== "string");
+      if (incomplete !== -1) {
+        return { result: `Erro no bloco ${incomplete + 1}: newText é obrigatório e deve ser texto (use "" para remover o trecho). Nada foi gravado.`, isError: true };
+      }
 
       return editAlone([path], ctx, async () => {
         const store = fileStatesOf(ctx);
@@ -509,10 +521,10 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
           if (stale.stale && stale.detail !== "arquivo removido") {
             return { result: staleFileMessage(path, stale.detail), isError: true };
           }
-          const original = await readFile(path, "utf8");
+          const original = await readUtf8(path);
           let content = original;
           const useCRLF = content.includes("\r\n");
-          // Match against the file's own line-ending style and keep it in the replacement.
+          // Match against the file's own line-ending style.
           const toFileEol = (s: string) => (useCRLF ? s.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n") : s);
           const spaced: number[] = [];
           for (let i = 0; i < changes.length; i++) {
@@ -525,7 +537,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
             if (!content.includes(oldTextStr)) {
               // Only when the file never had it as written: otherwise an earlier block changed that
               // stretch, and the same words elsewhere are another place.
-              const flexible = original.includes(oldTextStr) ? { lines: [] } : editIgnoringSpacing(content, rawOld, String(newText ?? ""));
+              const flexible = original.includes(oldTextStr) ? { lines: [] } : editIgnoringSpacing(content, rawOld, newText);
               if (flexible.content !== undefined) {
                 content = flexible.content;
                 spaced.push(i + 1);
@@ -541,7 +553,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
               return { result: `Erro no bloco ${i + 1}: oldText não encontrado em ${path}${hint}`, isError: true };
             }
             const idx = content.indexOf(oldTextStr);
-            const newTextStr = toFileEol(String(newText ?? ""));
+            const newTextStr = withEol(newText, eolOf(oldTextStr, dominantEol(content)));
             content = content.slice(0, idx) + newTextStr + content.slice(idx + oldTextStr.length);
           }
           await writeFile(path, content, "utf8");
@@ -1039,7 +1051,9 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       try {
         return await editAlone([src, dst], ctx, async () => {
           await ensureDir(dirname(dst));
+          const from = await realpathOrSelf(src);
           await movePath(src, dst);
+          fileStatesOf(ctx).moved(from, await realpathOrSelf(dst));
           await log("info", `move_path: ${src} -> ${dst}`);
           return { result: `Movido: ${src} -> ${dst}`, isError: false };
         });
@@ -1473,7 +1487,11 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (ctx?.signal?.aborted) return cancelled("Execução do comando");
 
       if (a.runInBackground) {
-        const taskId = (ctx?.backgroundTasks ?? defaultBackgroundTasks).startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000, ctx?.subagentId, redact);
+        const tasks = ctx?.backgroundTasks ?? defaultBackgroundTasks;
+        const taskId = tasks.startCommand(cmd, workDir, a.timeout ? Number(a.timeout) : 300000, ctx?.subagentId, redact);
+        const begun = tasks.get(taskId);
+        // It did not even start: no notice comes later.
+        if (begun?.status === "failed") return { result: begun.result ?? "Erro ao iniciar processo", isError: true };
         return {
           result: `Comando iniciado em background! [Task ID: ${taskId}]\nComando: ${cmd}\nUse 'manage_background_task' com action='status' e taskId='${taskId}' para verificar resultados, ou action='wait' para esperar o término.${
             ctx?.tasksEndWithTurn ? "\nNesta execução, a tarefa é encerrada quando você der a resposta final: se precisa do resultado, espere antes de responder." : ""

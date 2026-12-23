@@ -233,6 +233,12 @@ export async function startCli(
     void shutdown().finally(() => process.exit(0));
   };
   for (const signal of terminationSignals()) process.once(signal, onTerminate);
+  // Outside the prompt (a slow `/` command) the terminal sends the signal, and its default action
+  // would leave the background commands running.
+  process.on("SIGINT", () => {
+    if (session.getState().streaming) session.cancel();
+    else onTerminate();
+  });
 
   try {
     for (;;) {

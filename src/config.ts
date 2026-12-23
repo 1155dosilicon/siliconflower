@@ -94,7 +94,7 @@ async function restrictConfigAccess(): Promise<void> {
   }
 }
 
-function parseBoolEnv(raw: string | undefined): boolean | undefined {
+export function parseBoolEnv(raw: string | undefined): boolean | undefined {
   if (!raw) return undefined;
   const v = raw.trim().toLowerCase();
   if (v === "1" || v === "true" || v === "yes" || v === "on") return true;

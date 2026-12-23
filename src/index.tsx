@@ -125,9 +125,14 @@ program
         store,
         interactive,
         tasksEndWithTurn: true,
-        ...(interactive ? { confirmProjectMcp: confirmProjectMcpAtTerminal } : {}),
+        ...(interactive ? { confirmProjectMcp: (proposal: ProjectMcpProposal) => confirmProjectMcpAtTerminal(proposal, () => onSigint()) } : {}),
       });
+      // Whoever reads stderr may leave: without a listener the error would end the run on the
+      // spot, with no JSON and its commands left behind.
+      process.stderr.on("error", () => {});
       const err = (text: string) => void process.stderr.write(text);
+      let turnBegan = false;
+      session.subscribe((state) => { turnBegan ||= state.streaming; });
 
       let exitCode = 1;
       let interrupted = false;
@@ -136,7 +141,9 @@ program
         if (interrupted) process.exit(130);
         interrupted = true;
         if (starting) interrupt.abort(new Error("cancelado"));
-        else if (!session.cancel()) process.exit(130);
+        else if (session.cancel()) return;
+        else if (!turnBegan) interrupt.abort(new Error("cancelado")); // runTurn sees it before sending
+        else process.exit(130);
       };
       // Resolved when the last thing written to stdout left this process.
       let flushed: Promise<void> = Promise.resolve();
@@ -172,7 +179,7 @@ program
         if (startError && !opts.quiet) err(`Aviso: ${startError}\n`);
         const result = await runTurn(
           session,
-          { prompt, uploads, stream: Boolean(process.stdout.isTTY), json: Boolean(opts.json), quiet: Boolean(opts.quiet) },
+          { prompt, uploads, stream: Boolean(process.stdout.isTTY), json: Boolean(opts.json), quiet: Boolean(opts.quiet), signal: interrupt.signal },
           { out, err, ask: interactive ? askAtTerminal : undefined }
         );
         exitCode = result.ok ? 0 : result.cancelled ? 130 : 1;
@@ -212,13 +219,19 @@ function limitOption(value: unknown, name: string): number | undefined {
 const TERMINATE_TIMEOUT_MS = 1_500;
 
 /** Explicit approval for the project `.mcp.json` before its servers get connected. */
-async function confirmProjectMcpAtTerminal(proposal: ProjectMcpProposal): Promise<boolean> {
+async function confirmProjectMcpAtTerminal(proposal: ProjectMcpProposal, onInterrupt: () => void): Promise<boolean> {
   const { createInterface } = await import("node:readline/promises");
   const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const abort = new AbortController();
+  // The terminal is in raw mode here: Ctrl+C is a key, not a signal, and it is not a "no".
+  rl.on("SIGINT", () => {
+    onInterrupt();
+    abort.abort();
+  });
   try {
     process.stderr.write(`\n? O projeto tem um .mcp.json ainda não aprovado (${proposal.path}):\n`);
     for (const server of proposal.servers) process.stderr.write(`  • ${server.name} — ${server.summary}\n`);
-    const answer = (await rl.question("Confiar e conectar? [s/N] ")).trim();
+    const answer = (await rl.question("Confiar e conectar? [s/N] ", { signal: abort.signal })).trim();
     return /^s(i[m]?)?$/i.test(answer);
   } catch {
     return false;
@@ -276,6 +289,7 @@ program
     if (opts.baseUrl) env.SILICONFLOWER_BASE_URL = opts.baseUrl;
     if (opts.apiKey) env.SILICONFLOWER_API_KEY = opts.apiKey;
     if (opts.model) env.SILICONFLOWER_MODEL = opts.model;
+    if (opts.bypassPermissions) env.SILICONFLOWER_BYPASS_PERMISSIONS = "1";
     const reasoning = opts.reasoning ? normalizeReasoning(opts.reasoning) : undefined;
     if (opts.reasoning && !reasoning) throw new Error(`--reasoning inválido: "${opts.reasoning}". Use: ${REASONING_LEVELS.join(", ")}`);
     const mode = opts.mode ? normalizeMode(opts.mode) : undefined;

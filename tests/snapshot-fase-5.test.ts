@@ -118,6 +118,9 @@ describe("SnapshotManager", () => {
   });
 });
 
+/** The files as the turn left them are captured right after it: a change made before that counts as the turn's. */
+const endCapture = (session: AgentSession) => (session as unknown as { endCapture?: Promise<unknown> }).endCapture;
+
 describe("/undo e /diff na sessão", () => {
   test("send captures, diff shows accumulated changes and undo restores files and history", async () => {
     const dir = makeRepo();
@@ -168,6 +171,99 @@ describe("/undo e /diff na sessão", () => {
     expect(undo.ok).toBe(true);
     expect(undo.detail).toContain("Nenhum arquivo tinha mudado");
     expect(session.getState().messages.length).toBe(0);
+  });
+
+  test("o que mudou depois do turno só volta com um segundo /undo", async () => {
+    const dir = makeRepo();
+    const session = new AgentSession(BASE, {}, {
+      cwd: dir,
+      stream: editingStream((opts) => opts.executeTool("write_file", { path: join(dir, "a.txt"), content: "do turno\n" }).then(() => {})),
+    });
+    await session.send("mude");
+    await endCapture(session);
+    writeFileSync(join(dir, "meu.txt"), "meu\n");
+    const first = await session.undoLastTurn();
+    expect(first.ok).toBe(false);
+    expect(first.detail).toContain("meu.txt");
+    expect(first.detail).not.toContain("a.txt");
+    expect([readFileSync(join(dir, "a.txt"), "utf8"), existsSync(join(dir, "meu.txt"))]).toEqual(["do turno\n", true]);
+    expect((await session.undoLastTurn()).ok).toBe(true);
+    expect([readFileSync(join(dir, "a.txt"), "utf8"), existsSync(join(dir, "meu.txt"))]).toEqual(["a\n", false]);
+  });
+
+  test("a confirmação do /undo vale só para os arquivos que ele listou", async () => {
+    const dir = makeRepo();
+    const session = new AgentSession(BASE, {}, {
+      cwd: dir,
+      stream: editingStream((opts) => opts.executeTool("write_file", { path: join(dir, "a.txt"), content: "do turno\n" }).then(() => {})),
+    });
+    await session.send("mude");
+    await endCapture(session);
+    writeFileSync(join(dir, "um.txt"), "1\n");
+    expect((await session.undoLastTurn()).detail).toContain("um.txt");
+    writeFileSync(join(dir, "dois.txt"), "2\n"); // gave up undoing and went on working
+    const again = await session.undoLastTurn();
+    expect(again.ok).toBe(false);
+    expect(again.detail).toContain("dois.txt");
+    expect(existsSync(join(dir, "dois.txt"))).toBe(true);
+    expect((await session.undoLastTurn()).ok).toBe(true);
+    expect(existsSync(join(dir, "dois.txt"))).toBe(false);
+  });
+
+  test("com um subagente em background no começo do turno, /undo pede confirmação", async () => {
+    const dir = makeRepo();
+    const session = new AgentSession(BASE, {}, {
+      cwd: dir,
+      stream: editingStream(async (opts) => {
+        await opts.executeTool("write_file", { path: join(dir, "a.txt"), content: "do turno\n" });
+        writeFileSync(join(dir, "do-subagente.txt"), "x\n");
+        session.context.backgroundTasks.settle("sub_z", "completed", "ok");
+      }),
+    });
+    session.context.backgroundTasks.register({ id: "sub_z", type: "subagent", description: "z", status: "running", startedAt: new Date().toISOString() });
+    await session.send("mude");
+    const first = await session.undoLastTurn();
+    expect(first.ok).toBe(false);
+    expect(first.detail).toContain("do-subagente.txt");
+    expect((await session.undoLastTurn()).ok).toBe(true);
+  });
+
+  test("mudança dentro de outro repositório não é negada", async () => {
+    const dir = makeRepo();
+    const inner = join(dir, "libs");
+    mkdirSync(inner);
+    git(inner, "init", "-q");
+    writeFileSync(join(inner, "x.txt"), "1\n");
+    git(inner, "add", "-A");
+    git(inner, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x");
+    let commit = false;
+    const session = new AgentSession(BASE, {}, {
+      cwd: dir,
+      stream: editingStream(async (opts) => {
+        await opts.executeTool("write_file", { path: join(inner, "x.txt"), content: `${commit}\n` });
+        if (commit) git(inner, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "y");
+      }),
+    });
+    await session.send("mude");
+    expect((await session.undoLastTurn()).detail).toContain("submódulos");
+    commit = true;
+    await session.send("mude e grave");
+    expect((await session.undoLastTurn()).detail).toContain("outros repositórios Git: libs");
+    expect(readFileSync(join(inner, "x.txt"), "utf8")).toBe("true\n");
+  });
+
+  test("git init no meio da sessão liga o /undo", async () => {
+    const dir = tempDir();
+    const session = new AgentSession(BASE, {}, {
+      cwd: dir,
+      stream: editingStream((opts) => opts.executeTool("write_file", { path: join(dir, "a.txt"), content: "do turno\n" }).then(() => {})),
+    });
+    await session.send("sem git");
+    writeFileSync(join(dir, "a.txt"), "a\n");
+    git(dir, "init", "-q");
+    await session.send("com git");
+    expect((await session.undoLastTurn()).ok).toBe(true);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("a\n");
   });
 
   test("/diff and /undo commands answer on the CLI", async () => {

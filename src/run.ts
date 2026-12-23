@@ -25,6 +25,8 @@ export interface RunOptions {
   json?: boolean;
   /** No tool lines on stderr. */
   quiet?: boolean;
+  /** Aborted before the turn starts, when `session.cancel()` still has nothing to cancel: it never starts. */
+  signal?: AbortSignal;
 }
 
 export interface RunTool {
@@ -73,11 +75,16 @@ export interface RunResult {
  */
 export function formatRunErrorJson(error: unknown, { cancelled = false }: { cancelled?: boolean } = {}): string {
   const message = error instanceof Error ? error.message : String(error);
-  const result: RunResult = {
+  return `${JSON.stringify(cancelled ? cancelledResult() : { ...cancelledResult(), cancelled: false, error: message })}\n`;
+}
+
+/** A run cancelled before its turn existed. */
+function cancelledResult(): RunResult {
+  return {
     ok: false,
-    cancelled,
+    cancelled: true,
     text: "",
-    error: cancelled ? null : message,
+    error: null,
     conversationId: null,
     tools: [],
     tokens: 0,
@@ -86,7 +93,6 @@ export function formatRunErrorJson(error: unknown, { cancelled = false }: { canc
     cachedTokens: 0,
     stopped: null,
   };
-  return `${JSON.stringify(result)}\n`;
 }
 
 const TOOL_LINE_CHARS = 160;
@@ -109,6 +115,12 @@ export async function runTurn(session: AgentSession, options: RunOptions, io: Ru
   // chunk by chunk, so a key split across two chunks would pass: only a terminal streams.
   const secrets = await knownSecrets(session.config);
   const redact = (text: string) => redactKnownSecrets(text, secrets);
+  // Nothing is awaited from here to session.send, which can be cancelled as soon as it is called.
+  if (options.signal?.aborted) {
+    if (options.json) io.out(formatRunErrorJson("", { cancelled: true }));
+    else io.err("[cancelado]\n");
+    return cancelledResult();
+  }
   let wroteText = false;
   let endsWithNewline = true;
   let turnTokens = 0;

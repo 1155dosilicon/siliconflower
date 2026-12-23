@@ -32,6 +32,7 @@ import { APP_VERSION } from "./version.js";
 import { log, redactSecrets } from "./logger.js";
 import { untilAborted } from "./abort.js";
 import { StdioTransport } from "./mcp-stdio.js";
+import { fetchWithStreamEnd } from "./mcp-http.js";
 import { withoutSecrets } from "./shell.js";
 import { isWindows } from "./platform.js";
 import { MAX_MEDIA_BYTES } from "./services/media.js";
@@ -225,7 +226,17 @@ export function mcpLogLevel(level: string | undefined): "info" | "warn" | "error
 
 /** The HTTP server no longer knows this session (it was restarted): only a new handshake helps. */
 function isLostSession(e: unknown): boolean {
-  return e instanceof StreamableHTTPError && (e.code === 404 || (e.code === 400 && /session/i.test(e.message)));
+  return e instanceof StreamableHTTPError && (e.code === 404 || (e.code === 400 && /session|not initialized/i.test(e.message)));
+}
+
+/** The server refused the token before running anything. */
+function isUnauthorized(e: unknown): boolean {
+  if (e instanceof StreamableHTTPError) return e.code === 401;
+  return e instanceof Error && /\(HTTP 401\)/.test(e.message); // the SSE transport has no error class for it
+}
+
+function oauthCacheKey(oauth: McpOAuthConfig): string {
+  return `${oauth.tokenUrl}|${oauth.clientId}|${oauth.scope ?? ""}`;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, serverName: string): Promise<T> {
@@ -564,7 +575,7 @@ export class McpManager {
 
   private async oauthToken(name: string, oauth: McpOAuthConfig): Promise<string> {
     if (oauth.accessToken?.trim()) return oauth.accessToken.trim();
-    const key = `${oauth.tokenUrl}|${oauth.clientId}|${oauth.scope ?? ""}`;
+    const key = oauthCacheKey(oauth);
     const cached = this.oauthCache.get(key);
     if (cached && cached.expiresAt > Date.now() + 10_000) return cached.token;
     const fresh = await fetchMcpOAuthToken(name, oauth);
@@ -589,7 +600,7 @@ export class McpManager {
       }
       const headers = await this.headersFor(name, cfg);
       const opts = Object.keys(headers).length ? { requestInit: { headers } } : undefined;
-      return kind === "sse" ? new SSEClientTransport(url, opts) : new StreamableHTTPClientTransport(url, opts);
+      return kind === "sse" ? new SSEClientTransport(url, opts) : new StreamableHTTPClientTransport(url, { ...opts, fetch: fetchWithStreamEnd });
     }
     if (kind === "sse" || kind === "http") {
       throw new Error(`o servidor MCP "${name}" com transporte "${kind}" precisa de "url"`);
@@ -1087,6 +1098,14 @@ export class McpManager {
     try {
       return await request(s);
     } catch (e) {
+      const { oauth } = s.config;
+      // The token goes in the headers fixed when connecting: a new one needs a new connection.
+      if (oauth?.tokenUrl && !oauth.accessToken?.trim() && isUnauthorized(e)) {
+        this.oauthCache.delete(oauthCacheKey(oauth));
+        s.closed = true;
+        this.notifyChange();
+        throw new Error(`o servidor MCP "${s.name}" recusou o token de acesso (vencido ou revogado), sem executar o pedido; repita a chamada, que a conexão será refeita com um token novo`);
+      }
       if (!isLostSession(e)) throw e;
       s.closed = true;
       this.notifyChange();

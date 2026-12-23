@@ -141,6 +141,27 @@ describe("siliconflower run", () => {
     expect(io.err).toContain("[cancelado]");
   });
 
+  test("a cancel that comes before the turn exists keeps it from starting", async () => {
+    const { session, seen } = makeSession(toolTurn);
+    const { io, runIO } = capture();
+    const controller = new AbortController();
+    const running = runTurn(session, { prompt: "oi", json: true, signal: controller.signal }, runIO);
+    expect(session.cancel()).toBe(false); // nothing to cancel yet
+    controller.abort();
+    expect(await running).toMatchObject({ ok: false, cancelled: true, error: null });
+    expect(JSON.parse(io.out)).toMatchObject({ ok: false, cancelled: true });
+    expect(seen).toHaveLength(0);
+  });
+
+  // A real signal: Windows ends the process with a plain exit code.
+  test.skipIf(process.platform === "win32")("the npm wrapper does not turn a crash into success", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sf-wrapper-"));
+    await writeFile(join(dir, "bun"), '#!/bin/sh\n[ "$1" = "--version" ] && exit 0\nkill -9 $$\n', { mode: 0o755 });
+    const node = Bun.which("node") ?? process.execPath;
+    const child = Bun.spawnSync([node, join(import.meta.dir, "..", "bin", "siliconflower.js"), "--version"], { env: { ...process.env, PATH: `${dir}:/usr/bin:/bin` } });
+    expect(child.exitCode).toBe(1);
+  });
+
   test("the message joins the typed words and what came through the pipe", () => {
     expect(buildPrompt(["explique", "isto"], "linha 1\r\nlinha 2\n")).toBe("explique isto\n\nlinha 1\nlinha 2");
     expect(buildPrompt([], " só o pipe \n")).toBe("só o pipe");

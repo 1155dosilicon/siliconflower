@@ -12,11 +12,11 @@ import { log } from "./logger.js";
 import { APP_VERSION } from "./version.js";
 import { MODES } from "./modes.js";
 import { REASONING_LEVELS } from "./types.js";
-import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
+import type { AppConfig, McpServerConfig, Mode, ReasoningLevel } from "./types.js";
 import { readUploads, runTurn, type RunResult, type RunStop } from "./run.js";
-import { askAfterMinutes, askAfterSteps, askAfterTokens, isValid, loadStoredConfig } from "./config.js";
+import { askAfterMinutes, askAfterSteps, askAfterTokens, isValid, knownSecrets, loadStoredConfig, parseBoolEnv, redactKnownSecrets } from "./config.js";
 import { AgentSession, type SessionOverrides, type SessionUpload } from "./session.js";
-import { WorkspaceRuntime } from "./workspace-runtime.js";
+import { configKey, WorkspaceRuntime } from "./workspace-runtime.js";
 import type { streamChat } from "./llm.js";
 
 /**
@@ -322,19 +322,19 @@ export function formatAsk(outcome: AskOutcome): CallToolResult {
   return { content, isError: !r.ok };
 }
 
-async function listConversations(args: Record<string, unknown>, base: string): Promise<CallToolResult> {
+async function listConversations(args: Record<string, unknown>, base: string, redact: (text: string) => string): Promise<CallToolResult> {
   const cwd = resolveCwd(args.cwd, base);
   const limit = count(args.limit, DEFAULT_LIST, MAX_LIST);
   const store = new ConversationStore(join(getWorkspaceDataDir(cwd), "sessions"));
   const { items, damaged } = await store.list();
   if (!items.length) return { content: [{ type: "text", text: `Nenhuma conversa salva em ${cwd}.` }] };
-  const lines = items.slice(0, limit).map((c) => `- ${c.id} · ${c.updatedAt} · ${c.messageCount} mensagens · ${c.title}`);
+  const lines = items.slice(0, limit).map((c) => `- ${c.id} · ${c.updatedAt} · ${c.messageCount} mensagens · ${redact(c.title)}`);
   if (items.length > limit) lines.push(`(mais ${items.length - limit})`);
   if (damaged) lines.push(`(${damaged} conversa(s) danificada(s) ignorada(s))`);
   return { content: [{ type: "text", text: lines.join("\n") }] };
 }
 
-async function readConversation(args: Record<string, unknown>, base: string): Promise<CallToolResult> {
+async function readConversation(args: Record<string, unknown>, base: string, redact: (text: string) => string): Promise<CallToolResult> {
   const id = str(args.conversation_id, "conversation_id");
   if (!id || !VALID_ID.test(id)) throw new ToolInputError("conversation_id inválido.");
   const cwd = resolveCwd(args.cwd, base);
@@ -347,7 +347,7 @@ async function readConversation(args: Record<string, unknown>, base: string): Pr
     throw new ToolInputError(`não achei a conversa ${id} em ${cwd}.`);
   }
   const shown = messages.slice(-last);
-  const text = shown.map((m) => `### ${m.role === "user" ? "Pedido" : "Resposta"}\n${m.content}`).join("\n\n");
+  const text = shown.map((m) => `### ${m.role === "user" ? "Pedido" : "Resposta"}\n${redact(m.content)}`).join("\n\n");
   const skipped = messages.length - shown.length;
   return { content: [{ type: "text", text: `${skipped ? `(${skipped} mensagem(ns) anteriores omitidas)\n\n` : ""}${text || "(conversa vazia)"}` }] };
 }
@@ -388,6 +388,7 @@ async function configFromEnv(env: NodeJS.ProcessEnv | undefined): Promise<AppCon
     apiKey: value("SILICONFLOWER_API_KEY") || stored.apiKey,
     baseURL: value("SILICONFLOWER_BASE_URL") || stored.baseURL,
     model: value("SILICONFLOWER_MODEL") || stored.model,
+    bypassPermissions: parseBoolEnv(value("SILICONFLOWER_BYPASS_PERMISSIONS")) ?? stored.bypassPermissions,
   };
   return isValid(config) ? config : null;
 }
@@ -404,7 +405,7 @@ interface InProcessDeps {
    * Reserves the warm runtime of the folder for one ask. The caller must invoke `release`
    * when the ask ends, so the LRU never closes a runtime still in use.
    */
-  runtimeFor: (cwd: string) => { runtime: WorkspaceRuntime; release: () => void };
+  runtimeFor: (cwd: string, servers: Record<string, McpServerConfig> | undefined) => { runtime: WorkspaceRuntime; release: () => void };
 }
 
 /**
@@ -430,7 +431,7 @@ async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<As
     return { result: null, failure: e instanceof Error ? e.message : String(e) };
   }
 
-  const hold = deps.runtimeFor(req.cwd);
+  const hold = deps.runtimeFor(req.cwd, config.mcpServers);
   let result: RunResult | null = null;
   let failure: string | undefined;
   try {
@@ -443,9 +444,12 @@ async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<As
       runtime: hold.runtime,
       ...(deps.stream ? { stream: deps.stream } : {}),
     });
+    const secrets = await knownSecrets(config);
     const stopProgress = session.onStreamEvent((ev) => {
       if (ev.type !== "tool_call") return;
-      const args = ev.args.length > 200 ? `${ev.args.slice(0, 199)}…` : ev.args;
+      // Before the cut, or a piece of the key would pass.
+      const full = redactKnownSecrets(ev.args, secrets);
+      const args = full.length > 200 ? `${full.slice(0, 199)}…` : full;
       deps.onProgress?.(`${ev.name} ${args}`);
     });
     // Cancelling the MCP call (or closing the server) aborts the running turn in-process.
@@ -466,7 +470,7 @@ async function runAskInProcess(req: AskRequest, deps: InProcessDeps): Promise<As
         }
         result = await runTurn(
           session,
-          { prompt: req.message, uploads, quiet: true },
+          { prompt: req.message, uploads, quiet: true, signal: deps.signal },
           { out: () => {}, err: () => {} }
         );
       }
@@ -490,25 +494,29 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
   const inProcess = !options.command;
   // Warm runtimes: one per workspace folder, so MCP servers are spawned once across asks.
   // Each ask reserves its runtime while it runs; the LRU only closes idle runtimes, so a 9th
-  // concurrent workspace never tears down the MCP servers of an ask still in progress.
-  const runtimes = new Map<string, { runtime: WorkspaceRuntime; active: number }>();
+  // concurrent workspace never tears down the MCP servers of an ask still in progress. For the
+  // same reason, an ask that finds other `mcpServers` in the config gets another runtime, and
+  // the old one closes when its last ask ends.
+  const runtimes = new Map<string, { cwd: string; runtime: WorkspaceRuntime; active: number; replaced: boolean }>();
   const evictIdleRuntimes = (): void => {
     for (const [key, entry] of runtimes) {
-      if (runtimes.size <= MAX_WORKSPACES) return;
-      if (entry.active > 0) continue;
+      if (entry.active > 0 || (!entry.replaced && runtimes.size <= MAX_WORKSPACES)) continue;
       runtimes.delete(key);
       void entry.runtime.close().catch(() => {});
     }
   };
-  const runtimeFor = (cwd: string): { runtime: WorkspaceRuntime; release: () => void } => {
-    const key = resolve(cwd);
+  const runtimeFor: InProcessDeps["runtimeFor"] = (cwd, servers) => {
+    const folder = resolve(cwd);
+    const key = `${folder}\0${configKey(servers ?? {})}`;
+    for (const other of runtimes.values()) if (other.cwd === folder) other.replaced = true;
     let entry = runtimes.get(key);
     if (entry) {
       // Refresh LRU order.
       runtimes.delete(key);
     } else {
-      entry = { runtime: new WorkspaceRuntime(key), active: 0 };
+      entry = { cwd: folder, runtime: new WorkspaceRuntime(folder), active: 0, replaced: false };
     }
+    entry.replaced = false;
     runtimes.set(key, entry);
     entry.active++;
     evictIdleRuntimes();
@@ -522,6 +530,12 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
         evictIdleRuntimes();
       },
     };
+  };
+  /** What leaves to the client goes without the known keys, as tool results do. */
+  const redactor = async () => {
+    const config = options.config ?? (await configFromEnv(options.env));
+    const secrets = config ? await knownSecrets(config) : [];
+    return (text: string) => redactKnownSecrets(text, secrets);
   };
   // Aborted when the client goes away: runs still going must not outlive the server.
   const shutdown = new AbortController();
@@ -571,9 +585,9 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
           return formatAsk(outcome);
         }
         case LIST_TOOL:
-          return await listConversations(args, base);
+          return await listConversations(args, base, await redactor());
         case READ_TOOL:
-          return await readConversation(args, base);
+          return await readConversation(args, base, await redactor());
         default:
           return { content: [{ type: "text", text: `Ferramenta desconhecida: ${request.params.name}` }], isError: true };
       }
@@ -597,8 +611,8 @@ export function createMcpServer(options: McpServerOptions = {}): Server & { stop
 export async function startMcpServer(options: McpServerOptions = {}): Promise<void> {
   const server = createMcpServer(options);
   const closed = new Promise<void>((done) => { server.onclose = () => done(); });
-  await server.connect(new StdioServerTransport());
-  await log("info", `=== siliconflower iniciado como servidor MCP (cwd=${options.cwd ?? process.cwd()}) ===`);
+  // Every listener before connect, which starts reading: an `end` that comes with nobody
+  // listening is lost, and the asks would go on without a client.
   process.stdin.once("end", () => void server.close());
   // The client closed the pipe: without a listener the error would end this process on the
   // spot, leaving the MCP servers and commands of the running asks behind.
@@ -608,6 +622,8 @@ export async function startMcpServer(options: McpServerOptions = {}): Promise<vo
   });
   // Each run is in its own process group: a signal to the server does not reach it.
   for (const signal of ["SIGINT", ...terminationSignals()] as const) process.once(signal, () => void server.close());
+  await server.connect(new StdioServerTransport());
+  await log("info", `=== siliconflower iniciado como servidor MCP (cwd=${options.cwd ?? process.cwd()}) ===`);
   await closed;
   await server.stopRuns?.();
 }

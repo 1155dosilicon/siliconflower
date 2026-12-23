@@ -7,6 +7,9 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildRunArgs, createMcpServer, formatAsk, parseAsk, selfCommand, ToolInputError } from "../src/mcp-server.js";
 import { ConversationStore, newRevision } from "../src/services/conversations.js";
 import { getWorkspaceDataDir } from "../src/fs-util.js";
+import { configFile, saveConfig } from "../src/config.js";
+import type { AppConfig, StreamEvent } from "../src/types.js";
+import { fakeMcp } from "./helpers/fake-mcp.js";
 
 const work = await mkdtemp(join(tmpdir(), "sf-mcp-"));
 afterAll(() => rm(work, { recursive: true, force: true }));
@@ -213,6 +216,91 @@ describe("siliconflower mcp", () => {
   test("restarts itself as the compiled binary or as Bun with the script", () => {
     expect(selfCommand("/bin/siliconflower", "/$bunfs/root/siliconflower")).toEqual(["/bin/siliconflower"]);
     expect(selfCommand("/bin/bun", fakeRun)).toEqual(["/bin/bun", fakeRun]);
+  });
+
+  describe("asks in the server process", () => {
+    const base: AppConfig = { baseURL: "http://127.0.0.1:1/v1", apiKey: "sk-chave-bem-secreta-123", model: "m", reasoning: "none", mcpServers: {} };
+    const answer = (content: string): StreamEvent => ({ type: "done", content, reasoning: "", messages: [{ role: "assistant", content }] });
+    const inProcess = async (options: Parameters<typeof createMcpServer>[0]) => {
+      const cwd = await mkdtemp(join(work, "ask-"));
+      return { cwd, ...(await connect({ cwd, command: undefined, ...options })) };
+    };
+    const withConfig = async (config: AppConfig, run: () => Promise<void>) => {
+      await saveConfig(config);
+      try {
+        await run();
+      } finally {
+        await rm(configFile(), { force: true });
+      }
+    };
+
+    for (const [saved, env, blocked] of [[true, "0", true], [false, "1", false]] as const) {
+      test(`SILICONFLOWER_BYPASS_PERMISSIONS=${env} wins over the config`, () =>
+        withConfig({ ...base, permissions: { deny: ["list_directory"] }, ...(saved ? { bypassPermissions: true } : {}) }, async () => {
+          const { client } = await inProcess({
+            env: { SILICONFLOWER_BYPASS_PERMISSIONS: env },
+            stream: async function* (opts) {
+              const res = await opts.executeTool("list_directory", { path: "." });
+              yield answer(`isError=${res.isError}`);
+            },
+          });
+          expect(text(await client.callTool({ name: "ask", arguments: { message: "oi" } }))).toContain(`isError=${blocked}`);
+          await client.close();
+        }));
+    }
+
+    test("the key leaves neither in the progress nor in saved conversations", async () => {
+      const { client, cwd } = await inProcess({
+        config: base,
+        stream: async function* () {
+          yield { type: "tool_call", id: "c1", name: "execute_command", args: `{"command":"${"x".repeat(170)} ${base.apiKey}"}` };
+          yield { type: "tool_result", id: "c1", name: "execute_command", result: "ok", isError: false };
+          yield answer("ok");
+        },
+      });
+      const progress: string[] = [];
+      await client.callTool({ name: "ask", arguments: { message: `minha chave é ${base.apiKey}` } }, undefined, { onprogress: (p) => { progress.push(p.message ?? ""); } });
+      const list = text(await client.callTool({ name: "list_conversations", arguments: { cwd } }));
+      const id = /^- (\S+)/m.exec(list)![1]!;
+      const read = text(await client.callTool({ name: "read_conversation", arguments: { cwd, conversation_id: id } }));
+      expect(progress).toHaveLength(1);
+      expect(read).toContain("minha chave é ***");
+      expect([...progress, list, read].join("\n")).not.toContain("sk-chave");
+      await client.close();
+    });
+
+    test("changing mcpServers does not take the servers from an ask still running", async () => {
+      const [first, second] = [fakeMcp(), fakeMcp()];
+      first.control({ slowMs: { "tools/call": 2_500 } });
+      try {
+        await withConfig({ ...base, mcpServers: { x: first.config } }, async () => {
+          let calling!: () => void;
+          const called = new Promise<void>((resolve) => { calling = resolve; });
+          const { client, server } = await inProcess({
+            stream: async function* (opts) {
+              if (opts.messages.at(-1)!.content === "B") return yield answer("B pronto");
+              const tool = opts.tools.find((t) => t.originalName === "t0")!;
+              const pending = opts.executeTool(tool.name, {});
+              calling();
+              const res = await pending;
+              yield answer(`isError=${res.isError} ${res.result}`);
+            },
+          });
+          const a = client.callTool({ name: "ask", arguments: { message: "A" } });
+          await called;
+          await Bun.sleep(300);
+          await saveConfig({ ...base, mcpServers: { y: second.config } });
+          expect(text(await client.callTool({ name: "ask", arguments: { message: "B" } }))).toContain("B pronto");
+          expect(text(await a)).toContain("isError=false");
+          expect(await waitFor(() => first.alive().length === 0)).toBe(true); // closed with its last ask
+          await server.stopRuns?.();
+          await client.close();
+        });
+      } finally {
+        first.cleanup();
+        second.cleanup();
+      }
+    }, 20_000);
   });
 
   test("lists and reads the conversations saved in a project", async () => {

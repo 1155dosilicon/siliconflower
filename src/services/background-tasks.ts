@@ -301,6 +301,11 @@ export class BackgroundTasks {
     await Promise.allSettled([...this.stopping]);
   }
 
+  /** Resolves when the tasks already killed have really stopped writing. */
+  async settled(): Promise<void> {
+    await Promise.allSettled([...this.stopping]);
+  }
+
   kill(id: string): { success: boolean; message: string } {
     const task = this.tasks.get(id);
     if (!task) {

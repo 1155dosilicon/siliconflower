@@ -295,8 +295,17 @@ export class AgentSession {
   private unsubscribeSettled: (() => void) | undefined;
   /** Per-turn file snapshots (Git tree objects) for /undo and /diff. */
   private readonly snapshots: SnapshotManager;
-  /** `recovered`: from a turn cut by a crash, so files may have changed outside the session since. */
-  private turnSnapshots: { before?: SnapshotInfo; recovered?: boolean }[] = [];
+  /**
+   * `after`: the files as the turn left them; what differs from it later is not the turn's.
+   * `recovered`: from a turn cut by a crash, so files may have changed outside the session since.
+   * `shared`: a background subagent was writing when the turn began, so `before` has half its work.
+   * `confirmed`: the files the user was already told that also go back, or true for any.
+   */
+  private turnSnapshots: { before?: SnapshotInfo; after?: Promise<SnapshotInfo | undefined>; recovered?: boolean; shared?: boolean; confirmed?: string[] | true }[] = [];
+  /** The capture of the last turn's end, which goes on after the turn: git must not hold the next command. */
+  private endCapture: Promise<unknown> | undefined;
+  /** What `/mcp on|off` chose for each server: it also holds when `/agent` reconnects them. */
+  private readonly mcpChoice = new Map<string, boolean>();
   /** Messages sent while a turn is running, injected at the next step (steering). */
   private steering: string[] = [];
   /** Tools that end a wait when a message is queued (see ToolContext.onSteering). */
@@ -478,6 +487,7 @@ export class AgentSession {
   private showConversation(id: string | null, body: { history: ChatMessage[]; messages: UIMessage[]; activities: ToolActivity[]; todos: TodoItem[] }): void {
     this.clearStatusTimer();
     this.turnSnapshots = [];
+    this.dropAdjustments();
     this.resetTurnCost();
     this.history = body.history;
     this.activities = body.activities;
@@ -682,6 +692,7 @@ export class AgentSession {
   /** `/mcp reconnect <servidor>`: closes and connects again, refreshing tools. */
   async mcpReconnect(server: string): Promise<void> {
     if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
+    this.mcpChoice.set(server, true);
     await this.mcp.reconnectServer(server);
     this.toolsRevision++;
     this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
@@ -690,6 +701,7 @@ export class AgentSession {
   /** `/mcp on|off <servidor>` without closing the session. */
   async mcpSetEnabled(server: string, enabled: boolean): Promise<void> {
     if (!this.mcp) throw new Error("MCP ainda não foi iniciado.");
+    this.mcpChoice.set(server, enabled);
     await this.mcp.setServerEnabled(server, enabled);
     this.toolsRevision++;
     this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
@@ -752,6 +764,7 @@ export class AgentSession {
     this.steering = [];
     const pendingWork: Promise<unknown>[] = [];
     if (this.turn) pendingWork.push(this.turn); // what the aborted turn did must still be saved
+    if (this.endCapture) pendingWork.push(this.endCapture);
     pendingWork.push(resolveHooks(this.config.hooks, this.cwd).then((hooks) => (hooks ? runHook("onSessionEnd", hooks, { cwd: this.cwd }) : undefined)));
     // Hooks belong to the session that registered them: remove only ours, so a shared runtime
     // keeps serving the other open sessions.
@@ -788,6 +801,11 @@ export class AgentSession {
   private queueSteering(text: string): void {
     this.steering.push(text);
     for (const listener of [...this.steeringListeners]) listener();
+  }
+
+  /** Forgets the adjustments not delivered yet, but not the end of a background task. */
+  private dropAdjustments(): void {
+    this.steering = this.steering.filter((text) => text.startsWith(WAKEUP_PREFIX));
   }
 
   /** Queued steering messages, drained by llm.ts at the next step. */
@@ -843,6 +861,11 @@ export class AgentSession {
     const late = this.steering.filter((text) => text.startsWith(WAKEUP_PREFIX));
     this.steering = this.steering.filter((text) => !text.startsWith(WAKEUP_PREFIX));
     for (const text of late) this.deliverWakeup(text);
+  }
+
+  /** A notice the interface received but will not turn into a turn: it goes with the next message. */
+  holdWakeup(text: string): void {
+    this.pendingWakeups.push(text);
   }
 
   private deliverWakeup(text: string): void {
@@ -1250,7 +1273,7 @@ export class AgentSession {
       selected = Object.fromEntries(Object.entries(all).filter(([name]) => wanted.has(name)));
     }
     try {
-      await this.runtime.ensureMcp(selected);
+      await this.runtime.ensureMcp(selected, this.mcpChoice);
       this.toolsRevision++;
       this.patch({ toolCount: this.allTools().length, ...this.mcpCounts() });
     } catch (e) {
@@ -1408,6 +1431,12 @@ export class AgentSession {
     if (busy.length) {
       return { ok: false, detail: `Há subagente em background trabalhando: ${busy.map((task) => task.id).join(", ")}. Espere terminar ou encerre com /tasks stop <id>; nada foi alterado.` };
     }
+    // A task just killed may still be writing.
+    await this.context.backgroundTasks.settled();
+    await this.endCapture;
+    if (this.state.streaming || this.sending || this.closed) {
+      return { ok: false, detail: "Há um turno em andamento; espere terminar ou cancele." };
+    }
     const entry = this.turnSnapshots.pop();
     if (!entry) return { ok: false, detail: "Nenhum turno para desfazer nesta sessão." };
     const before = entry.before;
@@ -1415,23 +1444,45 @@ export class AgentSession {
       this.turnSnapshots.push(entry);
       return { ok: false, detail: "O último turno ficou sem ponto de restauração (o git falhou ao capturar; veja siliconflower logs). Nada foi alterado." };
     }
-    if (entry.recovered) {
-      // The turn was cut by a crash: whatever the user changed since then would go away too.
-      this.turnSnapshots.push({ before });
-      const files = await this.snapshots.changedPaths(before).catch(() => undefined);
-      if (!files) return { ok: false, detail: "O turno foi interrompido por uma queda e o ponto de restauração dele não está mais disponível." };
-      const list = files.length ? `${files.slice(0, 20).join(", ")}${files.length > 20 ? ` e mais ${files.length - 20}` : ""}` : "nenhum arquivo";
-      const when = new Date(before.capturedAt).toLocaleString("pt-BR");
-      return { ok: false, detail: `Este turno foi interrompido por uma queda. Desfazer volta os arquivos ao estado de ${when}, inclusive o que você mudou depois: ${list}. Repita /undo para confirmar.` };
+    const { confirmed } = entry;
+    if (confirmed !== true) {
+      // Whatever changed after the turn would go away too: say what, and wait for a second /undo.
+      const after = await entry.after;
+      const since = entry.recovered || entry.shared || !after ? before : after;
+      this.turnSnapshots.push(entry);
+      const files = await this.snapshots.changedPaths(since).catch(() => undefined);
+      if (!files && entry.recovered) {
+        this.turnSnapshots.pop();
+        return { ok: false, detail: "O turno foi interrompido por uma queda e o ponto de restauração dele não está mais disponível." };
+      }
+      if (!files) return { ok: false, detail: "Não consegui comparar os arquivos com os do fim do turno (o git falhou; veja siliconflower logs). Nada foi alterado." };
+      if (confirmed ? files.some((file) => !confirmed.includes(file)) : files.length || entry.recovered) {
+        entry.confirmed = files;
+        const list = files.length ? `${files.slice(0, 20).join(", ")}${files.length > 20 ? ` e mais ${files.length - 20}` : ""}` : "nenhum arquivo";
+        const when = new Date(before.capturedAt).toLocaleString("pt-BR");
+        const reason = entry.recovered
+          ? "Este turno foi interrompido por uma queda."
+          : entry.shared
+            ? "Havia um subagente em background trabalhando quando este turno começou."
+            : since === before
+              ? "Não sei separar o que este turno mudou do que mudou depois dele."
+              : "Há arquivos que mudaram depois deste turno.";
+        const what = since === before ? "inclusive o que mudou depois" : "e estas mudanças também se perdem";
+        return { ok: false, detail: `${reason} Desfazer volta os arquivos ao estado de ${when}, ${what}: ${list}. Repita /undo para confirmar.` };
+      }
+      this.turnSnapshots.pop();
     }
     let restored: string[];
     let deleted: string[];
+    let skipped: string[];
     try {
       const result = await this.snapshots.restore(before);
       restored = result.restored;
       deleted = result.deleted;
+      skipped = result.skipped;
     } catch (e) {
-      this.turnSnapshots.push(entry);
+      // What already went back must not be taken for a change of the user in the next try.
+      this.turnSnapshots.push({ ...entry, confirmed: true });
       return { ok: false, detail: `Não consegui restaurar os arquivos: ${e instanceof Error ? e.message : String(e)}` };
     }
     const lastIndex = <T>(list: T[], match: (item: T) => boolean) => {
@@ -1441,8 +1492,9 @@ export class AgentSession {
     const shownIndex = lastIndex(this.state.messages, (m) => m.role === "user" && !m.steering);
     const historyIndex = lastIndex(this.history, (m) => m.role === "user" && !isToolMediaMessage(m) && !m.steering && !isCompactionMessage(m));
     if (historyIndex !== -1) this.history = this.history.slice(0, historyIndex);
-    else if (this.history.length) {
-      // The turn was already summarized: the summary stays, and the model is told what went back.
+    const last = this.history.at(-1);
+    if (last && (historyIndex === -1 || isCompactionMessage(last))) {
+      // The summary may tell steps of this turn: it stays, and the model is told what went back.
       const undone = this.state.messages[shownIndex]?.content.slice(0, 500) ?? "";
       this.history = [...this.history, { role: "user", content: `[compactação] O usuário desfez com /undo o turno deste pedido, e os arquivos voltaram ao estado anterior a ele: ${undone}` }];
     }
@@ -1452,9 +1504,11 @@ export class AgentSession {
     }
     await this.saveConversation();
     const files = [...restored, ...deleted];
-    const detail = files.length
-      ? `Arquivos restaurados: ${restored.join(", ") || "nenhum"}${deleted.length ? `; removidos: ${deleted.join(", ")}` : ""}.`
-      : "Nenhum arquivo tinha mudado neste turno.";
+    const detail =
+      (files.length
+        ? `Arquivos restaurados: ${restored.join(", ") || "nenhum"}${deleted.length ? `; removidos: ${deleted.join(", ")}` : ""}.`
+        : "Nenhum arquivo tinha mudado neste turno, sem contar o que o /undo não cobre: arquivos ignorados pelo Git, submódulos e worktrees.") +
+      (skipped.length ? ` Não voltaram, por serem outros repositórios Git: ${skipped.join(", ")}.` : "");
     await log("info", `Turno desfeito: ${detail}`);
     return { ok: true, detail, restored, deleted };
   }
@@ -1523,9 +1577,10 @@ export class AgentSession {
     const names = uploads.length ? uploads.map((u) => u.name) : media.map((m) => basename(m.path).replace(/^[a-z0-9]+-\d+-/, "")); // without storeUploads' prefix
     const shown = media.length ? `${cleanText}\n\n${names.map((name) => `[anexo: ${name}]`).join("\n")}` : cleanText;
     this.resetTurnCost();
+    const shownBefore = this.state.messages;
     this.patch({
       error: null,
-      messages: [...this.state.messages, { role: "user", content: shown }],
+      messages: [...shownBefore, { role: "user", content: shown }],
       streaming: true,
       liveText: "",
       status: "pensando...",
@@ -1544,8 +1599,9 @@ export class AgentSession {
         const message = `Mensagem bloqueada pelo hook onPromptSubmit: ${blocked}`;
         await log("warn", message);
         this.abort = null;
+        this.dropAdjustments(); // they were about the message that did not go
         this.patch({
-          messages: this.state.messages.slice(0, -1),
+          messages: shownBefore,
           streaming: false,
           liveText: "",
           status: "pronto",
@@ -1569,13 +1625,15 @@ export class AgentSession {
     // Captured in parallel with the model stream; awaited before the first tool runs (and at the
     // end of the turn) so the snapshot always reflects the state before any tool edit while the
     // network wait is not delayed by git.
-    const snapshotPromise = this.snapshots
-      .capture()
+    const snapshotPromise = Promise.resolve(this.endCapture)
+      .then(() => this.snapshots.capture())
       .catch((e) => {
         void log("warn", `Snapshot do turno não capturado: ${String(e)}`);
         return undefined;
       });
+    const shared = this.runningTasks().some((task) => task.type === "subagent");
     let undo: SnapshotInfo | undefined;
+    let undoPoint: AgentSession["turnSnapshots"][number] | undefined;
     let snapshotRecorded = false;
     // This conversation's undo points: opening another one replaces the list, and a snapshot that
     // arrives after that must not become an undo point of the other conversation.
@@ -1585,7 +1643,10 @@ export class AgentSession {
       snapshotRecorded = true;
       const beforeSnapshot = await snapshotPromise;
       // A failed capture keeps its place: /undo must not spend the point of an earlier turn.
-      if (!this.closed && (beforeSnapshot || (await this.snapshots.repoRoot()))) undoPoints.push({ ...(beforeSnapshot ? { before: beforeSnapshot } : {}) });
+      if (!this.closed && (beforeSnapshot || (await this.snapshots.repoRoot()))) {
+        undoPoint = { ...(beforeSnapshot ? { before: beforeSnapshot } : {}), ...(shared ? { shared } : {}) };
+        undoPoints.push(undoPoint);
+      }
       undo = beforeSnapshot;
     };
     // Text since the last finished step: what came before is already in `steps`.
@@ -1787,7 +1848,12 @@ export class AgentSession {
       this.abort = null;
       // A cancel drops the adjustments still waiting, but not the end of a background task: nobody
       // would tell the model again. It goes with the next turn.
-      if (controller.signal.aborted) this.steering = this.steering.filter((text) => text.startsWith(WAKEUP_PREFIX));
+      if (!controller.signal.aborted && hadError) {
+        // After an error they are on the screen and stay in this conversation, for its next turn.
+        const late = this.steering.filter((text) => !text.startsWith(WAKEUP_PREFIX));
+        this.history = [...this.history, ...late.map((content): ChatMessage => ({ role: "user", content, steering: true }))];
+      }
+      if (controller.signal.aborted || hadError) this.dropAdjustments();
       // Starts before the turn is shown as over: from then on another conversation may be opened,
       // and saving only after the hooks and the snapshot would lose this turn.
       saving = this.saveConversation();
@@ -1797,6 +1863,11 @@ export class AgentSession {
     const endHooks = await resolveHooks(this.config.hooks, this.cwd);
     if (endHooks?.onTurnEnd) await runHook("onTurnEnd", endHooks, { cwd: this.cwd, turnStatus }, undefined);
     await recordSnapshot();
+    // Without tools nor hook the turn changed nothing, and git need not run again.
+    if (undoPoint?.before && !this.closed) {
+      undoPoint.after = toolsReady || endHooks?.onTurnEnd ? this.snapshots.capture().catch(() => undefined) : Promise.resolve(undoPoint.before);
+      this.endCapture = undoPoint.after;
+    }
     await saving;
   }
 

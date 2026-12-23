@@ -257,6 +257,8 @@ Na CLI interativa, `/permissions` lista as regras efetivas mostrando a origem (c
 
 Antes de cada turno, a CLI captura a árvore de trabalho como um objeto Git (`GIT_INDEX_FILE` temporário + `git write-tree`), incluindo arquivos não rastreados que não estejam no `.gitignore`. O índice real, o HEAD, as branches e o stash não são tocados, então `git status` continua como você deixou. `/diff` mostra o diff unificado colorido acumulado da sessão (do estado anterior ao primeiro turno até agora; sem turnos ainda, compara com o HEAD). `/undo` restaura os arquivos do último turno — remove os criados, recupera modificados e apagados e os modos — e tira o turno do histórico e da tela; chamadas repetidas desfazem os turnos anteriores. Fora de um repositório Git os dois avisam que não há snapshot. Se o git falhar ao capturar um turno (ex.: um repositório dentro do projeto ainda sem commit), o `/undo` dele avisa e não altera nada. Com um subagente trabalhando em background, o `/undo` recusa: espere ou encerre com `/tasks stop <id>`. Os snapshots vivem na memória da sessão (não são gravados em disco).
 
+Se algum arquivo mudou depois do fim do turno, por você ou por outro programa, o `/undo` lista o que mudou e só age quando repetido: a restauração leva essas mudanças junto. Ele não cobre arquivos ignorados pelo Git nem o que está dentro de submódulos, worktrees e outros repositórios na pasta do projeto: esses ficam como estão.
+
 A conversa é gravada durante o turno. Se o programa for encerrado no meio, `--continue` ou `/resume` mostram o turno como interrompido, com os passos que terminaram. O `/undo` desse turno também desfaria o que você mudou depois da queda, por isso lista os arquivos e só age quando repetido.
 
 ### Limites por resposta
@@ -391,6 +393,7 @@ Ferramentas oferecidas ao cliente:
 - Cancelar a chamada no cliente (Esc no Claude Code) encerra o agente e tudo o que ele iniciou, inclusive comandos em segundo plano. O mesmo vale quando o cliente fecha.
 - Não há ninguém para responder perguntas: o agente as põe na resposta final, e o cliente responde com um novo `ask` no mesmo `conversation_id`.
 - As opções globais valem como padrão para todos os pedidos: `siliconflower mcp --mode plano` deixa o agente só analisar, a menos que o pedido escolha outro modo. A chave de `--api-key` chega a cada pedido pelo ambiente, não pela linha de comando.
+- `--bypass-permissions` ou `SILICONFLOWER_BYPASS_PERMISSIONS=1` desliga as regras de permissão em todos os pedidos; com `0` na variável, elas valem mesmo que a configuração salva as desligue.
 
 > [!CAUTION]
 > O cliente ganha o mesmo poder do agente na pasta que escolher, sem confirmação a cada comando. Veja [SECURITY.md](../SECURITY.md#servidor-mcp-siliconflower-mcp).

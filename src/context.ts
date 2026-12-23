@@ -274,6 +274,18 @@ function currentRequestIndex(messages: ChatMessage[]): number {
 }
 
 /**
+ * Where the current turn starts: its first request. An adjustment sent while the turn runs is the
+ * last user message, but what comes before it is still this turn, not an old one.
+ */
+function currentTurnStart(messages: ChatMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.role === "user" && !message.steering && !isToolMediaMessage(message)) return i;
+  }
+  return currentRequestIndex(messages);
+}
+
+/**
  * The results of the step that just ran, at the end of the history (only the step's media note
  * may come after them). The model has not seen them yet: cutting them to a few characters made
  * it read the same files again and again.
@@ -435,22 +447,29 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // The results of the step that just ran come next, cut to a share each instead of a few
   // characters, and the request being worked on goes last: without it the model loses the task.
   let request = currentRequestIndex(result);
+  let turnStart = currentTurnStart(result);
   let unseenNow = unseenResultIndexes(result);
   const isUnseen = new Set(unseenNow);
   const indexes = (keep: (m: ChatMessage, i: number) => boolean) => result.flatMap((m, i) => (keep(m, i) ? [i] : []));
   const order = [
     ...indexes((m, i) => m.role === "tool" && !isUnseen.has(i)),
     ...indexes((m) => m.role === "assistant"),
-    ...indexes((m, i) => m.role === "user" && i !== request),
+    ...indexes((m, i) => m.role === "user" && i !== request && i !== turnStart),
   ];
   let total = estimateMessagesTokens(result);
-  let requestShrunk = false;
+  const shrunk = new Set<ChatMessage>();
   const shrinkAt = (i: number) => {
     const message = result[i]!;
     const before = estimateMessagesTokens([message]);
     shrinkMessage(message);
     total += estimateMessagesTokens([message]) - before;
-    if (i === request) requestShrunk = true;
+    shrunk.add(message);
+  };
+  /** The request that opened the turn, then its last adjustment (often the same message). */
+  const shrinkRequests = (needed: () => boolean) => {
+    for (const i of new Set([turnStart, request])) {
+      if (i >= 0 && !shrunk.has(result[i]!) && needed()) shrinkAt(i);
+    }
   };
   for (const i of order) {
     if (total <= maxTokens) break;
@@ -500,8 +519,8 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
     // request and the step's own messages are never dropped here.
     const tokensOf = (idx: number[]) => estimateMessagesTokens(idx.map((i) => result[i]!));
     const keepFrom = () => {
-      const req = currentRequestIndex(result);
-      if (req >= 0) return req;
+      const start = currentTurnStart(result);
+      if (start >= 0) return start;
       const idx = unseenResultIndexes(result);
       return idx.length ? Math.max(0, idx[0]! - 1) : 0;
     };
@@ -517,10 +536,11 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
     }
     unseenNow = unseenResultIndexes(result);
     request = currentRequestIndex(result);
+    turnStart = currentTurnStart(result);
     if (total > maxTokens && unseenNow.length) {
       const unseenTokens = () => estimateMessagesTokens(unseenNow.map((i) => result[i]!));
       const floor = () => Math.min(unseenTokens(), unseenNow.length * MIN_UNSEEN_TOKENS);
-      if (request >= 0 && maxTokens - (total - unseenTokens()) < unseenNow.length * MIN_UNSEEN_TOKENS) shrinkAt(request);
+      shrinkRequests(() => maxTokens - (total - unseenTokens()) < unseenNow.length * MIN_UNSEEN_TOKENS);
       // With no old turns left to discard, a protected reasoning bigger than the budget would
       // leave no room even for the small unseen results: drop that reasoning (last resort) now
       // so the results the model just asked for are not cut to zero first.
@@ -537,12 +557,12 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
       total = others + unseenTokens();
     }
   }
-  if (total > maxTokens && request >= 0 && !requestShrunk) shrinkAt(request);
+  shrinkRequests(() => total > maxTokens);
 
   // Old turns before the current request and step go first.
   const currentStart = () => {
-    const req = currentRequestIndex(result);
-    if (req >= 0) return req;
+    const start = currentTurnStart(result);
+    if (start >= 0) return start;
     const idx = unseenResultIndexes(result);
     return idx.length ? Math.max(0, idx[0]! - 1) : 0;
   };
@@ -553,7 +573,6 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // (or an oversized message) can exceed the whole budget on its own. Drop the reasoning
   // first, then shrink the remaining content; the task the model is working on survives.
   if (total > maxTokens) {
-    request = currentRequestIndex(result);
     for (let i = 0; i < result.length && total > maxTokens; i++) shrinkAt(i);
   }
   if (total > maxTokens) {

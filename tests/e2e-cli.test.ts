@@ -55,6 +55,21 @@ function cliEnv(dataDir: string, baseURL: string): Record<string, string> {
   };
 }
 
+describe("run no terminal", () => {
+  test.skipIf(!PTY_AVAILABLE)(ptyTestName("Ctrl+C na pergunta do .mcp.json cancela, em vez de valer como não"), async () => {
+    const [cwd, dataDir] = [tempDir(), tempDir()];
+    writeConfig(dataDir);
+    writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { x: { command: "true" } } }));
+    const fake = await provider([{ kind: "text", text: "não devia" }]);
+    const pty = startPty({ command: [process.execPath, ENTRY, "run", "oi"], cwd, env: cliEnv(dataDir, fake.baseURL) });
+    ptys.push(pty);
+    await pty.waitFor(/Confiar e conectar/);
+    pty.send("\x03");
+    expect(await pty.waitExit()).toBe(130);
+    expect(fake.requests).toHaveLength(0);
+  }, 30_000);
+});
+
 async function provider(scripts: FakeScript[] = []): Promise<FakeProvider> {
   const server = await startFakeProvider(scripts);
   providers.push(server);

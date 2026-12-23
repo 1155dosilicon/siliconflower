@@ -14,7 +14,7 @@ export interface EnsureMcpResult {
   failures: McpConnectFailure[];
 }
 
-function configKey(servers: Record<string, McpServerConfig>): string {
+export function configKey(servers: Record<string, McpServerConfig>): string {
   const sorted = Object.keys(servers)
     .sort()
     .map((name) => [name, servers[name]] as const);
@@ -50,21 +50,25 @@ export class WorkspaceRuntime {
    * session on the same workspace) reuse the warm connections instead of spawning them again;
    * a different server set reconnects (McpManager.connectAll closes the old servers first).
    * Servers that had failed are tried again: the process may live for days after the failure.
+   * `chosen`: servers the session turned on or off, applied over the config when connecting.
    */
-  ensureMcp(servers: Record<string, McpServerConfig>): Promise<EnsureMcpResult> {
-    const run = this.queue.then(() => this.ensureMcpNow(servers));
+  ensureMcp(servers: Record<string, McpServerConfig>, chosen?: ReadonlyMap<string, boolean>): Promise<EnsureMcpResult> {
+    const run = this.queue.then(() => this.ensureMcpNow(servers, chosen));
     this.queue = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  private async ensureMcpNow(servers: Record<string, McpServerConfig>): Promise<EnsureMcpResult> {
+  private async ensureMcpNow(servers: Record<string, McpServerConfig>, chosen?: ReadonlyMap<string, boolean>): Promise<EnsureMcpResult> {
     if (this.closed) return { connected: false, tools: 0, failures: [] };
     const key = configKey(servers);
     if (this.started && this.serversKey === key) {
       if (this.mcp.connectFailures().length) await settleWithin(this.mcp.retryFailed(), RETRY_WAIT_MS);
       return { connected: false, tools: this.mcp.allTools().length, failures: this.mcp.connectFailures() };
     }
-    const tools = await this.mcp.connectAll(servers);
+    const wanted = Object.fromEntries(
+      Object.entries(servers).map(([name, cfg]) => [name, chosen?.has(name) ? { ...cfg, enabled: chosen.get(name)! } : cfg])
+    );
+    const tools = await this.mcp.connectAll(wanted);
     this.serversKey = key;
     this.started = true;
     return { connected: true, tools: tools.length, failures: this.mcp.connectFailures() };

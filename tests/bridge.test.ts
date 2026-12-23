@@ -485,6 +485,26 @@ describe("bridge: comandos", () => {
     expect(items.map((i) => (i.type === "message" ? i.role : i.type))).toEqual(["user", "tool", "assistant", "note", "assistant"]);
   }, 40_000);
 
+  test("cancelar o aviso de uma tarefa não perde o de outra", async () => {
+    const late = (name: string) => ({ name: "execute_command", arguments: { command: `sleep 1; echo ${name}`, runInBackground: true } });
+    const b = await start([
+      { kind: "tool_calls", calls: [late("AVISO_A"), late("AVISO_B")] },
+      { kind: "text", text: "deixei rodando" },
+      { kind: "text", text: "lento ".repeat(200), chunks: 200, chunkDelayMs: 100 },
+      { kind: "text", text: "certo" },
+    ], { hooks: { onTurnEnd: "sleep 6" } });
+    b.send({ type: "send", text: "rode atrás" });
+    await b.next("note");
+    await b.next("note");
+    await b.next("text", (e) => e.text.includes("lento"));
+    b.send({ type: "cancel" });
+    b.send({ type: "send", text: "continue" });
+    await b.next("text", (e) => e.text.includes("certo"));
+    const sent = JSON.stringify(b.fake.requests.at(-1)!.messages);
+    // The notice brings the output after "resultado:"; the commands themselves are in the history too.
+    for (const name of ["AVISO_A", "AVISO_B"]) expect(sent).toMatch(new RegExp(`resultado:[^"]*${name}`));
+  }, 60_000);
+
   test("o plano do modelo chega ao painel", async () => {
     const todos = [{ content: "ler", status: "completed", priority: "high" }, { content: "mudar", status: "in_progress", priority: "high" }];
     const b = await start([{ kind: "tool_calls", calls: [{ name: "todowrite", arguments: { todos } }] }]);

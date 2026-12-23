@@ -3,6 +3,27 @@ import { estimateTokens, estimateMessagesTokens, compressHistory, processToolOut
 import type { ChatMessage } from "../src/types.js";
 
 describe("context & token management", () => {
+  for (const place of ["no meio", "no fim"] as const) {
+    test(`compactação com ajuste ${place} do turno mantém o pedido, o ajuste e o último resultado`, () => {
+      const steer: ChatMessage = { role: "user", content: "AJUSTE", steering: true };
+      const history: ChatMessage[] = [{ role: "user", content: "PEDIDO original" }];
+      for (let i = 0; i < 6; i++) {
+        if (place === "no meio" && i === 5) history.push(steer);
+        history.push(
+          { role: "assistant", content: "", reasoning: "palavra ".repeat(3000), toolCalls: [{ id: `c${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }] },
+          { role: "tool", toolCallId: `c${i}`, content: `RESULTADO ${i}` }
+        );
+      }
+      if (place === "no fim") history.push(steer);
+      const out = compressHistory(history, 20_000, { keepReasoning: true });
+      expect(estimateMessagesTokens(out)).toBeLessThanOrEqual(20_000);
+      const contents = out.map((m) => m.content);
+      for (const text of ["PEDIDO original", "AJUSTE", "RESULTADO 5"]) expect(contents).toContain(text);
+      const calls = out.flatMap((m) => m.toolCalls?.map((c) => c.id) ?? []);
+      expect(out.filter((m) => m.role === "tool").map((m) => m.toolCallId!)).toEqual(calls);
+    });
+  }
+
   test("formatTokenCount formats numbers accurately", () => {
     expect(formatTokenCount(850)).toBe("850");
     expect(formatTokenCount(1200)).toBe("1.2K");

@@ -6,6 +6,47 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **`/undo` pede confirmação quando algum arquivo mudou depois do turno**: lista o que mudou e só age quando repetido; antes apagava ou revertia em silêncio o que você tinha feito (`src/session.ts`).
+- **Ajuste que um erro deixou sem entregar fica no histórico daquela conversa**; antes entrava na próxima mensagem, até de outra conversa (`src/session.ts`).
+
+### Segurança
+- **`siliconflower mcp` respeita `SILICONFLOWER_BYPASS_PERMISSIONS` e `--bypass-permissions`**; antes `SILICONFLOWER_BYPASS_PERMISSIONS=0` não religava as regras de quem tinha o bypass na configuração (`src/mcp-server.ts`, `src/index.tsx`).
+- **Link para um arquivo ou pasta que ainda não existe em `.ssh` ou `.aws` é bloqueado**; antes `write_file` podia criar o destino (`src/tools.ts`).
+- **A chave de API não sai mais no progresso do `ask` nem em `list_conversations` e `read_conversation`** (`src/mcp-server.ts`).
+
+### Corrigido
+- **A compactação mantém o turno atual quando há um ajuste no meio dele**; antes o pedido e os passos anteriores ao ajuste eram descartados como turno antigo (`src/context.ts`).
+- **`/undo` não apaga mais um worktree ou repositório aninhado cujo commit mudou**: ele fica como está e é citado na resposta (`src/services/snapshot.ts`).
+- **`/undo` não apaga arquivo que já existia ignorado**, como um `.env` que o turno passou a versionar (`src/services/snapshot.ts`).
+- **`/undo` avisa quando um arquivo não volta**, e o turno continua podendo ser desfeito; antes dizia que tinha concluído (`src/services/snapshot.ts`).
+- **`/undo` depois do `/compact` avisa o modelo de que o turno foi desfeito** também quando o pedido continua no histórico (`src/session.ts`).
+- **`/undo` diz o que não cobre** quando a mudança foi em submódulo, outro repositório ou arquivo ignorado; antes afirmava que nada tinha mudado (`src/session.ts`).
+- **`/undo` e `/diff` funcionam depois de um `git init` no meio da sessão** (`src/services/snapshot.ts`).
+- **`/undo` restaura link simbólico versionado com `core.symlinks=false`** (comum no Windows); antes a restauração falhava no meio (`src/services/snapshot.ts`).
+- **`/undo` não remove a pasta da sessão** quando ela fica vazia (`src/services/snapshot.ts`).
+- **`/undo` logo depois de `/tasks stop` espera o subagente parar de gravar** (`src/session.ts`, `src/services/background-tasks.ts`).
+- **`edit_file` e `apply_patch` recusam arquivo que não é UTF-8**; antes todos os acentos dele viravam `�` (`src/services/smart-edit.ts`, `src/tools.ts`).
+- **Edição sem `newText` é erro**; antes apagava o trecho e devolvia sucesso (`src/tools.ts`).
+- **Arquivo com mais de 2 MB aceita edições seguidas**; antes a segunda era sempre recusada como mudança externa (`src/services/smart-edit.ts`).
+- **Mover um arquivo ou pasta mantém a proteção contra mudança externa** (`src/tools.ts`, `src/services/smart-edit.ts`).
+- **`apply_patch` usa o fim de linha do trecho trocado**; antes um único CRLF no arquivo fazia o texto novo virar CRLF (`src/tools.ts`).
+- **Comando em background que nem inicia é erro na hora**; antes era anunciado como iniciado (`src/tools.ts`).
+- **Sair do programa no Linux encerra também os processos que ignoram `SIGTERM`**, inclusive com Ctrl+C no fim do turno do `run` (`src/shell.ts`, `src/cli/index.ts`).
+- **Cancelar o aviso de uma tarefa em background não descarta o das outras** (`src/bridge.ts`, `src/session.ts`).
+- **Cancelar no meio de um passo não perde a imagem que ele já leu** (`src/llm.ts`).
+- **Hook que bloqueia a mensagem tira da tela a mensagem**, e não um ajuste enviado enquanto ele rodava (`src/session.ts`).
+- **Servidor MCP por HTTP que cai no meio da resposta dá erro na hora**; antes a chamada esperava o tempo limite, de até 30 min (`src/mcp-http.ts`).
+- **Token OAuth recusado por um servidor MCP é trocado na chamada seguinte**; antes toda chamada falhava até reconectar à mão (`src/mcp.ts`).
+- **Servidor MCP reiniciado que responde "Server not initialized" é reconectado** (`src/mcp.ts`).
+- **Mudar `mcpServers` não derruba os servidores de um `ask` em andamento** (`src/mcp-server.ts`, `src/workspace-runtime.ts`).
+- **`/agent` não religa um servidor desligado com `/mcp off`** (`src/session.ts`).
+- **`siliconflower run` continua se quem lê o stderr fechar**; antes caía sem devolver o JSON (`src/index.tsx`).
+- **`siliconflower mcp` termina quando o cliente sai logo no início** (`src/mcp-server.ts`).
+- **Pedido cancelado antes de o turno começar não roda mais**, no `run` e no `ask` (`src/run.ts`, `src/mcp-server.ts`).
+- **O comando instalado pelo npm devolve 1 quando o programa morre por um sinal**; antes devolvia 0 (`bin/siliconflower.js`).
+- **Ctrl+C na pergunta "Confiar e conectar?" cancela o `run`**; antes valia como "não" e a mensagem seguia (`src/index.tsx`).
+
 ## [0.26.0] - 2026-12-22
 
 ### Adicionado

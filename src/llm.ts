@@ -1047,6 +1047,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         for (const skipped of pendingCalls.slice(cursor)) {
           record({ role: "tool", toolCallId: skipped.id, toolName: skipped.name, content: NOT_RUN_AFTER_CANCEL });
         }
+        if (stepMedia.length) record({ role: "user", content: mediaNote(stepMedia), media: stepMedia });
         yield { type: "step", messages: stepMessages };
         throwIfAborted(signal);
       }

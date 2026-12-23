@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat, writeFile } from "fs/promises";
 import { log } from "../logger.js";
-import { realpathOrSelf } from "../fs-util.js";
+import { isInside, realpathOrSelf } from "../fs-util.js";
 
 export interface FileState {
   mtimeMs: number;
@@ -17,16 +17,30 @@ export async function fingerprintFile(path: string, content?: string): Promise<F
     const st = await stat(path);
     if (!st.isFile()) return null;
     let hash: string;
-    if (content !== undefined) {
-      hash = createHash("sha256").update(content, "utf8").digest("hex");
-    } else if (st.size <= HASH_CONTENT_LIMIT) {
-      hash = createHash("sha256").update(await readFile(path)).digest("hex");
-    } else {
+    // The size decides first: with and without `content`, the same file has the same fingerprint.
+    if (st.size > HASH_CONTENT_LIMIT) {
       hash = `size:${st.size}:mtime:${st.mtimeMs}`;
+    } else if (content !== undefined) {
+      hash = createHash("sha256").update(content, "utf8").digest("hex");
+    } else {
+      hash = createHash("sha256").update(await readFile(path)).digest("hex");
     }
     return { mtimeMs: st.mtimeMs, size: st.size, hash };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Text of a file about to be edited, with its BOM. Decoding another encoding as UTF-8 swaps each
+ * unknown byte for U+FFFD, and writing it back would ruin the whole file: it throws instead.
+ */
+export async function readUtf8(path: string): Promise<string> {
+  const bytes = await readFile(path);
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error("o arquivo não está em UTF-8, e editá-lo como texto estragaria os acentos. Nada foi gravado");
   }
 }
 
@@ -58,6 +72,15 @@ export class FileStateStore {
     if (current.size !== previous.size) return { stale: true, detail: "tamanho mudou" };
     if (current.mtimeMs !== previous.mtimeMs) return { stale: true, detail: "mtime mudou" };
     return { stale: false };
+  }
+
+  /** The file or folder `from` is now `to` (both with links resolved): what was read goes along. */
+  moved(from: string, to: string): void {
+    for (const [key, state] of [...this.states]) {
+      if (!isInside(from, key)) continue;
+      this.states.delete(key);
+      this.states.set(to + key.slice(from.length), state);
+    }
   }
 
   clear(): void {
@@ -242,19 +265,19 @@ function normalizeLineWhitespace(line: string): string {
 }
 
 /** The line ending most lines of the text use. */
-function dominantEol(text: string): Eol {
+export function dominantEol(text: string): Eol {
   const crlf = text.split("\r\n").length - 1;
   const lf = text.split("\n").length - 1 - crlf;
   return crlf > lf ? "\r\n" : "\n";
 }
 
 /** The ending the replaced stretch uses; the file's own when the stretch is a single line. */
-function eolOf(stretch: string, fallback: Eol): Eol {
+export function eolOf(stretch: string, fallback: Eol): Eol {
   if (stretch.includes("\r\n")) return "\r\n";
   return stretch.includes("\n") ? "\n" : fallback;
 }
 
-const withEol = (text: string, eol: Eol) => (eol === "\n" ? normalizeNewlines(text) : normalizeNewlines(text).replace(/\n/g, "\r\n"));
+export const withEol = (text: string, eol: Eol) => (eol === "\n" ? normalizeNewlines(text) : normalizeNewlines(text).replace(/\n/g, "\r\n"));
 
 /** Position in `original` of the character at `index` of its newline-normalized form. */
 function originalIndex(original: string, index: number): number {
@@ -478,7 +501,7 @@ export async function smartEditFile(options: EditOptions): Promise<EditResult> {
         return { result: staleFileMessage(path, stale.detail), isError: true };
       }
     }
-    const originalRaw = await readFile(path, "utf8");
+    const originalRaw = await readUtf8(path);
     const fileEol = dominantEol(originalRaw);
 
     // Strategy 1: Exact match

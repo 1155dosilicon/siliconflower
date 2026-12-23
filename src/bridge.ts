@@ -486,7 +486,9 @@ export async function runBridge(config: AppConfig, overrides: SessionOverrides =
   };
 
   const cancel = () => {
-    const dropped = waiting;
+    // The end of a task is not something the user can take back: it goes with the next message.
+    for (const job of waiting) if (job.kind === "turn" && job.automatic) session.holdWakeup(job.text);
+    const dropped = waiting.filter((job) => job.kind !== "turn" || !job.automatic);
     waiting = [];
     for (const job of dropped) if (job.kind === "command") send({ type: "command_end", id: job.id });
     if (running !== "turn") {

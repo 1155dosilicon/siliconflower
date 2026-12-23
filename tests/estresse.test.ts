@@ -401,7 +401,12 @@ describe("estresse: /undo depois de um turno com subagente", () => {
     await until(() => session.context.backgroundTasks.get(task.id)!.status === "completed", "subagente concluído");
     expect(read(cwd, "pasta/novo.txt")).toBe("novo\n");
 
-    expect((await session.undoLastTurn()).ok).toBe(true);
+    // What it wrote after the end of the turn, if anything, asks for a confirmation.
+    const first = await session.undoLastTurn();
+    if (!first.ok) {
+      expect(first.detail).toContain("Repita /undo para confirmar");
+      expect((await session.undoLastTurn()).ok).toBe(true);
+    }
     expect(tree(cwd)).toEqual({ ...FILES, "pasta/novo.txt": null });
   }, 30_000);
 });

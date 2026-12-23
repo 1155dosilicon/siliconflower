@@ -3,6 +3,12 @@ import { BackgroundTasks, startBackgroundCommand, listBackgroundTasks, getBackgr
 import { runBuiltin } from "../src/tools.js";
 
 describe("background tasks service", () => {
+  test("comando que nem inicia é erro na hora", async () => {
+    const res = await runBuiltin("execute_command", { command: "echo \0", runInBackground: true }, { backgroundTasks: new BackgroundTasks() });
+    expect(res.isError).toBe(true);
+    expect(res.result).toContain("Erro ao iniciar processo");
+  });
+
   test("starts, queries status, and lists background command task", async () => {
     const cmd = "Start-Sleep -Seconds 10";
 

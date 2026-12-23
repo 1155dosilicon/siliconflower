@@ -35,4 +35,5 @@ if (result.error) {
   }
   process.exit(1);
 }
-process.exit(result.status ?? 0);
+// No status: a signal ended it (out of memory, a crash), which is not a success.
+process.exit(result.status ?? 1);
