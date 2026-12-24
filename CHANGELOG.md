@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-24
+
 ### Alterado
 - **`/undo` pede confirmação quando algum arquivo mudou depois do turno**: lista o que mudou e só age quando repetido; antes apagava ou revertia em silêncio o que você tinha feito (`src/session.ts`).
 - **Ajuste que um erro deixou sem entregar fica no histórico daquela conversa**; antes entrava na próxima mensagem, até de outra conversa (`src/session.ts`).
