@@ -109,6 +109,7 @@ bun start                # roda sem compilar, com a tela anterior
 | Diagnóstico e MCP | `/doctor`, `/mcp` (status, `reconnect`, `on`/`off`, `resources`, `prompts`, `/mcp:<servidor>:<prompt>`), `/skills`, `/logs` |
 | Permissões e hooks | `/permissions` (listar; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` |
 | Tarefas em background | `/tasks` (lista comandos e subagentes), `/tasks <id>` (detalhe e últimas linhas) e `/tasks stop <id\|all>` |
+| Pausar a tela (só no Linux) | `Ctrl+Z`; `fg` no shell volta |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/sair`) |
 
 ---

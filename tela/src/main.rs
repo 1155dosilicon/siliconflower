@@ -264,7 +264,11 @@ fn laco(app: &mut app::App, rx: &Receiver<Aviso>, tx: &Sender<Aviso>, copiadora:
                         terminal::entrar()?;
                         pintor.repintar_tudo();
                     }
+                    let pausar = cfg!(unix) && k.code == KeyCode::Char('z') && k.modifiers.contains(KeyModifiers::CONTROL);
                     app.tecla(k, quando);
+                    if pausar && !so::sinais::pedir_pausa() {
+                        app.avisar("Não dá para pausar: a tela não foi aberta por um shell.", Instant::now());
+                    }
                 }
                 Aviso::Terminal(Event::Paste(s), _) => app.colar(&s),
                 Aviso::Terminal(Event::Mouse(m), _) => {

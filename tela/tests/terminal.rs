@@ -261,6 +261,17 @@ fn pausa_e_volta() {
 }
 
 #[test]
+fn ctrl_z_pausa_e_volta() {
+    devolve(|t, _| {
+        t.tecla("C-z");
+        t.espera(|t| t.modos() == "011" && t.tela().contains("PRONTO>"), "pausar");
+        t.texto("fg");
+        t.espera(|t| t.modos() == "100" && t.tela().contains('╭'), "voltar");
+        t.tecla("C-d");
+    });
+}
+
+#[test]
 fn fechar_a_janela_nao_deixa_processo() {
     let Some(t) = Tmux::novo() else { return };
     let pid = t.abre("/longa");

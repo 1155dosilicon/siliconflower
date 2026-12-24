@@ -46,7 +46,7 @@ Para compilar: Bun e Rust.
 | `config.json` e pasta de dados | permissões `0600` e `0700` | as da pasta do usuário: não há bits de permissão a conferir |
 | Pastas do sistema bloqueadas às ferramentas de arquivo | `/etc`, `/root`, `/boot`, `/proc` | também `C:\Windows\System32` e `SysWOW64` |
 | Administrador | `sudo` recusado, com orientação de usar `pkexec` | `sudo` (o do Windows 11) também recusado: o modelo mostra o comando para você rodar em um PowerShell de administrador. `Start-Process -Verb RunAs` e `winget install` seguem só as suas `permissions` |
-| `Ctrl+Z` | pausa a tela | não existe |
+| `Ctrl+Z` | pausa a tela (`fg` volta), se ela foi aberta por um shell | não existe |
 | Skills embutidas | `unix-backup`, `unix-system` | `windows-backup`, `windows-privacy` |
 
 O `-ExecutionPolicy Bypass` com que os comandos rodam vale só para aquele processo: sem ele, o `npm` e o `npx`, que são scripts, não abrem numa instalação padrão do Windows.

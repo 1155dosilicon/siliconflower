@@ -952,7 +952,9 @@ impl App {
             }
             ("/ajuda", _) if cfg!(windows) => {
                 return self.nota(
-                    AJUDA.replace("vira anexo.", "vira anexo.\n  No Windows Terminal, o Ctrl+V só cola texto: para uma imagem, use Alt+V."),
+                    AJUDA
+                        .replace("vira anexo.", "vira anexo.\n  No Windows Terminal, o Ctrl+V só cola texto: para uma imagem, use Alt+V.")
+                        .replace("\n  Ctrl+Z pausa a tela, e fg no shell volta para ela.", ""),
                 );
             }
             ("/ajuda", _) => return self.nota(AJUDA.into()),
@@ -1485,7 +1487,8 @@ Ferramentas
   Cada uma ocupa uma linha. /detalhes mostra ou esconde tudo o que elas fizeram.
 
 Parar
-  Esc ou Ctrl+C cancela a resposta. Ctrl+C duas vezes ou Ctrl+D sai.";
+  Esc ou Ctrl+C cancela a resposta. Ctrl+C duas vezes ou Ctrl+D sai.
+  Ctrl+Z pausa a tela, e fg no shell volta para ela.";
 
 const EXEMPLOS: [(&str, &str); 5] = [
     ("texto, listas e citação", include_str!("../exemplos/1-texto.md")),

@@ -29,4 +29,9 @@ pub fn ouvir(avisar: impl Fn(Sinal) + Send + Sync + 'static) -> std::io::Result<
 }
 
 /// Não existe pausar um programa do console.
+pub fn pedir_pausa() -> bool {
+    false
+}
+
+/// Nunca é chamada: ninguém manda `Sinal::Pausar`.
 pub fn pausar() {}

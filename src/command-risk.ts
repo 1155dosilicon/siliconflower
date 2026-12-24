@@ -20,9 +20,12 @@ const INSTALLS = [
   startsWith("(?:apt|apt-get|dnf|zypper)(?: -\\S+)* install|pacman -S\\S*"),
   startsWith("(?:npm|pnpm|bun)(?= [^\\n;&|]*(?:-g|--global)(?:\\s|$)) (?:[^\\n;&|]* )?(?:install|i|add)|yarn global add"),
   /\b(?:curl|wget)\b[^\n;&]*\|\s*(?:\S*\/)?(?:ba|z|da)?sh\b/,
-  // PowerShell's version of it, in either order: `irm url | iex`, `iex (irm url)`.
-  /^(?=[\s\S]*\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget|downloadstring)\b)[\s\S]*\b(?:iex|invoke-expression)\b/i,
 ];
+/** PowerShell's `curl | sh`, in either order: `irm url | iex`, `iex (irm url)`. */
+const POWERSHELL_INSTALL =
+  /^(?=[\s\S]*\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget|downloadstring)\b)[\s\S]*\b(?:iex|invoke-expression)\b/i;
+/** Elsewhere `iex` is the console of Elixir, unless the command opens PowerShell. */
+const OPENS_POWERSHELL = /\b(?:pwsh|powershell)\b/i;
 
 /** siliconflower's own config (keys and permission rules) or a run of it without permissions. */
 const OWN_SETTINGS = /\.siliconflower\b[^\n]*\bconfig\.json|\bsiliconflower\b[^\n;&|]*--bypass-permissions/i;
@@ -38,11 +41,12 @@ export function usesPkexec(command: string): boolean {
 }
 
 /** Why the command asks before running when no permission rule matches; undefined when it runs. */
-export function commandRisk(command: string): string | undefined {
+export function commandRisk(command: string, windows = isWindows()): string | undefined {
   if (usesPkexec(command)) return "roda como administrador (a senha é pedida em uma janela)";
   // On Windows the same program may be written with its extension: `npm.cmd`, `pip.exe`.
   const plain = command.replace(/\.(?:cmd|exe)(?=[\s"']|$)/gi, "");
-  if (INSTALLS.some((pattern) => pattern.test(plain))) return "instala programas fora do projeto";
+  const powershell = windows || OPENS_POWERSHELL.test(command);
+  if (INSTALLS.some((pattern) => pattern.test(plain)) || (powershell && POWERSHELL_INSTALL.test(plain))) return "instala programas fora do projeto";
   if (OWN_SETTINGS.test(command)) return "mexe na configuração do próprio siliconflower (chaves e permissões)";
   return undefined;
 }
