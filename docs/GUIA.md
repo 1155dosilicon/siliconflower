@@ -112,6 +112,7 @@ Valem nas duas telas.
 | MCP, skills, diagnóstico e logs | `/mcp` (`<servidor>`, `reconnect`, `on`/`off`, `resources`, `prompts`), `/mcp:<servidor>:<prompt>`, `/skills`, `/doctor [--fix]`, `/logs [n]` |
 | Permissões e hooks | `/permissions` (listar regras efetivas com origem; `allow\|ask\|deny <regra>`, `remove <regra>`, `reset`, `bypass [on\|off\|save]`), `--bypass-permissions` e `/hooks` (hooks efetivos dos nove eventos, origem e quais podem bloquear) |
 | Tarefas em background | `/tasks` (lista comandos e subagentes com id, tipo, status, tempo e descrição), `/tasks <id>` (detalhe com cwd e últimas linhas de saída) e `/tasks stop <id\|all>` (encerra a árvore de processos) |
+| Pausar a tela (só no Linux) | `Ctrl+Z`; `fg` no shell volta. O que está em andamento continua |
 | Limpar tela / sair | `Ctrl+L` (`/clear`) / `Ctrl+D` (`/sair` ou `/exit`) |
 
 **Modos:** `programação` e `sistema` mudam o foco do prompt e não restringem ferramentas. `plano` é somente leitura: bloqueia edições, comandos e subagentes; ferramentas MCP só entram quando o servidor as marca com `annotations.readOnlyHint: true`.

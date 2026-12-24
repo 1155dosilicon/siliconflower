@@ -16,6 +16,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **A chave de API não sai mais no progresso do `ask` nem em `list_conversations` e `read_conversation`** (`src/mcp-server.ts`).
 
 ### Corrigido
+- **`Ctrl+Z` pausa a tela no Linux, e `fg` volta para ela**; antes a tecla não fazia nada. Aberta sem um shell (`xterm -e siliconflower`), ela só avisa (`tela/src/main.rs`, `tela/src/unix/sinais.rs`).
+- **`curl` ou `wget` junto de `iex` não pede mais permissão no Linux**, onde `iex` é o console do Elixir; no PowerShell continua perguntando (`src/command-risk.ts`).
 - **A compactação mantém o turno atual quando há um ajuste no meio dele**; antes o pedido e os passos anteriores ao ajuste eram descartados como turno antigo (`src/context.ts`).
 - **`/undo` não apaga mais um worktree ou repositório aninhado cujo commit mudou**: ele fica como está e é citado na resposta (`src/services/snapshot.ts`).
 - **`/undo` não apaga arquivo que já existia ignorado**, como um `.env` que o turno passou a versionar (`src/services/snapshot.ts`).
