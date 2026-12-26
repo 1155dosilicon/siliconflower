@@ -147,7 +147,7 @@ describe("/undo e /diff na sessão", () => {
     expect(existsSync(join(dir, "novo.txt"))).toBe(true);
 
     const undo = await session.undoLastTurn();
-    expect(undo.ok).toBe(true);
+    expect(undo.ok, undo.detail).toBe(true);
     expect(undo.restored).toContain("a.txt");
     expect(undo.restored).toContain("sub/b.txt");
     expect(undo.deleted).toContain("novo.txt");
@@ -169,7 +169,7 @@ describe("/undo e /diff na sessão", () => {
     const session = new AgentSession(BASE, {}, { cwd: dir, stream: editingStream(() => {}) });
     await session.send("só conversa");
     const undo = await session.undoLastTurn();
-    expect(undo.ok).toBe(true);
+    expect(undo.ok, undo.detail).toBe(true);
     expect(undo.detail).toContain("Nenhum arquivo tinha mudado");
     expect(session.getState().messages.length).toBe(0);
   });

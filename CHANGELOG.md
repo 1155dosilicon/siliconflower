@@ -14,6 +14,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 ### Segurança
 - **O `web_fetch` conecta no IP que foi validado também ao rodar pelo código-fonte com Node** (`src/network.ts`).
 - **O binário ignora `NODE_OPTIONS`** (`build.ts`).
+- **Dependências com falhas conhecidas atualizadas**; a do `cross-spawn` permitia injetar comandos no Windows (`package.json`).
 
 ## [0.26.1] - 2026-12-24
 
