@@ -148,6 +148,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
     };
 
     const acceptSuggestion = (): boolean => {
+      computeSuggestions(); // keys that arrived together were not drawn yet
       if (!suggestions || !suggestions.items.length) return false;
       const item = suggestions.items[Math.min(suggestIndex, suggestions.items.length - 1)]!;
       text = text.slice(0, suggestions.from) + item.insert + text.slice(suggestions.to);
@@ -361,6 +362,7 @@ export async function readPrompt(opts: PromptOptions): Promise<PromptEvent> {
         data = data.slice(1);
 
         if (ch === "\r" || ch === "\n") {
+          computeSuggestions();
           if (suggestions?.kind === "command" && suggestions.items.length) {
             acceptSuggestion();
           }

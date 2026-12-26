@@ -2679,6 +2679,19 @@ describe("wrapped prompt redraw", () => {
     const ev = await promise;
     expect(ev).toEqual({ type: "submit", text: "/mode " });
   });
+
+  test("Enter uses the suggestion of what is typed now, even when the keys arrive together", async () => {
+    const { getCompletion } = await import("../src/services/completion.js");
+    const { SLASH_COMMANDS } = await import("../src/cli/commands.js");
+    // The popup is only drawn after the whole chunk: the one of "/mo" was still there for "/exit".
+    for (const keys of ["\x03/exit\r", "\x1b\x03/exit\r"]) {
+      const p = openPrompt({ getSuggestions: (text, cursor) => getCompletion(text, cursor, { commands: SLASH_COMMANDS, files: [] }) });
+      p.key("/mo");
+      p.key(keys);
+      const ev = await p.result;
+      expect(ev.type === "submit" && ev.text.trim()).toBe("/exit");
+    }
+  });
 });
 
 describe("Fase 9 — auditoria 0.21.0", () => {

@@ -16,6 +16,9 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **O binário ignora `NODE_OPTIONS`** (`build.ts`).
 - **Dependências com falhas conhecidas atualizadas**; a do `cross-spawn` permitia injetar comandos no Windows (`package.json`).
 
+### Corrigido
+- **Na tela antiga, Enter não troca mais o comando digitado pela sugestão anterior** quando as teclas chegam juntas: `/exit` podia virar `/mode` (`src/cli/prompt.ts`).
+
 ## [0.26.1] - 2026-12-24
 
 ### Alterado
