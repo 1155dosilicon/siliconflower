@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import packageJson from "../package.json";
@@ -8,7 +8,7 @@ import { SKILL_TOOL } from "../src/skills.js";
 // Agents (and people) forget to update the docs when the code changes. These checks turn
 // the facts that drift most often into failing tests, so CI catches them.
 
-const root = join(import.meta.dir, "..");
+const root = join(import.meta.dirname, "..");
 const read = (file: string) => readFileSync(join(root, file), "utf8");
 const toolNames = [...BUILTIN_TOOLS.map((tool) => tool.name), SKILL_TOOL.name];
 

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
+import { serve } from "./helpers/node.js";
 import { buildOpenAIMessages } from "../src/providers/openai-chat.js";
 import { CHAT_MODELS, isChatModel, modelNotice, modelSpec } from "../src/providers/catalog.js";
 import { modelFamily, reasoningEffortFor, thinkingFieldsFor } from "../src/reasoning.js";
@@ -116,9 +117,7 @@ describe("famílias de modelos da Alibaba", () => {
 
   test("o pedido com ferramentas não leva tool_choice, que o modelo auto recusa", async () => {
     const bodies: any[] = [];
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         bodies.push(await req.json());
         if ("tool_choice" in bodies.at(-1)) {
@@ -147,9 +146,7 @@ describe("famílias de modelos da Alibaba", () => {
   test("o loop de ferramentas reenvia o histórico completo com o reasoning do passo anterior", async () => {
     const bodies: any[] = [];
     let requests = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         bodies.push(await req.json());
         requests++;

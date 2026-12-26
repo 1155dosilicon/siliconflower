@@ -1,5 +1,6 @@
 import { runTurn } from "../src/run.js";
-import { afterAll, describe, expect, test } from "bun:test";
+import { TS, importPath, serve, sleep } from "./helpers/node.js";
+import { afterAll, describe, expect, test } from "vitest";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,7 +54,7 @@ async function until(check: () => boolean, ms = 3000): Promise<boolean> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     if (check()) return true;
-    await Bun.sleep(10);
+    await sleep(10);
   }
   return false;
 }
@@ -77,9 +78,7 @@ describe("Fase 3: execução paralela somente-leitura", () => {
       concurrencySafe: true,
     }));
     const bodies: { messages: { role: string; content?: string; tool_call_id?: string }[] }[] = [];
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         bodies.push((await req.json()) as (typeof bodies)[number]);
         if (bodies.length === 1) {
@@ -100,7 +99,7 @@ describe("Fase 3: execução paralela somente-leitura", () => {
         executeTool: async (name) => {
           active++;
           maxActive = Math.max(maxActive, active);
-          await Bun.sleep(20);
+          await sleep(20);
           active--;
           return { result: `r:${name}`, isError: false };
         },
@@ -129,9 +128,7 @@ describe("Fase 3: execução paralela somente-leitura", () => {
     ];
     const calls = [toolCallChunk(0, "c1", "a"), toolCallChunk(1, "c2", "b"), toolCallChunk(2, "c3", "w"), toolCallChunk(3, "c4", "c")];
     let request = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch() {
         request++;
         if (request === 1) return sse([...calls, chunk({}, "tool_calls")]);
@@ -153,7 +150,7 @@ describe("Fase 3: execução paralela somente-leitura", () => {
           maxActive = Math.max(maxActive, active);
           execution.push(name);
           if (name === "w") activeAtWrite = active;
-          await Bun.sleep(15);
+          await sleep(15);
           active--;
           return { result: name, isError: false };
         },
@@ -207,9 +204,7 @@ describe("Fase 3: SessionContext e cwd", () => {
     expect(prompt).toContain(`Diretório de trabalho: ${subdir.replaceAll("\\", "/")}`);
 
     const bodies: { messages: { role: string; content?: string }[] }[] = [];
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         bodies.push((await req.json()) as (typeof bodies)[number]);
         if (bodies.length === 1) {
@@ -271,9 +266,7 @@ describe("Fase 3: steering e wakeup", () => {
   test("llm injeta o steering no histórico do próximo passo", async () => {
     const bodies: { messages: { role: string; content?: string }[] }[] = [];
     let request = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         bodies.push((await req.json()) as (typeof bodies)[number]);
         request++;
@@ -344,7 +337,7 @@ describe("Fase 3: steering e wakeup", () => {
     session.context.backgroundTasks.settle("t2", "completed", "saida-7");
     expect(await until(() => session.getState().backgroundTasks.length === 0)).toBe(true);
     // give the async wakeup (knownSecrets) a moment to reach the steering queue
-    await Bun.sleep(30);
+    await sleep(30);
     release();
     await turn;
     expect(received.some((t) => t.includes("saida-7"))).toBe(true);
@@ -559,13 +552,13 @@ describe("Fase 3: compactação semântica", () => {
 
 describe("Fase 3: WorkspaceRuntime e MCP quente", () => {
   const serverScript = (dir: string) => {
-    const file = join(dir, "pid-server.ts");
-    const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+    const file = join(dir, "pid-server.mts");
+    const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
     writeFileSync(
       file,
       `
-import { McpServer } from ${JSON.stringify(join(sdk, "server", "mcp.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
+import { McpServer } from ${JSON.stringify(importPath(sdk, "server", "mcp.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
 const server = new McpServer({ name: "pid", version: "1.0.0" });
 server.registerTool("pid", { description: "pid do servidor" }, async () => ({ content: [{ type: "text", text: String(process.pid) }] }));
 await server.connect(new StdioServerTransport());
@@ -579,7 +572,7 @@ await server.connect(new StdioServerTransport());
     const script = serverScript(dir);
     const runtime = new WorkspaceRuntime(dir);
     try {
-      const servers = { local: { command: process.execPath, args: ["run", script] } };
+      const servers = { local: { command: process.execPath, args: [...TS, script] } };
       const first = await runtime.ensureMcp(servers);
       expect(first.connected).toBe(true);
       const tool = runtime.mcp.allTools().find((t) => t.originalName === "pid")!;
@@ -599,7 +592,7 @@ await server.connect(new StdioServerTransport());
     const config: AppConfig = {
       ...CONFIG,
       baseURL: "http://127.0.0.1:9/v1",
-      mcpServers: { local: { command: process.execPath, args: ["run", script] } },
+      mcpServers: { local: { command: process.execPath, args: [...TS, script] } },
     };
     const pids: string[] = [];
     const fakeStream = async function* (opts: ChatOptions): AsyncGenerator<StreamEvent> {

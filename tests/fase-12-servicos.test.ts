@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { TS, importPath, runSync } from "./helpers/node.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -245,14 +246,14 @@ describe("Fase 12 — serviço MCP e sessões", () => {
   test("M25: fechar uma sessão não apaga os hooks MCP de outra sessão do runtime compartilhado", async () => {
     const cwd = tempDir("sf-fase12-m25-");
     const mockDir = tempDir("sf-fase12-mock-");
-    const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
-    const mockServer = join(mockDir, "mock-elicit.ts");
+    const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+    const mockServer = join(mockDir, "mock-elicit.mts");
     writeFileSync(
       mockServer,
       `
-import { Server } from ${JSON.stringify(join(sdk, "server", "index.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
-import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(join(sdk, "types.js"))};
+import { Server } from ${JSON.stringify(importPath(sdk, "server", "index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
+import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(importPath(sdk, "types.js"))};
 
 const server = new Server(
   { name: "mock-fase12", version: "1.0.0" },
@@ -279,7 +280,7 @@ await server.connect(new StdioServerTransport());
       apiKey: "k",
       model: "teste",
       reasoning: "none",
-      mcpServers: { mock: { command: process.execPath, args: ["run", mockServer], timeoutMs: 30_000 } },
+      mcpServers: { mock: { command: process.execPath, args: [...TS, mockServer], timeoutMs: 30_000 } },
     };
     const runtime = new WorkspaceRuntime(cwd);
     const toolResults: string[] = [];
@@ -424,9 +425,9 @@ describe("Fase 12 — serviços (B08, B09, B10 e B28)", () => {
     expect(tasks.get("gatilho")).toBeDefined();
   });
 
-  const gitAvailable = Bun.spawnSync(["git", "--version"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+  const gitAvailable = runSync(["git", "--version"]).exitCode === 0;
   function runGit(args: string[], cwd: string): void {
-    const res = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    const res = runSync(["git", ...args], { cwd });
     if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} falhou: ${res.stderr.toString()}`);
   }
 

@@ -74,7 +74,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $repoRoot "dist\siliconflower.exe"
 
 if (-not (Test-Path -LiteralPath $source)) {
-    Write-Error "Binário não encontrado em: $source`nRode 'bun run build' primeiro."
+    Write-Error "Binário não encontrado em: $source`nRode 'npm run build' primeiro."
     exit 1
 }
 

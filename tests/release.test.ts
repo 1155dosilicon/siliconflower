@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { bumpFiles, compareVersions, promoteChangelog, sectionBody, unreleasedBody } from "../scripts/release.js";
 import { checkChanges } from "../scripts/check-changes.js";
 
@@ -47,6 +47,7 @@ describe("release script", () => {
     const out = bumpFiles(
       {
         "package.json": '{ "version": "0.1.0" }',
+        "package-lock.json": '{ "version": "0.1.0", "packages": { "": { "version": "0.1.0" }, "node_modules/x": { "version": "0.1.0" } } }',
         "src/version.ts": 'export const APP_VERSION = "0.1.0";',
         "README.md": "![v](https://img.shields.io/badge/version-0.1.0-blue.svg)",
       },
@@ -54,6 +55,7 @@ describe("release script", () => {
       "0.2.0",
     );
     expect(out["package.json"]).toBe('{ "version": "0.2.0" }');
+    expect(out["package-lock.json"]).toBe('{ "version": "0.2.0", "packages": { "": { "version": "0.2.0" }, "node_modules/x": { "version": "0.1.0" } } }');
     expect(out["src/version.ts"]).toContain('"0.2.0"');
     expect(out["README.md"]).toContain("version-0.2.0-");
     expect(() => bumpFiles({ "README.md": "version-0.0.9-" }, "0.1.0", "0.2.0")).toThrow();

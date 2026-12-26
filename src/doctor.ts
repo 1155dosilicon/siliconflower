@@ -79,7 +79,7 @@ const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 function checkSystem(): DoctorCheck {
-  const runtime = process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.versions.node}`;
+  const runtime = `Node ${process.versions.node}`;
   const check = { id: "system", title: "Sistema", detail: `siliconflower ${APP_VERSION} em ${process.platform}/${process.arch}, ${runtime}` };
   const supported = (isLinux() || isWindows()) && process.arch === "x64";
   if (!supported) {

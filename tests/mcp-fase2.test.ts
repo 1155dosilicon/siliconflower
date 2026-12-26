@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { TS, importPath, serve } from "./helpers/node.js";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -34,18 +35,18 @@ function tempDir(): string {
   return dir;
 }
 
-const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 let mockServerFile = "";
 
 beforeAll(() => {
   const dir = tempDir();
-  mockServerFile = join(dir, "mock-server.ts");
+  mockServerFile = join(dir, "mock-server.mts");
   writeFileSync(
     mockServerFile,
     `
-import { Server } from ${JSON.stringify(join(sdk, "server", "index.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
+import { Server } from ${JSON.stringify(importPath(sdk, "server", "index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
 import {
   CallToolRequestSchema,
   GetPromptRequestSchema,
@@ -53,7 +54,7 @@ import {
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
-} from ${JSON.stringify(join(sdk, "types.js"))};
+} from ${JSON.stringify(importPath(sdk, "types.js"))};
 
 const many = process.env.MANY_TOOLS === "1";
 const png = ${JSON.stringify(PNG)};
@@ -179,7 +180,7 @@ async function waitFor(check: () => boolean, timeoutMs = 4000): Promise<void> {
   }
 }
 
-const normalServer = () => ({ command: process.execPath, args: ["run", mockServerFile], timeoutMs: 30_000 });
+const normalServer = () => ({ command: process.execPath, args: [...TS, mockServerFile], timeoutMs: 30_000 });
 
 describe("MCP fase 2 — helpers", () => {
   test("deferred loading kicks in above 15 tools or 8K schema tokens", () => {
@@ -232,8 +233,7 @@ describe("MCP fase 2 — helpers", () => {
 
     let seenBody = "";
     let seenAuth = "";
-    const server = Bun.serve({
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         seenAuth = req.headers.get("authorization") ?? "";
         seenBody = await req.text();
@@ -319,7 +319,7 @@ describe("MCP fase 2 — .mcp.json por projeto", () => {
     expect(approved.status).toBe("approved");
     expect(asked).toBe(1);
     expect(Object.keys(approved.servers)).toEqual(["anvil"]);
-    expect(await Bun.file(trustedMcpFile(dir)).exists()).toBe(true);
+    expect(existsSync(trustedMcpFile(dir))).toBe(true);
 
     const trustedAgain = await resolveProjectMcpServers(dir, { env, confirm: () => { throw new Error("não deve perguntar"); } });
     expect(trustedAgain.status).toBe("trusted");

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { loadSkills, SKILL_TOOL, skillsDir } from "../src/skills.js";
 
 describe("skills", () => {

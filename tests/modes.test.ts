@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { MODES, buildSubagentPrompt, buildSystemPrompt, modeLabel, nextMode } from "../src/modes.js";
 import { isWin } from "./helpers/processes.js";
 
@@ -19,7 +19,7 @@ describe("modes", () => {
     const prompt = buildSystemPrompt("programação", "Be concise", []);
     expect(prompt).toContain("siliconflower");
     expect(prompt).toContain("MODO PROGRAMAÇÃO");
-    expect(prompt).toContain("Bun/Node");
+    expect(prompt).toContain(", Node)");
     expect(prompt).toContain("Be concise");
     expect(prompt).toContain(process.cwd().replace(/\\/g, "/"));
   });

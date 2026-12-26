@@ -1,26 +1,26 @@
 # Siliconflower — guia para agentes
 
-Agente de IA em linha de comando (CLI) para **Linux e Windows x86_64** (sem macOS, ARM nem GUI): motor em TypeScript + Bun e tela em Rust. O único provedor é a Alibaba Cloud, pelo Chat Completions.
+Agente de IA em linha de comando (CLI) para **Linux e Windows x86_64** (sem macOS, ARM nem GUI): motor em TypeScript + Node.js e tela em Rust. O único provedor é a Alibaba Cloud, pelo Chat Completions.
 O CI (`.github/workflows/ci.yml`) roda typecheck, testes (TypeScript e Rust) e build em Linux e em Windows.
 Textos para o usuário, prompts e docs ficam em pt-BR. Logs e campos de protocolo ficam em ASCII.
 
 ## Comandos
 
 ```bash
-bun install
-bun run typecheck   # precisa passar limpo
-bun test            # roda o shell real da plataforma; usa SILICONFLOWER_DATA_DIR temporário (tests/setup.ts)
-bun test --timeout 30000  # no Windows: abrir o PowerShell leva um segundo ou mais, e o limite padrão é 5 s
-bun run release X.Y.Z  # prepara uma versão (veja CONTRIBUTING.md)
-bun run build       # gera dist/siliconflower (binário standalone do sistema em que roda, `.exe` no Windows, com a tela em Rust dentro; precisa do cargo)
-SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts  # o arquivo pronto: abre, instala e atualiza
+npm ci
+npm run typecheck   # precisa passar limpo
+npm test            # Vitest: roda o shell real da plataforma; usa SILICONFLOWER_DATA_DIR temporário (tests/setup.ts)
+npm test -- tests/run.test.ts  # um arquivo só
+npm run release X.Y.Z  # prepara uma versão (veja CONTRIBUTING.md)
+npm run build       # gera dist/siliconflower (binário standalone do sistema em que roda, `.exe` no Windows, com o Node e a tela em Rust dentro; precisa do cargo)
+SILICONFLOWER_TEST_BINARY=dist/siliconflower npm test -- tests/binary.test.ts  # o arquivo pronto: abre, instala e atualiza
 npm run install:bin # copia dist/siliconflower para ~/.local/bin/siliconflower (Windows: scripts/install.ps1)
-bun start           # roda sem compilar, com a tela anterior (--tela-antiga)
+npm start           # roda sem compilar, com a tela anterior (--tela-antiga)
 ```
 
-Antes de dar uma tarefa por concluída: `bun run typecheck`, `bun test` e `bun run build`.
+Antes de dar uma tarefa por concluída: `npm run typecheck`, `npm test` e `npm run build`.
 
-**Git**: a `main` aceita commit e push direto quando o usuário pedir (sempre com `bun run typecheck`, `bun test` e `bun run build` verdes antes de subir). Quando o usuário pedir PR (ou em fases maiores), use branch (`fix/`, `feat/`, `docs/`, `ci/`) e PR:
+**Git**: a `main` aceita commit e push direto quando o usuário pedir (sempre com `npm run typecheck`, `npm test` e `npm run build` verdes antes de subir). Quando o usuário pedir PR (ou em fases maiores), use branch (`fix/`, `feat/`, `docs/`, `ci/`) e PR:
 
 ```bash
 git switch -c <tipo>/<assunto>    # fix/, feat/, docs/, ci/
@@ -34,7 +34,7 @@ Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito ass
 ## Mapa do código
 
 - `src/index.tsx`: CLI (commander). Sem subcomando abre a tela; inclui `run`, `mcp`, `config`, `show`, `init`, `ensure`, `skills`, `sync`, `logs`, `doctor`, `upgrade` (`update.ts`) e `bridge` (interno). `config.ts`/`wizard.ts`: configuração.
-- `tela/`: a interface em Rust (Ratatui), padrão no binário. Vai dentro dele (`build.ts`): `siliconflower` a grava em `~/.siliconflower/bin/` e troca o próprio processo por ela (`src/screen.ts`), e ela abre o mesmo binário de novo como motor (`SILICONFLOWER_ENGINE`, `siliconflower bridge`); testes com `cd tela && cargo test` (usa `tmux`) e `bun test tests/tela.test.ts` (tela, motor e provedor falso; pulado se a tela não foi compilada). Só `tela/src/pintor.rs` gera os bytes do quadro, e ele nunca apaga a tela antes de desenhar, porque isso pisca. Teste da tela nunca abre o motor de verdade: ele usaria a configuração e as conversas de quem roda.
+- `tela/`: a interface em Rust (Ratatui), padrão no binário. Vai dentro dele (`build.ts`): `siliconflower` a grava em `~/.siliconflower/bin/` e troca o próprio processo por ela (`src/screen.ts`), e ela abre o mesmo binário de novo como motor (`SILICONFLOWER_ENGINE`, `siliconflower bridge`); testes com `cd tela && cargo test` (usa `tmux`) e `npm test -- tests/tela.test.ts` (tela, motor e provedor falso; pulado se a tela não foi compilada). Só `tela/src/pintor.rs` gera os bytes do quadro, e ele nunca apaga a tela antes de desenhar, porque isso pisca. Teste da tela nunca abre o motor de verdade: ele usaria a configuração e as conversas de quem roda.
 - `tela/src/unix/` e `tela/src/windows/`: o que depende do sistema, com as mesmas funções nos dois. `cfg(windows)` fora daí só para um texto ou uma tecla.
 - `src/bridge.ts`: o lado do motor dessa ligação: comandos no stdin e eventos no stdout, uma mensagem JSON por linha (o outro lado é `tela/src/motor.rs`; mudou um, mude o outro). Cada pergunta tem um número, e resposta com outro número é recusada: sem isso, uma tecla atrasada liberaria o pedido seguinte. Stdin fechado quer dizer que a tela acabou: salva e sai.
 - `src/session.ts`: `AgentSession`, a conversa sem interface: histórico da API, despacho de ferramentas, cancelamento, `ask_question`, steering (`steer`), wakeup de background (`onWakeup`) e `/compact`. Cada sessão tem um `SessionContext` (`session-context.ts`: `cwd`, todos, tarefas em background e sessões de subagente próprios).
@@ -52,7 +52,7 @@ Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito ass
 
 - **Shell só via `src/shell.ts`** (`runShell`/`startShell`). Matar só o processo pai deixa filhos órfãos: `startShell` roda em grupo de processos próprio (`detached: true`) e `killProcessTree` envia `SIGTERM` e depois `SIGKILL` para `-pid`. No Windows não há grupo nem sinais: processo novo passa por `spawnTree`, que o põe num Job Object.
 - **Dois sistemas**: caminho se compara por `fs-util.ts` (no Windows, `\\` e `/` são iguais e maiúsculas não contam), e o que vai para o modelo ou para o usuário usa `/`. Comando em teste precisa de versão PowerShell (`isWin` em `tests/helpers/processes.ts`): `&&`, `printf` e `$VAR` não existem lá. Programa chamado pelo nome passa por `spawnTree` ou `programPath`: o Windows procura primeiro na pasta atual, e um `git.cmd` do repositório aberto rodaria no lugar do Git.
-- **Saída antes de `process.exit`**: espere o callback da própria escrita. No Bun, o de um `write("")` vem antes de o resto sair, e o texto é cortado em 64 KB.
+- **Saída antes de `process.exit`**: espere o callback da própria escrita. Sem isso, num pipe, o texto pode sair cortado.
 - **Nada de `process.stdout`/`stderr.write` na sessão, nas ferramentas e no cliente MCP**: no servidor `siliconflower mcp`, o stdout é o protocolo JSON-RPC, e lixo nele quebra o cliente. Use `log()` de `logger.ts`, que nunca lança exceção.
 - **Ferramenta nova**:
   - schema e `run` em `tools.ts`;
@@ -66,7 +66,7 @@ Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito ass
 - **Argumentos do modelo não são confiáveis**: caminhos passam por `isPathBlockedSafe`, números por clamp.
 - **CLI**: a lógica da conversa fica em `session.ts`, não em `src/cli/`.
 - **Abortar stream**: o SDK da OpenAI encerra a iteração em silêncio ao abortar. Confira `signal.aborted` depois do stream (`llm.ts`), senão o turno cancelado parece concluído e as ferramentas recebidas executam.
-- **Versão**: nunca edite à mão; `bun run release <versão>` muda `package.json`, `src/version.ts`, o badge do README e o `CHANGELOG.md` juntos (`tests/version.test.ts` e `tests/docs-sync.test.ts` verificam).
+- **Versão**: nunca edite à mão; `npm run release <versão>` muda `package.json`, `package-lock.json`, `src/version.ts`, o badge do README e o `CHANGELOG.md` juntos (`tests/version.test.ts` e `tests/docs-sync.test.ts` verificam).
 
 ## Ao mudar comportamento
 

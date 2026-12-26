@@ -34,7 +34,7 @@ import { untilAborted } from "./abort.js";
 import { StdioTransport } from "./mcp-stdio.js";
 import { fetchWithStreamEnd } from "./mcp-http.js";
 import { withoutSecrets } from "./shell.js";
-import { isWindows } from "./platform.js";
+import { installedProgram, isWindows } from "./platform.js";
 import { MAX_MEDIA_BYTES } from "./services/media.js";
 import { completeFromCache } from "./services/completion.js";
 import { estimateTokens } from "./context.js";
@@ -619,18 +619,8 @@ export class McpManager {
       }
     }
 
-    let resolvedCommand = cfg.command;
-    if (typeof Bun !== "undefined" && typeof (Bun as any).which === "function") {
-      const found = (Bun as any).which(resolvedCommand);
-      if (found) {
-        resolvedCommand = found;
-      } else if (resolvedCommand === "npx" && (Bun as any).which("bunx")) {
-        resolvedCommand = (Bun as any).which("bunx")!;
-      }
-    }
-
     return new StdioTransport({
-      command: resolvedCommand,
+      command: installedProgram(cfg.command),
       args: cfg.args ?? [],
       env: cleanEnv,
       cwd: typeof cfg.cwd === "string" && cfg.cwd.trim() ? resolve(this.cwd, cfg.cwd.trim()) : this.cwd,

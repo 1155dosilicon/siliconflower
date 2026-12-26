@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS, importPath } from "./helpers/node.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,14 +111,14 @@ describe("MCP tool results", () => {
 describe("MCP handshake, annotations, progress, structuredContent, stderr and enabled flag", () => {
   test("captures instructions, annotations, progress notifications, structuredContent and stderr", async () => {
     const dir = tempDir();
-    const serverFile = join(dir, "rich-server.ts");
-    const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+    const serverFile = join(dir, "rich-server.mts");
+    const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
     writeFileSync(
       serverFile,
       `
-import { Server } from ${JSON.stringify(join(sdk, "server", "index.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
-import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(join(sdk, "types.js"))};
+import { Server } from ${JSON.stringify(importPath(sdk, "server", "index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
+import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(importPath(sdk, "types.js"))};
 
 console.error("anvil-boot: clangd ready");
 const server = new Server(
@@ -168,7 +169,7 @@ await server.connect(new StdioServerTransport());
     const mcp = new McpManager();
     try {
       const tools = await mcp.connectAll({
-        anvil: { command: process.execPath, args: ["run", serverFile], timeoutMs: 30_000 },
+        anvil: { command: process.execPath, args: [...TS, serverFile], timeoutMs: 30_000 },
         desligado: { command: "nao-deve-rodar", enabled: false },
       });
 

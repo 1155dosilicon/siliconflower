@@ -6,8 +6,6 @@ import { getGlobalDataDir, tempSiblingPath } from "./fs-util.js";
 import { isWindows } from "./platform.js";
 import { screenBinary } from "./screen-binary.js";
 
-/** Missing in the types of this version of Bun. */
-type ExecProcess = NodeJS.Process & { execve(file: string, args: string[], env: Record<string, string>): never };
 
 const PREFIX = "siliconflower-tela-";
 const SUFFIX = isWindows() ? ".exe" : "";
@@ -47,7 +45,7 @@ export function checkScreen(path: string): void {
 
 /** False from the source, in a build without the interface, and in a terminal that cannot draw. */
 export function hasScreen(): boolean {
-  return Boolean(screenBinary) && process.env.TERM !== "dumb";
+  return screenBinary !== undefined && process.env.TERM !== "dumb";
 }
 
 /**
@@ -57,7 +55,7 @@ export function hasScreen(): boolean {
  * and leaves with the same code.
  */
 export async function openScreen(args: string[]): Promise<void> {
-  const path = await extractScreen(await readFile(screenBinary!), join(getGlobalDataDir(), "bin"));
+  const path = await extractScreen(screenBinary!(), join(getGlobalDataDir(), "bin"));
   checkScreen(path);
   const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
   env.SILICONFLOWER_ENGINE = process.execPath;
@@ -67,7 +65,7 @@ export async function openScreen(args: string[]): Promise<void> {
       if (error) throw error;
       process.exit(status ?? 1);
     }
-    (process as ExecProcess).execve(path, ["siliconflower", ...args], env);
+    process.execve!(path, ["siliconflower", ...args], env);
   } catch (e) {
     throw new Error(`não consegui abrir a tela (${path}): ${e instanceof Error ? e.message : String(e)}. A pasta ${dirname(path)} precisa permitir programas.`);
   }

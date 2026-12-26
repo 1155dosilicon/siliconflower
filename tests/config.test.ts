@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { ALIBABA_ENDPOINTS, isValid, normalize } from "../src/config.js";
 import type { AppConfig } from "../src/types.js";
 import { validateBaseURL, validateModel } from "../src/wizard.js";

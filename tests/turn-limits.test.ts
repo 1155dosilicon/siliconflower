@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import {
   ASYNC_REPEAT_CORRECT_AT,
   ASYNC_REPEAT_STOP_AT,

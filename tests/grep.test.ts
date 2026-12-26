@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { searchContent } from "../src/grep.js";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";

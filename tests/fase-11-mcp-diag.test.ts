@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS, importPath } from "./helpers/node.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -180,15 +181,15 @@ describe("B07: reconnect concorrente do MCP", () => {
   test("reconnect concorrente não duplica o processo do servidor MCP", async () => {
     const dir = tempDir();
     const spawnLog = join(dir, "spawns.log");
-    const serverFile = join(dir, "mock-server.ts");
-    const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+    const serverFile = join(dir, "mock-server.mts");
+    const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
     writeFileSync(
       serverFile,
       `
 import { appendFileSync } from "node:fs";
-import { Server } from ${JSON.stringify(join(sdk, "server", "index.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
-import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(join(sdk, "types.js"))};
+import { Server } from ${JSON.stringify(importPath(sdk, "server", "index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
+import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(importPath(sdk, "types.js"))};
 
 appendFileSync(process.env.SPAWN_LOG, "spawn\\n");
 const server = new Server({ name: "mock-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
@@ -212,7 +213,7 @@ await server.connect(new StdioServerTransport());
       await mcp.connectAll({
         mock: {
           command: process.execPath,
-          args: ["run", serverFile],
+          args: [...TS, serverFile],
           env: { SPAWN_LOG: spawnLog },
           timeoutMs: 30_000,
         },

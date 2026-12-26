@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
+import { runSync } from "./helpers/node.js";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -156,9 +157,9 @@ describe("siliconflower run", () => {
   // A real signal: Windows ends the process with a plain exit code.
   test.skipIf(process.platform === "win32")("the npm wrapper does not turn a crash into success", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sf-wrapper-"));
-    await writeFile(join(dir, "bun"), '#!/bin/sh\n[ "$1" = "--version" ] && exit 0\nkill -9 $$\n', { mode: 0o755 });
-    const node = Bun.which("node") ?? process.execPath;
-    const child = Bun.spawnSync([node, join(import.meta.dir, "..", "bin", "siliconflower.js"), "--version"], { env: { ...process.env, PATH: `${dir}:/usr/bin:/bin` } });
+    const crash = join(dir, "crash.cjs");
+    await writeFile(crash, 'if (/index\\.tsx$/.test(process.argv[1] ?? "")) process.kill(process.pid, "SIGKILL");\n');
+    const child = runSync([process.execPath, join(import.meta.dirname, "..", "bin", "siliconflower.js"), "--version"], { env: { ...process.env, NODE_OPTIONS: `--require "${crash}"` } });
     expect(child.exitCode).toBe(1);
   });
 

@@ -1,3 +1,4 @@
+import "openai/shims/web"; // the fetch of Node, not node-fetch: same proxy and limits as the rest
 import OpenAI from "openai";
 import { log } from "./logger.js";
 import { askAfterMinutes, askAfterSteps, askAfterTokens, knownSecrets, redactKnownSecrets } from "./config.js";
@@ -108,6 +109,12 @@ export function isCancellation(err: unknown, signal?: AbortSignal): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
+/** The `fetch` of Node only says "terminated"; what happened is the code of the cause. */
+function dropCode(err: unknown): string | undefined {
+  const code = (err as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
 export function enrichError(err: unknown, config: AppConfig): string {
   const e = err as { message?: string; status?: number; status_code?: number; error?: { message?: string } };
   const status = e?.status ?? e?.status_code;
@@ -116,7 +123,7 @@ export function enrichError(err: unknown, config: AppConfig): string {
   const inner = unreachable
     ? `Sem conexão com o provedor: ${unreachable}`
     : isConnectionDrop(err)
-      ? `A conexão com o provedor caiu antes do fim da resposta (${raw.slice(0, 80).split(/[:.]/)[0]})`
+      ? `A conexão com o provedor caiu antes do fim da resposta (${dropCode(err) ?? raw.slice(0, 80).split(/[:.]/)[0]})`
       : err instanceof SyntaxError
         ? `O provedor enviou uma resposta inválida (${raw})`
         : htmlErrorSummary(raw) ?? raw;

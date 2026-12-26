@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { estimateTokens, estimateMessagesTokens, compressHistory, processToolOutput, formatTokenCount, shrinkToolArguments } from "../src/context.js";
 import type { ChatMessage } from "../src/types.js";
 

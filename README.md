@@ -69,19 +69,19 @@ Move-Item siliconflower-windows-x64.exe "$dir\siliconflower.exe"
 
 Abra outro terminal para o `PATH` novo valer.
 
-Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica ao lado, com `.old` no fim do nome). Quem roda pelo código-fonte atualiza com `git pull && bun install && bun run build && npm run install:bin`.
+Para atualizar um binário já instalado, rode `siliconflower upgrade` (ou `siliconflower upgrade --check` para só ver se há versão nova): ele baixa o asset e o `SHA256SUMS` do mesmo release, confere o SHA-256 e troca o binário de forma atômica (o anterior fica ao lado, com `.old` no fim do nome). Quem roda pelo código-fonte atualiza com `git pull && npm ci && npm run build && npm run install:bin`.
 
 ### A partir do código-fonte
 
-Requer [Bun](https://bun.sh) e, para o `bun run build`, o [Rust](https://rustup.rs), que compila a tela (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
+Requer o [Node.js](https://nodejs.org) 24 ou mais novo e, para o `npm run build`, o [Rust](https://rustup.rs), que compila a tela (`SILICONFLOWER_SEM_TELA=1 npm run build` gera sem ela):
 
 ```bash
 git clone https://github.com/1155dosilicon/siliconflower.git
 cd siliconflower
-bun install
-bun run build            # gera dist/siliconflower (.exe no Windows)
+npm ci
+npm run build            # gera dist/siliconflower (.exe no Windows)
 npm run install:bin      # copia para ~/.local/bin/siliconflower; no Windows, instala com scripts/install.ps1
-bun start                # roda sem compilar, com a tela anterior
+npm start                # roda sem compilar, com a tela anterior
 ```
 
 ---

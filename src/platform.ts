@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { accessSync, constants, lstatSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 
 export function isLinux(): boolean {
@@ -22,7 +22,7 @@ export function getShellLabel(): string {
 
 /** OS label for the agent persona. */
 export function getOsLabel(): string {
-  return isWindows() ? "Windows (PowerShell, Bun/Node)" : "Linux (shell do usuário, Bun/Node)";
+  return isWindows() ? "Windows (PowerShell, Node)" : "Linux (shell do usuário, Node)";
 }
 
 /** Signals that ask this process to end, besides Ctrl+C. Closing the console window is SIGHUP on both. */
@@ -66,6 +66,23 @@ export function resolveProgram(name: string, env: NodeJS.ProcessEnv = process.en
 /** Like `resolveProgram`, for a direct `spawn`: a program that is missing fails as not found. */
 export function programPath(name: string): string {
   return resolveProgram(name) ?? join(systemDir(), name);
+}
+
+/**
+ * The path of a program found in the PATH of this process, or its name as it came. For a program
+ * started with another PATH, which is where it would be looked for. On Windows `spawnTree` does it.
+ */
+export function installedProgram(name: string): string {
+  if (isWindows() || name.includes("/")) return name;
+  const found = executableCandidates(name).find((path) => {
+    try {
+      accessSync(path, constants.X_OK);
+      return !lstatSync(path).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  return found ?? name;
 }
 
 /** The path itself or, on Windows and without an extension that runs, with each one of PATHEXT. */

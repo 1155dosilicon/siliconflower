@@ -1,5 +1,9 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
 import { EventEmitter } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo, Server } from "node:net";
+import { createServer as createTlsServer } from "node:tls";
+import { pinnedDispatcher } from "../src/network.js";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -30,14 +34,13 @@ afterAll(async () => {
 });
 
 function mockFetch(
-  handler: (url: string, init: { headers?: unknown; tls?: { serverName?: string } }) => Response | Promise<Response>
+  handler: (url: string, init: { headers?: unknown }) => Response | Promise<Response>
 ) {
   const original = globalThis.fetch;
-  const calls: { url: string; headers: Record<string, string>; tls?: { serverName?: string } }[] = [];
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit & { tls?: { serverName?: string } }) => {
+  const calls: { url: string; address?: string }[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit & { dispatcher?: { address?: string } }) => {
     const url = String(input);
-    const headers = (init?.headers ?? {}) as Record<string, string>;
-    calls.push({ url, headers, ...(init?.tls ? { tls: init.tls } : {}) });
+    calls.push({ url, address: init?.dispatcher?.address });
     return handler(url, init ?? {});
   }) as unknown as typeof fetch;
   return {
@@ -184,11 +187,35 @@ describe("M17 — SSRF e DNS rebinding", () => {
       expect(res.url).toBe("https://example.com/page");
       expect(lookups).toBe(1);
       expect(calls.length).toBe(1);
-      expect(calls[0]!.url).toBe("https://93.184.216.34/page");
-      expect(calls[0]!.headers.Host).toBe("example.com");
-      expect(calls[0]!.tls?.serverName).toBe("example.com");
+      expect(calls[0]).toEqual({ url: "https://example.com/page", address: "93.184.216.34" });
     } finally {
       restore();
+    }
+  });
+
+  test("a conexão fixada vai para o IP dado, com o Host e o nome do certificado do site", async () => {
+    // `.invalid` não existe no DNS: só chega ao servidor quem usa o endereço fixado.
+    const hosts: (string | undefined)[] = [];
+    const http = createHttpServer((req, res) => {
+      hosts.push(req.headers.host);
+      res.end("ok");
+    });
+    const names: string[] = [];
+    const https = createTlsServer({ SNICallback: (name, done) => { names.push(name); done(new Error("sem certificado")); } }).on("tlsClientError", () => {});
+    const port = async (server: Server) => {
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      return (server.address() as AddressInfo).port;
+    };
+    try {
+      const [plain, secure] = [await port(http), await port(https)];
+      const get = (url: string) => fetch(url, { dispatcher: pinnedDispatcher("127.0.0.1") } as RequestInit);
+      expect(await (await get(`http://site.invalid:${plain}/`)).text()).toBe("ok");
+      expect(hosts).toEqual([`site.invalid:${plain}`]);
+      await expect(get(`https://site.invalid:${secure}/`)).rejects.toThrow();
+      expect(names).toEqual(["site.invalid"]);
+    } finally {
+      http.close();
+      https.close();
     }
   });
 
@@ -226,9 +253,7 @@ describe("M17 — SSRF e DNS rebinding", () => {
       expect(res.isError).toBe(true);
       expect(res.content).toContain("não é permitido");
       expect(privateHop.calls.length).toBe(1);
-      expect(privateHop.calls[0]!.url).toBe("http://93.184.216.34/start");
-      expect(privateHop.calls[0]!.headers.Host).toBe("public.example");
-      expect(privateHop.calls[0]!.tls).toBeUndefined();
+      expect(privateHop.calls[0]).toEqual({ url: "http://public.example/start", address: "93.184.216.34" });
     } finally {
       privateHop.restore();
     }
@@ -244,12 +269,10 @@ describe("M17 — SSRF e DNS rebinding", () => {
       });
       expect(res.isError).toBe(false);
       expect(res.url).toBe("https://final.example/done");
-      expect(publicHops.calls.map((c) => c.url)).toEqual([
-        "https://93.184.216.34/start",
-        "https://93.184.216.34/done",
+      expect(publicHops.calls).toEqual([
+        { url: "https://first.example/start", address: "93.184.216.34" },
+        { url: "https://final.example/done", address: "93.184.216.34" },
       ]);
-      expect(publicHops.calls[1]!.headers.Host).toBe("final.example");
-      expect(publicHops.calls[1]!.tls?.serverName).toBe("final.example");
     } finally {
       publicHops.restore();
     }

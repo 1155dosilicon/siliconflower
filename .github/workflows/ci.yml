@@ -23,13 +23,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
         with:
-          bun-version: latest
+          node-version: 24
+          cache: npm
 
       # Code changes need a CHANGELOG line; also warns when no doc was touched.
       - name: Check CHANGELOG
-        run: bun scripts/check-changes.ts "${{ github.event.pull_request.base.sha || github.event.before }}"
+        run: node scripts/check-changes.ts "${{ github.event.pull_request.base.sha || github.event.before }}"
 
   test:
     name: linux-x64
@@ -38,12 +39,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
         with:
-          bun-version: latest
+          node-version: 24
+          cache: npm
 
       - name: Install
-        run: bun install --frozen-lockfile
+        run: npm ci
 
       # The interface tests type into a real terminal.
       - name: Install tmux
@@ -57,13 +59,13 @@ jobs:
           cargo build --locked
 
       - name: Typecheck
-        run: bun run typecheck
+        run: npm run typecheck
 
       - name: Test
-        run: bun test
+        run: npm test
 
       - name: Build CLI
-        run: bun run build
+        run: npm run build
 
       # The C library of the build machine goes inside the interface: it must not need a newer CPU.
       - name: Interface on an older CPU
@@ -73,7 +75,7 @@ jobs:
 
       # The finished file: opens the interface inside it, installs and upgrades.
       - name: Test the binary
-        run: SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts
+        run: SILICONFLOWER_TEST_BINARY=dist/siliconflower npm test -- tests/binary.test.ts
 
       # To try on a real machine before a release.
       - uses: actions/upload-artifact@v7
@@ -89,12 +91,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
         with:
-          bun-version: latest
+          node-version: 24
+          cache: npm
 
       - name: Install
-        run: bun install --frozen-lockfile
+        run: npm ci
 
       - name: Interface (Rust)
         working-directory: tela
@@ -105,19 +108,18 @@ jobs:
           cargo build --locked
 
       - name: Typecheck
-        run: bun run typecheck
+        run: npm run typecheck
 
       - name: Test
-        # PowerShell takes a second or more to open, and many tests open several.
-        run: bun test --timeout 30000
+        run: npm test
 
       - name: Build CLI
-        run: bun run build
+        run: npm run build
 
       - name: Test the binary
         env:
           SILICONFLOWER_TEST_BINARY: dist/siliconflower.exe
-        run: bun test --timeout 30000 tests/binary.test.ts
+        run: npm test -- tests/binary.test.ts
 
       - uses: actions/upload-artifact@v7
         with:

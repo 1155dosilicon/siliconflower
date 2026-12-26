@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { buildOpenAIMessages, buildOpenAITools, enrichError } from "../src/llm.js";
 import type { AppConfig, ChatMessage, McpTool } from "../src/types.js";
 

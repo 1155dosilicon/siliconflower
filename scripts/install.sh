@@ -14,7 +14,7 @@ INSTALL_DIR="${SILICONFLOWER_INSTALL_DIR:-${HOME}/.local/bin}"
 
 if [[ ! -f "$SOURCE" ]]; then
   echo "Binário não encontrado em: $SOURCE" >&2
-  echo "Rode 'bun run build' primeiro." >&2
+  echo "Rode 'npm run build' primeiro." >&2
   exit 1
 fi
 

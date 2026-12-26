@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "vitest";
+import { TS, runSync, sleep } from "./helpers/node.js";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ import { isWin } from "./helpers/processes.js";
 // Stress package: the real session (or the real CLI), real shell, real files and real Git
 // against a provider on 127.0.0.1. Nothing here reaches the network.
 
-const ENTRY = join(import.meta.dir, "..", "src", "index.tsx");
+const ENTRY = join(import.meta.dirname, "..", "src", "index.tsx");
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -29,7 +30,7 @@ function tempDir(): string {
 }
 
 function git(cwd: string, ...args: string[]): string {
-  const res = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const res = runSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
   if (res.exitCode !== 0) throw new Error(res.stderr.toString());
   return res.stdout.toString();
 }
@@ -61,7 +62,7 @@ async function until(check: () => boolean, label: string, timeoutMs = 10_000): P
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`tempo esgotado esperando: ${label}`);
-    await Bun.sleep(10);
+    await sleep(10);
   }
 }
 
@@ -91,7 +92,7 @@ function expectValidHistory(request: FakeProviderRequest | undefined): void {
     }
     expect(open).toEqual([]);
     for (const toolCall of message.tool_calls ?? []) {
-      expect(JSON.parse(toolCall.function.arguments)).toBeObject();
+      expect(JSON.parse(toolCall.function.arguments)).toBeTypeOf("object");
       open.push(toolCall.id);
     }
   }
@@ -204,7 +205,7 @@ describe("estresse: saída gigante do execute_command", () => {
   const BOUND = MAX_TOOL_OUTPUT_CHARS + 1_000;
   const savedPath = (result: string): string => {
     const path = /\[Saída completa salva em: (.+?)\]/.exec(result)?.[1];
-    expect(path).toBeString();
+    expect(path).toBeTypeOf("string");
     return path!;
   };
 
@@ -415,7 +416,7 @@ describe("estresse: siliconflower run --json com erro de ferramenta", () => {
   async function runJson(cwd: string, fake: FakeProvider, extra: Record<string, unknown> = {}): Promise<{ code: number | null; json: RunResult; stderr: string }> {
     const dataDir = tempDir();
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: fake.baseURL, apiKey: "chave-de-teste", model: "fake", reasoning: "none", mcpServers: {}, ...extra }));
-    const child = spawn(process.execPath, [ENTRY, "run", "--json", "faça"], {
+    const child = spawn(process.execPath, [...TS, ENTRY, "run", "--json", "faça"], {
       cwd,
       env: {
         ...process.env,

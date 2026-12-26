@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
+import { sleep } from "./helpers/node.js";
 import { BackgroundTasks, startBackgroundCommand, listBackgroundTasks, getBackgroundTask, killBackgroundTask, registerBackgroundTask, settleBackgroundTask } from "../src/services/background-tasks.js";
 import { runBuiltin } from "../src/tools.js";
 
@@ -90,7 +91,7 @@ describe("background tasks service", () => {
       // Already finished: answers at once. A task nobody waits for is still announced.
       expect(JSON.parse((await call(tasks, { taskId })).result).status).toBe("completed");
       const other = tasks.startCommand("exit 0");
-      for (let i = 0; i < 1_000 && !announced.length; i++) await Bun.sleep(20);
+      for (let i = 0; i < 1_000 && !announced.length; i++) await sleep(20);
       expect(announced).toEqual([other]);
     });
 
@@ -117,7 +118,7 @@ describe("background tasks service", () => {
       let notify = () => {};
       let unsubscribed = 0;
       const steered = call(tasks, { taskId: "c" }, { onSteering: (listener) => { notify = listener; return () => { unsubscribed++; }; } });
-      await Bun.sleep(50);
+      await sleep(50);
       controller.abort();
       tasks.kill("b");
       notify();

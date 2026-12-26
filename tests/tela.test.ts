@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS, TS_LINE, sleep, start } from "./helpers/node.js";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers
 
 // The Rust interface with the real engine, typed at in a real terminal (tmux, or a Windows
 // pseudoconsole). Only the provider is fake. Skipped without tmux on Linux or without the interface built (`cd tela && cargo build`).
-const ROOT = join(import.meta.dir, "..");
+const ROOT = join(import.meta.dirname, "..");
 const BINARY = ["debug", "release"]
   .map((kind) => join(ROOT, "tela", "target", kind, isWin ? "siliconflower-tela.exe" : "siliconflower-tela"))
   .filter(existsSync)
@@ -29,7 +30,7 @@ afterAll(async () => {
         break;
       } catch (error) {
         if (tries > 60) throw error;
-        await Bun.sleep(200);
+        await sleep(200);
       }
     }
   }
@@ -54,7 +55,7 @@ class Screen {
     writeFileSync(join(this.dataDir, "config.json"), JSON.stringify(base));
     const engine = join(this.dataDir, isWin ? "engine.cmd" : "engine");
     const index = join(ROOT, "src", "index.tsx");
-    writeFileSync(engine, isWin ? `@"${process.execPath}" "${index}" %*\r\n` : `#!/bin/sh\nexec '${process.execPath}' '${index}' "$@"\n`);
+    writeFileSync(engine, isWin ? `@"${process.execPath}" ${TS_LINE} "${index}" %*\r\n` : `#!/bin/sh\nexec '${process.execPath}' ${TS_LINE} '${index}' "$@"\n`);
     chmodSync(engine, 0o755);
     this.env = {
       [isWin ? "USERPROFILE" : "HOME"]: tempDir(),
@@ -85,7 +86,15 @@ class Screen {
       const text = this.text();
       if (typeof what === "string" ? text.includes(what) : what.test(text)) return text;
       if (Date.now() > limit) throw new Error(`não apareceu ${what}:\n${text}`);
-      await Bun.sleep(25);
+      await sleep(25);
+    }
+  }
+  /** The turn ends a little after its last text; until then the commands are refused. */
+  async idle(): Promise<void> {
+    const limit = Date.now() + PATIENCE;
+    while (this.text().includes("s · Esc cancela")) {
+      if (Date.now() > limit) throw new Error(`o turno não acabou:\n${this.text()}`);
+      await sleep(25);
     }
   }
   /** Asks tmux instead of reading "Pane is dead": under load, tmux 3.4 does not always draw it. */
@@ -93,7 +102,7 @@ class Screen {
     const limit = Date.now() + PATIENCE;
     while (this.console ? !this.console.ended : this.tmux("display-message", "-p", "#{pane_dead}").trim() !== "1") {
       if (Date.now() > limit) throw new Error(`não terminou:\n${this.text()}`);
-      await Bun.sleep(25);
+      await sleep(25);
     }
   }
   /** Names as tmux has them. */
@@ -209,7 +218,7 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       for (const text of ["A\nB\nC", "}\nFoo bar", '{\n"a": 1\n}']) {
         s.paste(text);
         await s.sees(text.split("\n").at(-1)!);
-        await Bun.sleep(300);
+        await sleep(300);
         expect([text, s.fake.requests.length]).toEqual([text, 0]);
       }
     }), LIMIT);
@@ -243,7 +252,7 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       for (let i = 0; i < 40 || !s.text().includes("Permitir a execução"); i++) {
         s.type("1");
         await s.typed();
-        await Bun.sleep(20);
+        await sleep(20);
         if (i > 150) throw new Error(`a pergunta não veio:\n${s.text()}`);
       }
       for (let i = 0; i < 40; i++) s.type("1");
@@ -291,8 +300,8 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       else expect(spawnSync("pgrep", ["-fx", "sleep 98764"]).status).toBe(1);
       const env = { ...process.env, ...s.env };
       // Not spawnSync: it would freeze the typing of the tests running beside this one.
-      const run = Bun.spawn([process.execPath, join(ROOT, "src", "index.tsx"), "run", "-q", "--continue", "e então?"], { cwd: s.project, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-      expect(await new Response(run.stdout).text()).toContain("lembrei");
+      const run = start([process.execPath, ...TS, join(ROOT, "src", "index.tsx"), "run", "-q", "--continue", "e então?"], { cwd: s.project, env });
+      expect(await run.text()).toContain("lembrei");
       expect(JSON.stringify(s.fake.requests.at(-1)!.messages)).toContain("abacaxi");
     }), LIMIT);
 
@@ -328,7 +337,7 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
         s.type("/clear");
         // An Enter still unread when the next keys arrive would be taken with them as a paste.
         await s.typed();
-        for (let i = 0; i < 400 && s.text().includes("│ /clear"); i++) await Bun.sleep(25);
+        for (let i = 0; i < 400 && s.text().includes("│ /clear"); i++) await sleep(25);
         await s.sees("ajuda mostra as teclas");
         s.type(command);
         await s.sees(expected);
@@ -357,15 +366,15 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       await s.sees("Raciocínio: setas escolhem");
       s.press("Down");
       s.press("Enter");
-      for (let i = 0; i < 200 && s.text().includes(before); i++) await Bun.sleep(25);
+      for (let i = 0; i < 200 && s.text().includes(before); i++) await sleep(25);
       const after = /Raciocínio: \S+/.exec(s.text())![0];
       expect(after).not.toBe(before);
       s.type("/painel");
       await s.sees("Tarefas em segundo plano");
       s.press("Escape");
-      for (let i = 0; i < 200 && s.text().includes("Esc fecha"); i++) await Bun.sleep(25);
+      for (let i = 0; i < 200 && s.text().includes("Esc fecha"); i++) await sleep(25);
       expect(s.text()).not.toContain("Esc fecha");
-      const engine = isWin ? engineOf(s.dataDir) : spawnSync("pgrep", ["-f", `^${process.execPath} ${join(ROOT, "src", "index.tsx")}`], { encoding: "utf8" }).stdout.trim().split("\n")
+      const engine = isWin ? engineOf(s.dataDir) : spawnSync("pgrep", ["-f", `^${process.execPath} .*${join(ROOT, "src", "index.tsx")}`], { encoding: "utf8" }).stdout.trim().split("\n")
         .find((pid) => readFileSync(`/proc/${pid}/environ`, "utf8").includes(s.dataDir))!;
       process.kill(Number(engine), "SIGKILL");
       await s.sees("O motor parou");
@@ -382,6 +391,7 @@ describe.skipIf(!ready)("tela em Rust com o motor", () => {
       async (s) => {
         s.type("mude a.txt");
         await s.sees("Terminei tudo.");
+        await s.idle();
         s.type("/clear");
         await s.sees("ajuda mostra as teclas");
         s.type("/diff");

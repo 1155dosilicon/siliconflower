@@ -134,10 +134,10 @@ export function buildRunArgs(req: AskRequest): string[] {
   return args;
 }
 
-/** How to start this same program again: the compiled binary, or Bun with the script. */
-export function selfCommand(execPath = process.execPath, script = process.argv[1]): string[] {
-  // In a compiled binary the script lives in Bun's virtual file system (/$bunfs/, B:\~BUN\).
-  if (script && /\.(ts|tsx|js|mjs)$/.test(script) && existsSync(script)) return [execPath, script];
+/** How to start this same program again: the binary, or Node with its options (the TypeScript loader) and the script. */
+export function selfCommand(execPath = process.execPath, script = process.argv[1], execArgv = process.execArgv): string[] {
+  // In the binary, what comes in place of the script is the binary itself.
+  if (script && /\.(ts|tsx|js|mjs)$/.test(script) && existsSync(script)) return [execPath, ...execArgv, script];
   return [execPath];
 }
 

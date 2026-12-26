@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS } from "./helpers/node.js";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -14,7 +15,7 @@ import { log, logFile } from "../src/logger.js";
 import { formatRunErrorJson, type RunResult } from "../src/run.js";
 import { runUpgrade } from "../src/update.js";
 
-const ROOT = join(import.meta.dir, "..");
+const ROOT = join(import.meta.dirname, "..");
 const ENTRY = join(ROOT, "src", "index.tsx");
 
 const dirs: string[] = [];
@@ -61,7 +62,7 @@ function cleanEnv(dataDir: string): Record<string, string> {
 
 function runCli(args: string[], cwd: string, env: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [ENTRY, ...args], {
+    const child = spawn(process.execPath, [...TS, ENTRY, ...args], {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -138,7 +139,7 @@ describe("Fase 12 — B18 mcp --model", () => {
     const env = cleanEnv(dataDir);
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [ENTRY, "mcp", "--model", "modelo-cli"],
+      args: [...TS, ENTRY, "mcp", "--model", "modelo-cli"],
       cwd: project,
       env,
       stderr: "pipe",

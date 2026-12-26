@@ -1,6 +1,7 @@
 import { log } from "../logger.js";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { pinnedDispatcher } from "../network.js";
 
 export type DnsResolver = (hostname: string, options: { all: true }) => Promise<{ address: string }[]>;
 
@@ -294,8 +295,8 @@ async function fetchPublicWithRedirects(
 
 /**
  * Fetches a URL that has already been validated. IP literals need no pinning; a hostname is
- * connected through the validated addresses (URL rewritten to the IP, original Host header and
- * TLS server name kept) so the DNS answer cannot change between validation and connection.
+ * connected through the validated addresses (`pinnedDispatcher`: Host header and TLS server name
+ * kept) so the DNS answer cannot change between validation and connection.
  */
 async function fetchPinnedRequest(
   url: URL,
@@ -304,11 +305,7 @@ async function fetchPinnedRequest(
   headers: Record<string, string>
 ): Promise<Response> {
   const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  // Bun's fetch verifies the certificate against `tls.serverName` when the URL is an IP, which
-  // makes IP pinning work with HTTPS. Other runtimes (Node+tsx fallback) ignore that option and
-  // would fail the certificate check on the IP, so they keep fetching the validated URL.
-  const canPinTls = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
-  if (isIP(hostname) || !canPinTls) {
+  if (isIP(hostname)) {
     return fetch(url, { signal, headers, redirect: "manual" });
   }
 
@@ -318,16 +315,8 @@ async function fetchPinnedRequest(
   let lastError: unknown;
   for (const address of ordered) {
     if (signal.aborted) throw new DOMException("Abortado", "AbortError");
-    const pinned = new URL(url.href);
-    pinned.hostname = isIP(address) === 6 ? `[${address}]` : address;
     try {
-      return await fetch(pinned, {
-        signal,
-        headers: { ...headers, Host: url.host },
-        redirect: "manual",
-        // Bun's fetch checks the certificate against `tls.serverName` when the URL is an IP.
-        ...(url.protocol === "https:" ? { tls: { serverName: hostname } } : {}),
-      });
+      return await fetch(url, { signal, headers, redirect: "manual", dispatcher: pinnedDispatcher(address) } as RequestInit);
     } catch (err) {
       if (signal.aborted || (err as { name?: string })?.name === "AbortError") throw err;
       lastError = err;

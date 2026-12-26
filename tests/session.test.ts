@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { AgentSession } from "../src/session.js";
 import type { ChatOptions } from "../src/llm.js";
 import type { AppConfig, ChatMessage, StreamEvent } from "../src/types.js";

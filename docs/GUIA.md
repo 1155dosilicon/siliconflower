@@ -54,21 +54,21 @@ siliconflower upgrade           # pergunta e troca o binário
 siliconflower upgrade --yes     # sem perguntar (scripts)
 ```
 
-O `upgrade` consulta a última release no GitHub, baixa o binário do seu sistema (`siliconflower-linux-x64` ou `siliconflower-windows-x64.exe`) e `SHA256SUMS` do mesmo release, confere o SHA-256 (checksum ausente ou divergente aborta sem tocar no binário) e troca o executável atomicamente: grava um temporário no mesmo diretório com permissão `755`, guarda o anterior com `.old` no fim do nome e faz `rename`. Sem terminal e sem `--yes`, só imprime o que faria. Se o diretório não for gravável, ele diz para usar `sudo` ou trocar à mão. Rodando pelo código-fonte (`bun start`), ele recusa: atualize com `git pull && bun install && bun run build && npm run install:bin`.
+O `upgrade` consulta a última release no GitHub, baixa o binário do seu sistema (`siliconflower-linux-x64` ou `siliconflower-windows-x64.exe`) e `SHA256SUMS` do mesmo release, confere o SHA-256 (checksum ausente ou divergente aborta sem tocar no binário) e troca o executável atomicamente: grava um temporário no mesmo diretório com permissão `755`, guarda o anterior com `.old` no fim do nome e faz `rename`. Sem terminal e sem `--yes`, só imprime o que faria. Se o diretório não for gravável, ele diz para usar `sudo` ou trocar à mão. Rodando pelo código-fonte (`npm start`), ele recusa: atualize com `git pull && npm ci && npm run build && npm run install:bin`.
 
 Ao abrir, a tela consulta o cache de 24 h (`~/.siliconflower/update-check.json`) sem bloquear e mostra uma linha discreta quando há versão maior (`nova versão X.Y.Z — siliconflower upgrade`); `SILICONFLOWER_NO_UPDATE_CHECK=1` desliga isso (e nunca checa em `run`, `mcp` ou `doctor --offline`).
 
 ### A partir do código-fonte
 
-Requer [Bun](https://bun.sh) e, para o `bun run build`, o [Rust](https://rustup.rs), que compila a tela (`SILICONFLOWER_SEM_TELA=1 bun run build` gera sem ela):
+Requer o [Node.js](https://nodejs.org) 24 ou mais novo e, para o `npm run build`, o [Rust](https://rustup.rs), que compila a tela (`SILICONFLOWER_SEM_TELA=1 npm run build` gera sem ela):
 
 ```bash
 git clone https://github.com/1155dosilicon/siliconflower.git
 cd siliconflower
-bun install
-bun run build            # gera dist/siliconflower (.exe no Windows)
+npm ci
+npm run build            # gera dist/siliconflower (.exe no Windows)
 npm run install:bin      # copia para ~/.local/bin/siliconflower
-bun start                # roda sem compilar, com a tela anterior
+npm start                # roda sem compilar, com a tela anterior
 ```
 
 No Windows, o `npm run install:bin` usa o `scripts/install.ps1`: instala em `%LOCALAPPDATA%\Programs\siliconflower`, põe a pasta no `PATH` do usuário e registra em Aplicativos instalados, por onde também se desinstala.
@@ -91,7 +91,7 @@ Rode `siliconflower` dentro da pasta do projeto. Na primeira vez, o assistente d
 
 No Linux, copiar e colar usam o `xclip` (`sudo apt install xclip`). Sem ele, a tela avisa, e `Shift` com o mouse ainda copia pelo terminal. No Windows não é preciso nada; no Windows Terminal o `Ctrl+V` é do próprio terminal e só cola texto: para uma imagem, use `Alt+V` ou o botão direito dentro da caixa.
 
-O programa vem dentro do binário e é gravado em `~/.siliconflower/bin/` na primeira vez. A tela anterior continua em `siliconflower --tela-antiga` por mais uma versão, abre sozinha se a nova não puder rodar e é a do código-fonte (`bun start`).
+O programa vem dentro do binário e é gravado em `~/.siliconflower/bin/` na primeira vez (no Windows, a biblioteca que encerra os processos de um comando vai para `~/.siliconflower/lib/`). A tela anterior continua em `siliconflower --tela-antiga` por mais uma versão, abre sozinha se a nova não puder rodar e é a do código-fonte (`npm start`).
 
 ## Comandos e atalhos
 
@@ -165,7 +165,7 @@ Exemplo completo do `config.json`:
     }
   },
   "hooks": {
-    "onEdit": "bun x tsc --noEmit",
+    "onEdit": "npx tsc --noEmit",
     "onPromptSubmit": "scripts/checa-prompt.sh",
     "onTurnEnd": "true",
     "postTool": "git status --short"

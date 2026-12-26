@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { listWorktrees } from "../src/services/worktree.js";
 
 describe("worktree service", () => {

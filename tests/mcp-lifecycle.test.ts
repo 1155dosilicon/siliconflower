@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "vitest";
+import { TS, TS_LINE, serve, sleep } from "./helpers/node.js";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import type { McpServerConfig } from "../src/types.js";
 import { fakeMcp, type FakeMcpServer } from "./helpers/fake-mcp.js";
 import { startFakeProvider, type FakeProvider } from "./helpers/fake-provider.js";
 
-const ENTRY = join(import.meta.dir, "..", "src", "index.tsx");
+const ENTRY = join(import.meta.dirname, "..", "src", "index.tsx");
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -34,7 +35,7 @@ async function until(check: () => boolean, ms = 8_000): Promise<void> {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error("a condição não aconteceu a tempo");
-    await Bun.sleep(20);
+    await sleep(20);
   }
 }
 
@@ -123,7 +124,7 @@ describe("ciclo de vida dos servidores MCP", () => {
     server.control({ slowMs: { "tools/list": 400 } });
     const first = mcp.callTool("t0", {});
     await until(() => server.spawned().length === 2);
-    await Bun.sleep(150);
+    await sleep(150);
     expect(mcp.activateTool("t1").originalName).toBe("t1");
     expect((await mcp.callTool("t1", {})).isError).toBe(false);
     await first;
@@ -160,8 +161,7 @@ describe("ciclo de vida dos servidores MCP", () => {
 
   /** An HTTP server with one tool. `refuse` answers in its place when it returns something. */
   async function httpServer(refuse: (req: Request, method: string, id: number | undefined) => Response | undefined, config: Partial<McpServerConfig> = {}) {
-    const http = Bun.serve({
-      port: 0,
+    const http = await serve({
       async fetch(req) {
         if (req.method !== "POST") return new Response(null, { status: 405 });
         if (new URL(req.url).pathname !== "/mcp") return refuse(req, "", undefined) ?? new Response(null, { status: 404 });
@@ -206,7 +206,7 @@ describe("ciclo de vida dos servidores MCP", () => {
         const stream = new ReadableStream({
           async start(controller) {
             controller.enqueue(new TextEncoder().encode(": ping\n\n"));
-            await Bun.sleep(100);
+            await sleep(100);
             if (end === "fecha") controller.close();
             else controller.error(new Error("caiu"));
           },
@@ -228,7 +228,7 @@ describe("ciclo de vida dos servidores MCP", () => {
       const stream = new ReadableStream({
         async start(controller) {
           controller.enqueue(bytes.slice(0, cut));
-          await Bun.sleep(30);
+          await sleep(30);
           controller.enqueue(bytes.slice(cut));
           controller.close();
         },
@@ -279,8 +279,8 @@ describe("stdout e encerramento da CLI", () => {
     // The slow reader is another program, joined by the pipe of the system shell (sh or cmd.exe).
     const reader = `"${process.execPath}" -e "setTimeout(() => process.stdin.pipe(process.stdout), 2500)"`;
     const child: ChildProcess = opts.slowReader
-      ? spawn(`"${process.execPath}" "${ENTRY}" ${args} | ${reader}`, { ...options, shell: true })
-      : spawn(process.execPath, [ENTRY, ...args.split(" ")], options);
+      ? spawn(`"${process.execPath}" ${TS_LINE} "${ENTRY}" ${args} | ${reader}`, { ...options, shell: true })
+      : spawn(process.execPath, [...TS, ENTRY, ...args.split(" ")], options);
     cleanups.push(() => child.kill("SIGKILL"));
     const output = { stdout: "", stderr: "" };
     child.stdout!.on("data", (chunk) => { output.stdout += chunk; });

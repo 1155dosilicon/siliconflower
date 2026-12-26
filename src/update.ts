@@ -241,10 +241,10 @@ export async function passiveUpdateNotice(opts: UpdateCheckOptions & { now?: num
   }
 }
 
-/** True when the executable is Bun/Node itself (`bun start`, `bun run src/index.tsx`). */
+/** True when the executable is Node itself (`npm start`). */
 export function runningFromSource(execPath: string = process.execPath): boolean {
   const base = basename(execPath).toLowerCase();
-  return base === "bun" || base === "bun.exe" || base === "bun-debug" || base === "node" || base === "node.exe";
+  return base === "node" || base === "node.exe";
 }
 
 /**
@@ -358,7 +358,7 @@ export async function runUpgrade(opts: UpgradeOptions = {}): Promise<UpgradeResu
   if (runningFromSource(execPath)) {
     return fail(
       `O siliconflower está rodando a partir do código-fonte (${execPath}); o upgrade só troca o binário standalone. ` +
-        "Atualize o código com `git pull && bun install && bun run build && npm run install:bin`."
+        "Atualize o código com `git pull && npm ci && npm run build && npm run install:bin`."
     );
   }
 

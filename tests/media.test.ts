@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "vitest";
+import { serve } from "./helpers/node.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildOpenAIMessages, streamChat } from "../src/llm.js";
@@ -122,8 +123,7 @@ describe("media in requests", () => {
 describe("media in the tool loop", () => {
   test("goes in a user message after the tool results, which stay text", async () => {
     const requests: any[] = [];
-    const server = Bun.serve({
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         requests.push(await req.json());
         return sse(requests.length === 1 ? toolCall("read_media", { path: file("tela.png") }) : answer("vi"));
@@ -153,8 +153,7 @@ describe("media in the tool loop", () => {
 
   test("a refused file does not block the conversation", async () => {
     const requests: any[] = [];
-    const server = Bun.serve({
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         const body = await req.json();
         requests.push(body);
@@ -193,7 +192,7 @@ describe("media in the tool loop", () => {
   });
 
   test("an error unrelated to media still reaches the user", async () => {
-    const server = Bun.serve({ port: 0, fetch: () => Response.json({ error: { message: "modelo invalido" } }, { status: 400 }) });
+    const server = await serve({ fetch: () => Response.json({ error: { message: "modelo invalido" } }, { status: 400 }) });
     try {
       const events = await collect(streamChat({
         config: { ...OTHER, baseURL: `http://127.0.0.1:${server.port}/v1` },
@@ -214,8 +213,7 @@ describe("media through the session", () => {
   for (const mode of ["programação", "plano"] as const) {
     test(`read_media reaches the model in the ${mode} mode`, async () => {
       const requests: any[] = [];
-      const server = Bun.serve({
-        port: 0,
+      const server = await serve({
         async fetch(req) {
           requests.push(await req.json());
           return sse(requests.length === 1 ? toolCall("read_media", { path: file("sessao.png") }) : answer("vi"));
@@ -258,7 +256,7 @@ describe("media in saved conversations", () => {
 
     await session.send("olhe");
     const id = session.getState().conversationId!;
-    expect(await Bun.file(join(dir, "conversas", `${id}.jsonl`)).text()).not.toContain("QkFTRTY0");
+    expect(readFileSync(join(dir, "conversas", `${id}.jsonl`), "utf8")).not.toContain("QkFTRTY0");
     expect((await store.load(id)).history.find((m) => m.media)?.media?.[0]?.path).toBe("C:\\x\\a.png");
 
     await session.send("e agora?");

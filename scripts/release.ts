@@ -1,6 +1,6 @@
 // Prepares a release in one step, so no file is forgotten:
-//   bun run release 0.11.0
-// Bumps package.json, src/version.ts and the README badge, and turns
+//   npm run release 0.11.0
+// Bumps package.json, package-lock.json, src/version.ts and the README badge, and turns
 // CHANGELOG's [Unreleased] into the new version's section. It does not commit nor tag: it
 // prints what changed since the last tag, for the docs review, and the commands to run.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -34,7 +34,9 @@ export function bumpFiles(files: Record<string, string>, from: string, to: strin
   const out: Record<string, string> = {};
   for (const [path, text] of Object.entries(files)) {
     let next = text;
-    if (path.endsWith("package.json")) next = text.replace(`"version": "${from}"`, `"version": "${to}"`);
+    // The first two of the lock file are of this project; the others, of what it uses.
+    if (path.endsWith("package-lock.json")) next = text.replace(`"version": "${from}"`, `"version": "${to}"`).replace(`"version": "${from}"`, `"version": "${to}"`);
+    else if (path.endsWith("package.json")) next = text.replace(`"version": "${from}"`, `"version": "${to}"`);
     else if (path.endsWith("version.ts")) next = text.replace(`"${from}"`, `"${to}"`);
     else if (path.endsWith("README.md")) next = text.replace(`badge/version-${from}-`, `badge/version-${to}-`);
     if (next === text) throw new Error(`versao ${from} nao encontrada em ${path}`);
@@ -49,7 +51,7 @@ function git(args: string[]): string {
 }
 
 function main(): void {
-  const root = join(import.meta.dir, "..");
+  const root = join(import.meta.dirname, "..");
   const to = process.argv[2] ?? "";
   const from = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string }).version;
   const fail = (message: string): never => {
@@ -57,7 +59,7 @@ function main(): void {
     process.exit(1);
   };
 
-  if (!SEMVER.test(to)) fail("Uso: bun run release <versao>, por exemplo 0.11.0");
+  if (!SEMVER.test(to)) fail("Uso: npm run release <versao>, por exemplo 0.11.0");
   if (compareVersions(to, from) <= 0) fail(`A versao nova (${to}) precisa ser maior que a atual (${from}).`);
   if (git(["status", "--porcelain"])) fail("Ha mudancas sem commit. Faca o commit antes de preparar a release.");
 
@@ -65,7 +67,7 @@ function main(): void {
   const changelog = readFileSync(changelogPath, "utf8");
   if (!unreleasedBody(changelog)) fail("A secao [Unreleased] do CHANGELOG.md esta vazia: nada para lancar.");
 
-  const paths = ["package.json", "src/version.ts", "README.md"];
+  const paths = ["package.json", "package-lock.json", "src/version.ts", "README.md"];
   const files = Object.fromEntries(paths.map((p) => [p, readFileSync(join(root, p), "utf8")]));
   const bumped = bumpFiles(files, from, to);
   for (const [p, text] of Object.entries(bumped)) writeFileSync(join(root, p), text);
@@ -83,7 +85,7 @@ function main(): void {
 Antes do commit, confira se README, docs/ARCHITECTURE.md, docs/PLATAFORMAS.md e SECURITY.md
 descrevem o que mudou no codigo acima. Depois:
 
-  bun run typecheck && bun test
+  npm run typecheck && npm test
   git commit -am "release ${to}"
   git tag v${to} && git push origin main v${to}`);
 }

@@ -1,4 +1,4 @@
-import { describe, expect, test, afterEach, beforeEach } from "bun:test";
+import { describe, expect, test, afterEach, beforeEach } from "vitest";
 import { saveMemory, recallMemories, forgetMemory, buildMemorySystemPrompt } from "../src/services/memory.js";
 import { rm, access, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";

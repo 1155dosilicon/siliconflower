@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { runSync } from "./helpers/node.js";
 import {
   chmodSync,
   existsSync,
@@ -29,7 +30,7 @@ afterAll(() => {
 });
 
 function git(cwd: string, ...args: string[]): string {
-  const res = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const res = runSync(["git", ...args], { cwd });
   if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} falhou: ${res.stderr.toString()}`);
   return res.stdout.toString().trim();
 }

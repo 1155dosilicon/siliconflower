@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS, sleep } from "./helpers/node.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +19,7 @@ afterAll(() => rm(work, { recursive: true, force: true }));
  * Stands in for `siliconflower run --json`: what it does depends on the message it reads from
  * stdin. It echoes its arguments and folder so the tests can check what the server passed.
  */
-const fakeRun = join(work, "fake-run.ts");
+const fakeRun = join(work, "fake-run.mts");
 await writeFile(
   fakeRun,
   `import { spawn } from "node:child_process";
@@ -48,7 +49,7 @@ if (message === "falha") {
 );
 
 async function connect(options: Parameters<typeof createMcpServer>[0] = {}) {
-  const server = createMcpServer({ cwd: work, command: [process.execPath, fakeRun], ...options });
+  const server = createMcpServer({ cwd: work, command: [process.execPath, ...TS, fakeRun], ...options });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
   const client = new Client({ name: "teste", version: "1" });
@@ -213,9 +214,9 @@ describe("siliconflower mcp", () => {
     expect(formatAsk({ result: null, cancelled: true })).toMatchObject({ isError: true });
   });
 
-  test("restarts itself as the compiled binary or as Bun with the script", () => {
-    expect(selfCommand("/bin/siliconflower", "/$bunfs/root/siliconflower")).toEqual(["/bin/siliconflower"]);
-    expect(selfCommand("/bin/bun", fakeRun)).toEqual(["/bin/bun", fakeRun]);
+  test("restarts itself as the compiled binary or as Node with its options and the script", () => {
+    expect(selfCommand("/bin/siliconflower", "/bin/siliconflower", [])).toEqual(["/bin/siliconflower"]);
+    expect(selfCommand("/bin/node", join(import.meta.dirname, "..", "src", "index.tsx"), TS)).toEqual(["/bin/node", ...TS, join(import.meta.dirname, "..", "src", "index.tsx")]);
   });
 
   describe("asks in the server process", () => {
@@ -288,7 +289,7 @@ describe("siliconflower mcp", () => {
           });
           const a = client.callTool({ name: "ask", arguments: { message: "A" } });
           await called;
-          await Bun.sleep(300);
+          await sleep(300);
           await saveConfig({ ...base, mcpServers: { y: second.config } });
           expect(text(await client.callTool({ name: "ask", arguments: { message: "B" } }))).toContain("B pronto");
           expect(text(await a)).toContain("isError=false");

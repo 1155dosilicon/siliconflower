@@ -1,4 +1,5 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "vitest";
+import { TS } from "./helpers/node.js";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers
 import { PTY_AVAILABLE, ptyTestName, startPty, type PtyProcess } from "./helpers/pty.js";
 import { isWin, processIds } from "./helpers/processes.js";
 
-const ROOT = join(import.meta.dir, "..");
+const ROOT = join(import.meta.dirname, "..");
 const ENTRY = join(ROOT, "src", "index.tsx");
 
 const dirs: string[] = [];
@@ -61,7 +62,7 @@ describe("run no terminal", () => {
     writeConfig(dataDir);
     writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { x: { command: "true" } } }));
     const fake = await provider([{ kind: "text", text: "não devia" }]);
-    const pty = startPty({ command: [process.execPath, ENTRY, "run", "oi"], cwd, env: cliEnv(dataDir, fake.baseURL) });
+    const pty = startPty({ command: [process.execPath, ...TS, ENTRY, "run", "oi"], cwd, env: cliEnv(dataDir, fake.baseURL) });
     ptys.push(pty);
     await pty.waitFor(/Confiar e conectar/);
     pty.send("\x03");
@@ -78,7 +79,7 @@ async function provider(scripts: FakeScript[] = []): Promise<FakeProvider> {
 
 function spawnCli(dataDir: string, baseURL: string, cwd: string): PtyProcess {
   const p = startPty({
-    command: [process.execPath, ENTRY],
+    command: [process.execPath, ...TS, ENTRY],
     cwd,
     env: cliEnv(dataDir, baseURL),
   });
@@ -114,7 +115,7 @@ function git(cwd: string, ...args: string[]): void {
 
 function runCli(args: string[], cwd: string, env: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [ENTRY, ...args], {
+    const child = spawn(process.execPath, [...TS, ENTRY, ...args], {
       cwd,
       env: { ...process.env, ...env },
       stdio: ["ignore", "pipe", "pipe"],
@@ -315,7 +316,7 @@ describe("Fase 7 — fluxos sem TTY", () => {
     const env = { ...process.env, ...cliEnv(dataDir, fake.baseURL) };
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [ENTRY, "mcp"],
+      args: [...TS, ENTRY, "mcp"],
       cwd: project,
       env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
       stderr: "pipe",

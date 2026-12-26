@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { checkProvider } from "../src/provider-check.js";
 
 const target = (model: string) => ({ baseURL: "https://exemplo.test/v1", apiKey: "k-123456789", model });

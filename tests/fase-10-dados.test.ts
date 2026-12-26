@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS } from "./helpers/node.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { runBuiltin } from "../src/tools.js";
 import type { AppConfig } from "../src/types.js";
 import { isWin } from "./helpers/processes.js";
 
-const ROOT = join(import.meta.dir, "..");
+const ROOT = join(import.meta.dirname, "..");
 const ENTRY = join(ROOT, "src", "index.tsx");
 
 const dirs: string[] = [];
@@ -94,7 +95,7 @@ describe("A01 — siliconflower show mascara segredos de MCP", () => {
     env.SILICONFLOWER_DATA_DIR = dataDir;
     env.SILICONFLOWER_NO_UPDATE_CHECK = "1";
 
-    const res = spawnSync(process.execPath, [ENTRY, "show"], { cwd: project, env, encoding: "utf8", timeout: 30_000 });
+    const res = spawnSync(process.execPath, [...TS, ENTRY, "show"], { cwd: project, env, encoding: "utf8", timeout: 30_000 });
     expect(res.error).toBeUndefined();
     expect(res.status).toBe(0);
     const out = res.stdout;

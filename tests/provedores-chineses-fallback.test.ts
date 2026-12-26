@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
+import { serve } from "./helpers/node.js";
 import { buildOpenAIMessages } from "../src/providers/openai-chat.js";
 import { canDisableThinking, reasoningEffortFor, thinkingFieldsFor } from "../src/reasoning.js";
 import { streamChat } from "../src/llm.js";
+import { applyNetworkSettings } from "../src/network.js";
 import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } from "../src/types.js";
 
 /*
@@ -9,7 +11,7 @@ import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } fro
  * mapeamento de reasoning_effort e o limite de saída, no loop de streaming (streamChat), em
  * thinkingFieldsFor e em buildOpenAIMessages.
  *
- * O host da Alibaba é alcançado por HTTP_PROXY apontando para um Bun.serve local: o gateway falso vê
+ * O host da Alibaba é alcançado por HTTP_PROXY apontando para um servidor local: o gateway falso vê
  * o mesmo corpo JSON que o host real veria, e nada sai da máquina.
  */
 
@@ -94,9 +96,7 @@ const PROXY_ENV = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO
  */
 async function runTurn(opts: TurnOptions): Promise<TurnResult> {
   const bodies: Body[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = await serve({
     async fetch(req) {
       const body = (await req.json()) as Body;
       bodies.push(body);
@@ -110,6 +110,7 @@ async function runTurn(opts: TurnOptions): Promise<TurnResult> {
   // O destino é um host oficial; nenhum NO_PROXY herdado deve desviar do proxy falso.
   delete process.env.NO_PROXY;
   delete process.env.no_proxy;
+  applyNetworkSettings();
   const reasoning = opts.reasoning ?? "high";
   const events: StreamEvent[] = [];
   const toolCalls: { name: string; args: Record<string, unknown> }[] = [];
@@ -133,6 +134,7 @@ async function runTurn(opts: TurnOptions): Promise<TurnResult> {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    applyNetworkSettings();
     server.stop(true);
   }
   return {

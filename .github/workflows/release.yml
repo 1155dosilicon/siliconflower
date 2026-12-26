@@ -18,12 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
         with:
-          bun-version: latest
+          node-version: 24
+          cache: npm
 
       - name: Install
-        run: bun install --frozen-lockfile
+        run: npm ci
 
       - name: Interface (Rust)
         working-directory: tela
@@ -36,16 +37,16 @@ jobs:
       - name: Typecheck and test
         shell: bash
         run: |
-          bun run typecheck
-          bun test --timeout 30000 # PowerShell takes a second or more to open
+          npm run typecheck
+          npm test
 
       - name: Build CLI
-        run: bun run build
+        run: npm run build
 
       - name: Test the binary
         env:
           SILICONFLOWER_TEST_BINARY: dist/siliconflower.exe
-        run: bun test --timeout 30000 tests/binary.test.ts
+        run: npm test -- tests/binary.test.ts
 
       - uses: actions/upload-artifact@v7
         with:
@@ -62,9 +63,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
         with:
-          bun-version: latest
+          node-version: 24
+          cache: npm
 
       - name: Tag matches the version
         id: version
@@ -77,12 +79,12 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
+      - name: Install
+        run: npm ci
+
       - name: Release notes from CHANGELOG
         shell: bash
-        run: bun scripts/release-notes.ts "${GITHUB_REF_NAME}" > release-notes.md
-
-      - name: Install
-        run: bun install --frozen-lockfile
+        run: npx tsx scripts/release-notes.ts "${GITHUB_REF_NAME}" > release-notes.md
 
       # The interface tests type into a real terminal.
       - name: Install tmux
@@ -97,11 +99,11 @@ jobs:
 
       - name: Typecheck and test
         run: |
-          bun run typecheck
-          bun test
+          npm run typecheck
+          npm test
 
       - name: Build CLI
-        run: bun run build
+        run: npm run build
 
       # The C library of the build machine goes inside the interface: it must not need a newer CPU.
       - name: Interface on an older CPU
@@ -110,7 +112,7 @@ jobs:
           qemu-x86_64 -cpu IvyBridge tela/target/x86_64-unknown-linux-gnu/release/siliconflower-tela --version
 
       - name: Test the binary
-        run: SILICONFLOWER_TEST_BINARY=dist/siliconflower bun test tests/binary.test.ts
+        run: SILICONFLOWER_TEST_BINARY=dist/siliconflower npm test -- tests/binary.test.ts
 
       - uses: actions/download-artifact@v8
         with:

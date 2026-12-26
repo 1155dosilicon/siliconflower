@@ -1,4 +1,5 @@
-import { describe, expect, test, afterAll, afterEach } from "bun:test";
+import { describe, expect, test, afterAll, afterEach, vi } from "vitest";
+import { TS, importPath, listen, runSync, serve, sleep, start } from "./helpers/node.js";
 import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
 import { lstatSync, statSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -153,9 +154,7 @@ describe("a response cut off at the output limit", () => {
 
   async function run(responses: Response[]) {
     const requests: { messages: { role: string; content?: string; tool_calls?: { function: { arguments: string } }[] }[] }[] = [];
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
+    const server = await serve({
       fetch: async (req) => {
         requests.push((await req.json()) as (typeof requests)[number]);
         return responses[requests.length - 1]!;
@@ -277,9 +276,7 @@ describe("a provider that does not know the deeper reasoning levels", () => {
   /** `accepted` are the reasoning_effort values the fake provider takes. */
   async function run(reasoning: "high" | "max" | "ultra", accepted: string[]) {
     const efforts: (string | undefined)[] = [];
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
+    const server = await serve({
       async fetch(req) {
         const effort = ((await req.json()) as { reasoning_effort?: string }).reasoning_effort;
         efforts.push(effort);
@@ -333,7 +330,7 @@ describe("closing the app", () => {
     const marker = isWin ? String(1_000_000 + Math.floor(Math.random() * 1_000_000)) : `29.${Date.now() % 100000}${Math.floor(Math.random() * 1000)}`; // unique sleep argument, to find it in ps
     const count = async () => isWin ? processIds(new RegExp(`Command "?sleep ${marker}`)).length : Number((await runShell(`ps -eo args | grep -v grep | grep -c "sleep ${marker}" || true`)).stdout.trim());
     const id = startBackgroundCommand(build(marker), process.cwd(), 120_000);
-    for (let i = 0; i < 50 && (await count()) === 0; i++) await Bun.sleep(50);
+    for (let i = 0; i < 50 && (await count()) === 0; i++) await sleep(50);
     expect(await count()).toBeGreaterThan(0);
     return { id, count };
   };
@@ -354,7 +351,7 @@ describe("closing the app", () => {
   test.skipIf(isWin)("a command that ignores SIGTERM gets SIGKILL", async () => {
     const { count } = await start((m) => `trap '' TERM; sleep ${m} & wait`);
     await killAllBackgroundTasks();
-    await Bun.sleep(100);
+    await sleep(100);
     expect(await count()).toBe(0);
   }, 30_000);
 });
@@ -395,12 +392,9 @@ describe("web", () => {
 describe("cancelling a stream", () => {
   // The OpenAI SDK ends the iteration silently on abort, which used to look like a normal end
   // of response: the turn was stored as complete and buffered tool calls still ran.
-  function serveChunks(deltas: unknown[], afterSent: () => void) {
+  async function serveChunks(deltas: unknown[], afterSent: () => void) {
     const encoder = new TextEncoder();
-    return Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 0,
+    return await serve({
       fetch() {
         return new Response(
           new ReadableStream({
@@ -423,7 +417,7 @@ describe("cancelling a stream", () => {
 
   test("raises AbortError instead of finishing the turn or running buffered tools", async () => {
     const controller = new AbortController();
-    const server = serveChunks([{ content: "parcial" }, toolCall], () => setTimeout(() => controller.abort(), 50));
+    const server = await serveChunks([{ content: "parcial" }, toolCall], () => setTimeout(() => controller.abort(), 50));
     const executed: string[] = [];
     const events: string[] = [];
     let thrown: unknown;
@@ -453,10 +447,7 @@ describe("cancelling a stream", () => {
 
   test("does not start the remaining tools of a step after a cancel", async () => {
     const encoder = new TextEncoder();
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 0,
+    const server = await serve({
       fetch() {
         const calls = ["a", "b"].map((name, index) => ({
           id: "x",
@@ -597,9 +588,10 @@ describe("repo map and grep", () => {
   test("maxFiles counts only files that contribute symbols", async () => {
     const dir = join(tmp, "repomap_max");
     await rm(dir, { recursive: true, force: true });
-    await Bun.write(join(dir, "a_empty.ts"), "const x = 1;\n");
-    await Bun.write(join(dir, "b_empty.ts"), "const y = 2;\n");
-    await Bun.write(join(dir, "c_real.ts"), "export function real() {}\n");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "a_empty.ts"), "const x = 1;\n");
+    await writeFile(join(dir, "b_empty.ts"), "const y = 2;\n");
+    await writeFile(join(dir, "c_real.ts"), "export function real() {}\n");
     const res = await generateRepoMap(dir, { maxFiles: 1 });
     expect(res.fileCount).toBe(1);
     expect(res.mapText).toContain("real");
@@ -607,18 +599,20 @@ describe("repo map and grep", () => {
 
   test("grep searches inside bin/ folders", async () => {
     const dir = join(tmp, "grep_bin");
-    await Bun.write(join(dir, "bin", "tool.js"), "const marker = 'agulha';\n");
+    await mkdir(join(dir, "bin"), { recursive: true });
+    await writeFile(join(dir, "bin", "tool.js"), "const marker = 'agulha';\n");
     const matches = await searchContent({ basePath: dir, pattern: "agulha" });
     expect(matches.length).toBe(1);
   });
 
   test("grep_content says when it stopped at the match limit", async () => {
     const dir = join(tmp, "grep_limit");
-    await Bun.write(join(dir, "many.txt"), "agulha\n".repeat(GREP_MAX_MATCHES + 5));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "many.txt"), "agulha\n".repeat(GREP_MAX_MATCHES + 5));
     const cut = await runBuiltin("grep_content", { path: dir, pattern: "agulha" });
     expect(cut.result).toContain("busca interrompida");
 
-    await Bun.write(join(dir, "many.txt"), "agulha\n".repeat(3));
+    await writeFile(join(dir, "many.txt"), "agulha\n".repeat(3));
     const whole = await runBuiltin("grep_content", { path: dir, pattern: "agulha" });
     expect(whole.result).not.toContain("busca interrompida");
   });
@@ -626,7 +620,7 @@ describe("repo map and grep", () => {
   test("edit_file refuses a whitespace-flexible match that is ambiguous", async () => {
     const path = join(tmp, "ambiguous.ts");
     const original = "  if (x) {\n  }\n    if (x) {\n    }\n";
-    await Bun.write(path, original);
+    await writeFile(path, original);
     const res = await smartEditFile({ path, oldText: "if  (x)  {", newText: "if (y) {" });
     expect(res.isError).toBe(true);
     expect(res.result).toContain("ambíguo");
@@ -646,7 +640,7 @@ type Reply = ({ text: string } | { tools: { name: string; args: Record<string, u
 type SentMessage = { role: string; content?: string; tool_calls?: { function: { name: string } }[] };
 type SentBody = { messages: SentMessage[]; tools?: unknown[]; tool_choice?: string };
 
-function fakeProvider(reply: (body: SentBody) => Reply) {
+async function fakeProvider(reply: (body: SentBody) => Reply) {
   const requests: SentBody[] = [];
   let ids = 0;
   const chunk = (delta: unknown, finish_reason: string | null = null) => ({
@@ -655,9 +649,7 @@ function fakeProvider(reply: (body: SentBody) => Reply) {
     model: "m",
     choices: [{ index: 0, delta, finish_reason }],
   });
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = await serve({
     async fetch(req) {
       const body = (await req.json()) as SentBody;
       requests.push(body);
@@ -700,7 +692,7 @@ const conversation = (body: SentBody | undefined) => (body?.messages ?? []).filt
 const toolResults = (body: SentBody | undefined) => conversation(body).filter((m) => m.role === "tool");
 
 async function until(check: () => boolean, ms = 10_000): Promise<void> {
-  for (const end = Date.now() + ms; !check(); await Bun.sleep(10)) {
+  for (const end = Date.now() + ms; !check(); await sleep(10)) {
     if (Date.now() > end) throw new Error("condition not reached");
   }
 }
@@ -710,7 +702,7 @@ describe("an interrupted turn keeps what its tools did", () => {
   test("a provider error after a tool step keeps that step for the next turn", async () => {
     const target = join(tmp, `passo-${Date.now()}.txt`);
     let n = 0;
-    const provider = fakeProvider(() => {
+    const provider = await fakeProvider(() => {
       n++;
       if (n === 1) return { tools: [{ name: "write_file", args: { path: target, content: "conteudo" } }] };
       if (n === 2) return { status: 400, message: "falha do provedor" };
@@ -733,7 +725,7 @@ describe("an interrupted turn keeps what its tools did", () => {
   test("cancelling in the middle of a step keeps what ran and answers the calls that did not", async () => {
     const target = join(tmp, `nao-roda-${Date.now()}.txt`);
     let n = 0;
-    const provider = fakeProvider(() =>
+    const provider = await fakeProvider(() =>
       ++n === 1
         ? {
             tools: [
@@ -766,7 +758,7 @@ describe("a long task is not cut by a step limit", () => {
   test("a turn with more than 50 tool steps runs until the model answers", async () => {
     const steps = 60;
     let n = 0;
-    const provider = fakeProvider(() => (++n <= steps ? { tools: [{ name: "passo", args: { n } }] } : { text: "terminei" }));
+    const provider = await fakeProvider(() => (++n <= steps ? { tools: [{ name: "passo", args: { n } }] } : { text: "terminei" }));
     try {
       let ran = 0;
       let answer: string | undefined;
@@ -793,7 +785,7 @@ describe("tool results are bounded wherever they come from", () => {
   // result made the compaction cut the user's request and every other message.
   test("a 3 MB result reaches the model truncated, with the full text saved", async () => {
     let n = 0;
-    const provider = fakeProvider(() => (++n === 1 ? { tools: [{ name: "mcp_x", args: {} }] } : { text: "ok" }));
+    const provider = await fakeProvider(() => (++n === 1 ? { tools: [{ name: "mcp_x", args: {} }] } : { text: "ok" }));
     try {
       const events: { type: string; result?: string }[] = [];
       for await (const ev of streamChat({
@@ -819,7 +811,7 @@ describe("subagents", () => {
   const isSubagent = (body: SentBody) => String(body.messages[0]?.content ?? "").startsWith("# Papel");
 
   test("cannot replace the user's checklist nor run tools they were not offered", async () => {
-    const provider = fakeProvider((body) => {
+    const provider = await fakeProvider((body) => {
       const done = toolResults(body).length;
       if (isSubagent(body)) {
         return done === 0
@@ -1352,7 +1344,7 @@ describe("an MCP tool called without its hash suffix", () => {
       },
     });
     let n = 0;
-    const provider = fakeProvider(() => (++n === 1 ? { tools: [{ name: "mcp_brave_brave_web_search", args: { query: "x" } }] } : { text: "ok" }));
+    const provider = await fakeProvider(() => (++n === 1 ? { tools: [{ name: "mcp_brave_brave_web_search", args: { query: "x" } }] } : { text: "ok" }));
     try {
       const session = new AgentSession(provider.config);
       Object.assign(session, { mcp: manager });
@@ -1368,7 +1360,7 @@ describe("an MCP tool called without its hash suffix", () => {
 describe("a turn that goes in circles", () => {
   // Nothing stopped a model repeating itself: 140 steps and 5.6 million tokens until the user
   // pressed "Parar".
-  async function runTurn(provider: ReturnType<typeof fakeProvider>, executeTool: () => Promise<{ result: string; isError: boolean }>, config: Partial<AppConfig> = {}) {
+  async function runTurn(provider: Awaited<ReturnType<typeof fakeProvider>>, executeTool: () => Promise<{ result: string; isError: boolean }>, config: Partial<AppConfig> = {}) {
     const events: StreamEvent[] = [];
     for await (const ev of streamChat({
       config: { ...provider.config, ...config },
@@ -1387,7 +1379,7 @@ describe("a turn that goes in circles", () => {
     let n = 0;
     // The same arguments in another order are the same call.
     const args = [{ path: "a.md", offset: 1 }, { offset: 1, path: "a.md" }];
-    const provider = fakeProvider(() => (++n <= 4 ? { tools: [{ name: "ler", args: args[n % 2]! }] } : { text: "fim" }));
+    const provider = await fakeProvider(() => (++n <= 4 ? { tools: [{ name: "ler", args: args[n % 2]! }] } : { text: "fim" }));
     try {
       const got = results(await runTurn(provider, async () => ({ result: "mesmo conteúdo", isError: false })));
       expect(got.slice(0, 2)).toEqual(["mesmo conteúdo", "mesmo conteúdo"]);
@@ -1401,7 +1393,7 @@ describe("a turn that goes in circles", () => {
   test("a call whose result changes is not a loop", async () => {
     let n = 0;
     let run = 0;
-    const provider = fakeProvider(() => (++n <= 4 ? { tools: [{ name: "testes", args: {} }] } : { text: "fim" }));
+    const provider = await fakeProvider(() => (++n <= 4 ? { tools: [{ name: "testes", args: {} }] } : { text: "fim" }));
     try {
       const got = results(await runTurn(provider, async () => ({ result: `falhas: ${4 - ++run}`, isError: false })));
       expect(got).toHaveLength(4);
@@ -1413,7 +1405,7 @@ describe("a turn that goes in circles", () => {
 
   test("every askAfterSteps steps the user decides whether the turn goes on", async () => {
     let n = 0;
-    const provider = fakeProvider((body) =>
+    const provider = await fakeProvider((body) =>
       body.messages.at(-1)?.content === "e agora?" ? { text: "ok" } : { tools: [{ name: "passo", args: { n: ++n } }] }
     );
     try {
@@ -1443,7 +1435,7 @@ describe("a turn that goes in circles", () => {
   // A turn stopped at the limit used to end with only "[Parado depois de 150 passos...]": whoever
   // called it (Claude Code over MCP, a script, a subagent's parent) got nothing to work with.
   test("without anyone to ask, the turn stops at the limit with a summary written without tools", async () => {
-    const provider = fakeProvider((body) => (isWrapUp(body) ? { text: "Feito: 3 passos. Falta: o resto." } : { tools: [{ name: "passo", args: {} }] }));
+    const provider = await fakeProvider((body) => (isWrapUp(body) ? { text: "Feito: 3 passos. Falta: o resto." } : { tools: [{ name: "passo", args: {} }] }));
     try {
       let ran = 0;
       const events = await runTurn(provider, async () => ({ result: `${++ran}`, isError: false }), { askAfterSteps: 3 });
@@ -1465,7 +1457,7 @@ describe("a turn that goes in circles", () => {
   });
 
   test("a provider that refuses tool_choice none gets the summary request again without tools", async () => {
-    const provider = fakeProvider((body) => {
+    const provider = await fakeProvider((body) => {
       if (!isWrapUp(body)) return { tools: [{ name: "passo", args: {} }] };
       return body.tool_choice === "none" ? { status: 400, message: "tool_choice none not supported" } : { text: "resumo" };
     });
@@ -1481,7 +1473,7 @@ describe("a turn that goes in circles", () => {
   });
 
   test("when the summary fails, the turn still ends saying where it stopped", async () => {
-    const provider = fakeProvider((body) => (isWrapUp(body) ? { status: 500, message: "fora do ar" } : { tools: [{ name: "passo", args: {} }] }));
+    const provider = await fakeProvider((body) => (isWrapUp(body) ? { status: 500, message: "fora do ar" } : { tools: [{ name: "passo", args: {} }] }));
     try {
       const events = await runTurn(provider, async () => ({ result: `${Math.random()}`, isError: false }), { askAfterSteps: 2 });
       expect(events.some((e) => e.type === "error")).toBe(false);
@@ -1495,7 +1487,7 @@ describe("a turn that goes in circles", () => {
   });
 
   test("before the limit, the model is told to wrap up, so it can finish by itself", async () => {
-    const provider = fakeProvider((body) =>
+    const provider = await fakeProvider((body) =>
       toolResults(body).some((m) => String(m.content).includes("perto do limite")) ? { text: "terminei a tempo" } : { tools: [{ name: "passo", args: {} }] }
     );
     try {
@@ -1511,7 +1503,7 @@ describe("a turn that goes in circles", () => {
 
   test("the cost of every request is summed and stops the turn at askAfterTokens", async () => {
     // Input counts at a tenth: 10k of context per step costs 1000, so the third step stops.
-    const provider = fakeProvider((body) => (isWrapUp(body) ? { text: "resumo" } : { tools: [{ name: "passo", args: {} }], usage: { input: 10_000, output: 0 } }));
+    const provider = await fakeProvider((body) => (isWrapUp(body) ? { text: "resumo" } : { tools: [{ name: "passo", args: {} }], usage: { input: 10_000, output: 0 } }));
     try {
       const events = await runTurn(provider, async () => ({ result: `${Math.random()}`, isError: false }), { askAfterTokens: 3000 });
       // 1000 + 1000 + 1000 reach the limit after the third step.
@@ -1524,7 +1516,7 @@ describe("a turn that goes in circles", () => {
 
   test("what the provider served from its cache costs a quarter of the input", async () => {
     // 20k of input, all cached, 1000 out: 20000 * 0.025 + 1000 = 1500 per step.
-    const provider = fakeProvider((body) =>
+    const provider = await fakeProvider((body) =>
       isWrapUp(body)
         ? { text: "resumo" }
         : { tools: [{ name: "passo", args: {} }], usage: { input: 20_000, output: 1_000, cached: 20_000 } }
@@ -1541,7 +1533,7 @@ describe("a turn that goes in circles", () => {
   });
 
   test("output weighs ten times the input, so a turn is not spent by its context alone", async () => {
-    const provider = fakeProvider((body) =>
+    const provider = await fakeProvider((body) =>
       isWrapUp(body) ? { text: "resumo" } : { tools: [{ name: "passo", args: {} }], usage: { input: 50_000, output: 200 } }
     );
     try {
@@ -1556,7 +1548,7 @@ describe("a turn that goes in circles", () => {
   });
 
   test("a model stuck repeating the same call is stopped, even far from the step limit", async () => {
-    const provider = fakeProvider((body) => (isWrapUp(body) ? { text: "resumo do loop" } : { tools: [{ name: "ler", args: { path: "a.md" } }] }));
+    const provider = await fakeProvider((body) => (isWrapUp(body) ? { text: "resumo do loop" } : { tools: [{ name: "ler", args: { path: "a.md" } }] }));
     try {
       const events = await runTurn(provider, async () => ({ result: "o mesmo conteúdo", isError: false }));
       expect(provider.requests).toHaveLength(REPEAT_STOP_AT + 1);
@@ -1570,7 +1562,7 @@ describe("a turn that goes in circles", () => {
 
   test("in the interface, a loop asks the user, and going on starts the counting again", async () => {
     let n = 0;
-    const provider = fakeProvider(() => (++n <= REPEAT_STOP_AT + 3 ? { tools: [{ name: "passo", args: {} }] } : { text: "fim" }));
+    const provider = await fakeProvider(() => (++n <= REPEAT_STOP_AT + 3 ? { tools: [{ name: "passo", args: {} }] } : { text: "fim" }));
     try {
       const session = new AgentSession({ ...provider.config });
       const turn = session.send("tarefa");
@@ -1587,7 +1579,7 @@ describe("a turn that goes in circles", () => {
   test("a turn past askAfterMinutes stops with the summary too", async () => {
     const realNow = Date.now;
     let calls = 0;
-    const provider = fakeProvider((body) => (isWrapUp(body) ? { text: "resumo" } : { tools: [{ name: "passo", args: {} }] }));
+    const provider = await fakeProvider((body) => (isWrapUp(body) ? { text: "resumo" } : { tools: [{ name: "passo", args: {} }] }));
     try {
       const events = await runTurn(provider, async () => {
         // The first step "takes" a minute: the clock jumps ahead while it runs.
@@ -1612,11 +1604,9 @@ describe("a turn that goes in circles", () => {
 });
 
 /** An OpenAI-compatible provider that answers each request with the next of `responses`. */
-function scriptedProvider(responses: (() => Response)[]) {
+async function scriptedProvider(responses: (() => Response)[]) {
   const bodies: { reasoning_effort?: string }[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = await serve({
     async fetch(req) {
       bodies.push((await req.json()) as (typeof bodies)[number]);
       return (responses[bodies.length - 1] ?? responses.at(-1)!)();
@@ -1651,7 +1641,7 @@ describe("a response that spent the output limit only thinking", () => {
   const onlyThinking = sseResponse([sseChunk({ reasoning_content: "pensando ".repeat(50) }), sseChunk({}, "length")]);
 
   test("is requested again once with less thinking, and nothing is called cut", async () => {
-    const provider = scriptedProvider([onlyThinking, sseResponse([sseChunk({ content: "ok" }, "stop")])]);
+    const provider = await scriptedProvider([onlyThinking, sseResponse([sseChunk({ content: "ok" }, "stop")])]);
     try {
       const events = await collect(provider.url, "high");
       expect(provider.bodies.map((b) => b.reasoning_effort)).toEqual(["high", "low"]);
@@ -1665,7 +1655,7 @@ describe("a response that spent the output limit only thinking", () => {
   });
 
   test("if it happens again, says so plainly and keeps the thinking out of the history", async () => {
-    const provider = scriptedProvider([onlyThinking]);
+    const provider = await scriptedProvider([onlyThinking]);
     try {
       const done = doneOf(await collect(provider.url, "high"));
       expect(provider.bodies).toHaveLength(2);
@@ -1679,7 +1669,7 @@ describe("a response that spent the output limit only thinking", () => {
 
   test("with thinking already at low or off, there is nothing to lower", async () => {
     for (const level of ["low", "none"] as const) {
-      const provider = scriptedProvider([onlyThinking]);
+      const provider = await scriptedProvider([onlyThinking]);
       try {
         const done = doneOf(await collect(provider.url, level));
         expect(provider.bodies).toHaveLength(1);
@@ -1693,34 +1683,31 @@ describe("a response that spent the output limit only thinking", () => {
 
 describe("a provider that refuses before answering", () => {
   /** Answers `failures` requests with `status` and then serves a normal response. */
-  function flakyStatus(status: number, failures: number, extraHeaders = "") {
+  async function flakyStatus(status: number, failures: number, extraHeaders = "") {
     let requests = 0;
-    const listener = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: {
-        data(socket) {
-          const body = JSON.stringify({ error: { message: "temporarily unavailable" } });
-          if (++requests <= failures) {
-            socket.write(
-              `HTTP/1.1 ${status} Error\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${extraHeaders}Connection: close\r\n\r\n${body}`
-            );
-          } else {
-            const ok = sseChunk({ content: "resposta" }) + sseChunk({}, "stop") + "data: [DONE]\n\n";
-            socket.write(
-              `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(ok)}\r\nConnection: close\r\n\r\n${ok}`
-            );
-          }
-          socket.end();
-        },
-      },
+    const answered = new WeakSet<object>();
+    const listener = await listen((socket) => {
+      if (answered.has(socket)) return; // the rest of the same request
+      answered.add(socket);
+      const body = JSON.stringify({ error: { message: "temporarily unavailable" } });
+      if (++requests <= failures) {
+        socket.write(
+          `HTTP/1.1 ${status} Error\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${extraHeaders}Connection: close\r\n\r\n${body}`
+        );
+      } else {
+        const ok = sseChunk({ content: "resposta" }) + sseChunk({}, "stop") + "data: [DONE]\n\n";
+        socket.write(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(ok)}\r\nConnection: close\r\n\r\n${ok}`
+        );
+      }
+      socket.end();
     });
-    return { url: `http://127.0.0.1:${listener.port}/v1`, requests: () => requests, stop: () => listener.stop(true) };
+    return { url: `http://127.0.0.1:${listener.port}/v1`, requests: () => requests, stop: () => listener.stop() };
   }
 
   test("a rate limit is retried and the turn ends with an answer", async () => {
     // 429 used to end the turn: nothing was written, so the only thing missing was asking again.
-    const provider = flakyStatus(429, 1, "Retry-After: 0\r\n");
+    const provider = await flakyStatus(429, 1, "Retry-After: 0\r\n");
     try {
       const events = await collect(provider.url, "none");
       expect(provider.requests()).toBe(2);
@@ -1732,7 +1719,7 @@ describe("a provider that refuses before answering", () => {
   }, 20_000);
 
   test("a provider failure is retried a bounded number of times", async () => {
-    const provider = flakyStatus(503, 10);
+    const provider = await flakyStatus(503, 10);
     try {
       const events = await collect(provider.url, "none");
       // 1 original + TRANSIENT_RETRIES, then it gives up with the provider's error.
@@ -1745,13 +1732,11 @@ describe("a provider that refuses before answering", () => {
 
   test("a too-long request is cut down and sent again instead of failing the turn", async () => {
     // The budget is an estimate; the provider knows the real window. The first request is refused
-    // for size, the second is the same turn with a smaller history. Bun.serve is used instead of a
+    // for size, the second is the same turn with a smaller history. An HTTP server is used instead of a
     // raw socket: the body of this request arrives in several chunks, and answering before reading
     // all of it closes the connection under the client (that made this test flaky).
     let requests = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         // The body has to be fully read before answering: it arrives in several chunks, and an
         // early answer closes the connection under the client that is still writing it.
@@ -1796,9 +1781,7 @@ describe("a provider that refuses before answering", () => {
     // The recovery used to stop after two cuts (800K -> 288K); a provider with a 128K window kept
     // refusing and the turn ended in an error instead of fitting.
     let requests = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         await req.json();
         requests++;
@@ -1834,33 +1817,27 @@ describe("a provider that refuses before answering", () => {
 describe("a connection that drops in the middle of the response", () => {
   // Qwen lost the connection (ECONNRESET) during long answers and the whole turn ended in an error.
   /** Sends part of the answer and closes the socket on the first `drops` requests. */
-  function flakyProvider(drops: number) {
+  async function flakyProvider(drops: number) {
     let requests = 0;
     const answered = new WeakSet<object>();
-    const listener = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: {
-        data(socket) {
-          if (answered.has(socket)) return;
-          answered.add(socket);
-          if (++requests <= drops) {
-            const part = sseChunk({ content: "parcial" });
-            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${part.length.toString(16)}\r\n${part}\r\n`);
-            setTimeout(() => socket.terminate(), 20);
-          } else {
-            const body = sseChunk({ content: "resposta inteira" }) + sseChunk({}, "stop") + "data: [DONE]\n\n";
-            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
-            socket.end();
-          }
-        },
-      },
+    const listener = await listen((socket) => {
+      if (answered.has(socket)) return;
+      answered.add(socket);
+      if (++requests <= drops) {
+        const part = sseChunk({ content: "parcial" });
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${part.length.toString(16)}\r\n${part}\r\n`);
+        setTimeout(() => socket.resetAndDestroy(), 20);
+      } else {
+        const body = sseChunk({ content: "resposta inteira" }) + sseChunk({}, "stop") + "data: [DONE]\n\n";
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+        socket.end();
+      }
     });
-    return { url: `http://127.0.0.1:${listener.port}/v1`, requests: () => requests, stop: () => listener.stop(true) };
+    return { url: `http://127.0.0.1:${listener.port}/v1`, requests: () => requests, stop: () => listener.stop() };
   }
 
   test("the step is requested again and the turn ends with a single answer", async () => {
-    const provider = flakyProvider(1);
+    const provider = await flakyProvider(1);
     try {
       const events = await collect(provider.url, "none");
       expect(provider.requests()).toBe(2);
@@ -1873,7 +1850,7 @@ describe("a connection that drops in the middle of the response", () => {
   });
 
   test("the session drops the text of the attempt that failed", async () => {
-    const provider = flakyProvider(1);
+    const provider = await flakyProvider(1);
     try {
       const session = new AgentSession({ baseURL: provider.url, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} });
       await session.send("oi");
@@ -1885,7 +1862,7 @@ describe("a connection that drops in the middle of the response", () => {
   });
 
   test("gives up after two retries and shows the error", async () => {
-    const provider = flakyProvider(10);
+    const provider = await flakyProvider(10);
     try {
       const events = await collect(provider.url, "none");
       expect(provider.requests()).toBe(3);
@@ -1960,9 +1937,7 @@ describe("known secrets in tool results", () => {
       });
       return new Response(encoder.encode(lines.join("") + "data: [DONE]\n\n"), { headers: { "Content-Type": "text/event-stream" } });
     };
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         bodies.push(await req.text());
         if (bodies.length === 1) {
@@ -2094,7 +2069,7 @@ describe("known secrets in tool results", () => {
         const id = await start(isWin
           ? `$k = cat chave; [Console]::Write($k.Substring(0, 20)); sleep -m 200; [Console]::Write($k.Substring(20)); sleep -m 200; [Console]::Write('b' * ${kept}); sleep 30`
           : `head -c 20 chave; sleep 0.2; tail -c +21 chave; sleep 0.2; head -c ${kept} /dev/zero | tr '\\0' b; sleep 30`);
-        for (let i = 0; i < 1_500 && !(context.backgroundTasks.get(id)!.result ?? "").endsWith("b".repeat(kept)); i++) await Bun.sleep(10);
+        for (let i = 0; i < 1_500 && !(context.backgroundTasks.get(id)!.result ?? "").endsWith("b".repeat(kept)); i++) await sleep(10);
         expectClean(await call({ action: "status", taskId: id }));
 
         for (let pad = 0; pad < 2_000; pad += 250) {
@@ -2162,9 +2137,7 @@ describe("siliconflower run killed from outside", () => {
     await mkdir(dataDir, { recursive: true });
     const pidFile = join(dir, "bg.pid");
     let requests = 0;
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
+    const server = await serve({
       fetch: async (req) => {
         await req.text();
         requests++;
@@ -2176,14 +2149,11 @@ describe("siliconflower run killed from outside", () => {
       join(dataDir, "config.json"),
       JSON.stringify({ baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} })
     );
-    const child = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.tsx"), "run", "--json", "inicie os comandos"], {
+    const child = start([process.execPath, ...TS, join(import.meta.dirname, "..", "src", "index.tsx"), "run", "--json", "inicie os comandos"], {
       cwd: dir,
       env: { ...process.env, SILICONFLOWER_DATA_DIR: dataDir },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      detached: true,
-    } as Parameters<typeof Bun.spawn>[1]);
+      detached: !isWin,
+    });
     try {
       const deadline = Date.now() + 15_000;
       while ((requests < 2 || !existsSync(pidFile) || !statSync(pidFile).size) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
@@ -2298,9 +2268,7 @@ describe("DeepSeek support", () => {
 
   test("a model that rejects thinking is retried without it, not failed", async () => {
     const seen: { enable_thinking?: unknown }[] = [];
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         const body = (await req.json()) as { enable_thinking?: unknown };
         seen.push(body);
@@ -2339,9 +2307,7 @@ describe("DeepSeek support", () => {
     // Every step used to send `enable_thinking` again, get a 400 and retry: one wasted request per step.
     const bodies: { enable_thinking?: unknown }[] = [];
     let accepted = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch(req) {
         const body = (await req.json()) as { enable_thinking?: unknown };
         bodies.push(body);
@@ -2382,7 +2348,7 @@ describe("DeepSeek support", () => {
 
   test("the finish reasons only DeepSeek documents end with a warning, not silence", async () => {
     for (const finish of ["insufficient_system_resource", "aborted"]) {
-      const provider = scriptedProvider([sseResponse([sseChunk({ content: "meia resposta" }), sseChunk({}, finish)])]);
+      const provider = await scriptedProvider([sseResponse([sseChunk({ content: "meia resposta" }), sseChunk({}, finish)])]);
       try {
         const done = doneOf(await collect(provider.url, "none"));
         expect(done.content).toContain("meia resposta");
@@ -2752,37 +2718,27 @@ describe("Fase 9 — auditoria 0.21.0", () => {
       hooks: ["echo ok"],
     };
     await writeFile(join(dir, "config.json"), JSON.stringify(stored), "utf8");
-    const afterFile = join(dir, "after.json");
-    const script = join(tmp, "wizard-preserve.test.ts");
-    await writeFile(
-      script,
-      `import { test, mock } from "bun:test";
-import { writeFile } from "node:fs/promises";
-process.env.SILICONFLOWER_DATA_DIR = ${JSON.stringify(dir)};
-mock.module("@inquirer/prompts", () => ({
-  input: async (q: any) => q.default ?? "",
-  password: async () => "",
-  confirm: async (q: any) => (/MCP/.test(String(q.message)) ? false : (q.default ?? true)),
-  select: async (q: any) => q.default ?? q.choices?.[0]?.value,
-  editor: async () => "",
-}));
-test("preserva", async () => {
-  const { loadStoredConfig } = await import(${JSON.stringify(join(process.cwd(), "src", "config.ts"))});
-  const { runSetup } = await import(${JSON.stringify(join(process.cwd(), "src", "wizard.ts"))});
-  await runSetup(await loadStoredConfig());
-  await writeFile(${JSON.stringify(afterFile)}, JSON.stringify(await loadStoredConfig()));
-});
-`,
-      "utf8"
-    );
-    const res = Bun.spawnSync(["bun", "test", script], {
-      cwd: process.cwd(),
-      env: { ...process.env, SILICONFLOWER_DATA_DIR: dir },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(res.exitCode, res.stderr.toString()).toBe(0);
-    const after = JSON.parse(await readFile(afterFile, "utf8")) as Record<string, unknown>;
+    // Modules of its own: the answers of the wizard and the data folder are only for this test.
+    vi.resetModules();
+    vi.doMock("@inquirer/prompts", () => ({
+      input: async (q: any) => q.default ?? "",
+      password: async () => "",
+      confirm: async (q: any) => (/MCP/.test(String(q.message)) ? false : (q.default ?? true)),
+      select: async (q: any) => q.default ?? q.choices?.[0]?.value,
+      editor: async () => "",
+    }));
+    vi.stubEnv("SILICONFLOWER_DATA_DIR", dir);
+    let after: Record<string, unknown>;
+    try {
+      const { loadStoredConfig } = await import("../src/config.js");
+      const { runSetup } = await import("../src/wizard.js");
+      await runSetup(await loadStoredConfig());
+      after = (await loadStoredConfig()) as unknown as Record<string, unknown>;
+    } finally {
+      vi.unstubAllEnvs();
+      vi.doUnmock("@inquirer/prompts");
+      vi.resetModules();
+    }
     for (const key of [
       "provider",
       "modelProfiles",
@@ -2799,9 +2755,7 @@ test("preserva", async () => {
   });
 
   test("A05: the openai-chat usage event includes cachedTokens", async () => {
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       fetch() {
         return sseResponse([
           chunk({ content: "ok" }),
@@ -2929,9 +2883,7 @@ test("preserva", async () => {
   });
 
   test("M22: a provider without usage still reports estimated tokens and cost", async () => {
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       fetch() {
         return sseResponse([chunk({ content: "ok" }), chunk({}, "stop")]);
       },
@@ -2951,9 +2903,7 @@ test("preserva", async () => {
   });
 
   test("M23: semantic compaction usage reaches onUsage and the session cost", async () => {
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
+    const server = await serve({
       async fetch() {
         return Response.json({
           id: "x",
@@ -3228,7 +3178,7 @@ async function openCli(scripts: FakeScript[]): Promise<PtyProcess> {
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: provider.baseURL, apiKey: "k", model: "fake", reasoning: "high", mcpServers: {} }));
   const pty = startPty({
-    command: [process.execPath, join(import.meta.dir, "..", "src", "index.tsx")],
+    command: [process.execPath, ...TS, join(import.meta.dirname, "..", "src", "index.tsx")],
     cwd: tempDir(),
     env: { SILICONFLOWER_DATA_DIR: dataDir, SILICONFLOWER_NO_UPDATE_CHECK: "1" },
   });
@@ -3358,7 +3308,7 @@ test("trocar de conversa logo depois do turno não perde o turno nem mistura o /
   await session.resumeConversation(idA);
 
   const inner = session as unknown as { snapshots: { capture: () => Promise<unknown> }; turnSnapshots: unknown[] };
-  inner.snapshots.capture = () => Bun.sleep(300).then(() => ({})); // slow git
+  inner.snapshots.capture = () => sleep(300).then(() => ({})); // slow git
   let ended: () => void = () => {};
   const over = new Promise<void>((resolve) => { ended = resolve; });
   let running = false;
@@ -3738,7 +3688,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
     for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   });
   const git = (cwd: string, ...args: string[]): string => {
-    const res = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    const res = runSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
     if (res.exitCode !== 0) throw new Error(res.stderr.toString());
     return res.stdout.toString();
   };
@@ -3754,7 +3704,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
     ({ baseURL, apiKey: "k", model: "fake", reasoning: "none", mode: "programação", mcpServers: {}, ...extra }) as unknown as AppConfig;
   const historyOf = (session: AgentSession): ChatMessage[] => (session as unknown as { history: ChatMessage[] }).history;
   const until = async (check: () => boolean) => {
-    for (let i = 0; i < 400 && !check(); i++) await Bun.sleep(10);
+    for (let i = 0; i < 400 && !check(); i++) await sleep(10);
     expect(check()).toBe(true);
   };
   const write = (path: string, content: string) => ({ kind: "tool_calls" as const, calls: [{ name: "write_file", arguments: { path, content } }] });
@@ -3890,7 +3840,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       const session = new AgentSession(configFor(fake.baseURL), {}, { cwd });
       const inner = session as unknown as { snapshots: SnapshotManager };
       const capture = inner.snapshots.capture.bind(inner.snapshots);
-      inner.snapshots.capture = () => Bun.sleep(500).then(capture); // git lento num repositório grande
+      inner.snapshots.capture = () => sleep(500).then(capture); // git lento num repositório grande
       try {
         const turn = session.send("edite");
         await until(() => session.getState().status.includes("write_file"));
@@ -4304,7 +4254,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       await started(pidFile);
       backgroundTasks.kill(id);
       await backgroundTasks.killAll();
-      await Bun.sleep(150);
+      await sleep(150);
       expect(alive(pidFile)).toBe(false);
     });
 
@@ -4317,7 +4267,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
         await runBuiltin("run_task", { description: "teimoso", prompt: "rode", runInBackground: true }, context);
         await started(pidFile);
         await context.backgroundTasks.killAll();
-        await Bun.sleep(150);
+        await sleep(150);
         expect(alive(pidFile)).toBe(false);
       } finally {
         await fake.close();
@@ -4379,17 +4329,17 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       const path = join(cwd, "a.txt");
       const lines = (mark: string) => ["a", "b", "c"].flatMap((who) => Array.from({ length: 40 }, (_, i) => `${who}${i}${mark};`)).join("\n");
       writeFileSync(path, lines(""));
-      const script = join(cwd, "janela.ts");
+      const script = join(cwd, "janela.mts");
       writeFileSync(script, `
-        import { runBuiltin } from ${JSON.stringify(join(import.meta.dir, "../src/tools.ts"))};
-        import { FileStateStore } from ${JSON.stringify(join(import.meta.dir, "../src/services/smart-edit.ts"))};
+        import { runBuiltin } from ${JSON.stringify(importPath(import.meta.dirname, "../src/tools.ts"))};
+        import { FileStateStore } from ${JSON.stringify(importPath(import.meta.dirname, "../src/services/smart-edit.ts"))};
         const [path, who] = process.argv.slice(2);
         for (let i = 0; i < 40; i++) {
           const res = await runBuiltin("edit_file", { path, oldText: who + i + ";", newText: who + i + "x;" }, { fileStates: new FileStateStore() });
           if (res.isError) throw new Error(res.result);
         }
       `);
-      const windows = ["a", "b", "c"].map((who) => Bun.spawn([process.execPath, script, path, who], { env: { ...process.env }, stdout: "ignore", stderr: "pipe" }));
+      const windows = ["a", "b", "c"].map((who) => start([process.execPath, ...TS, script, path, who], { env: { ...process.env } }));
       expect(await Promise.all(windows.map((w) => w.exited))).toEqual([0, 0, 0]);
       expect(readFileSync(path, "utf8")).toBe(lines("x"));
     }, 20_000);
@@ -4401,10 +4351,10 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       writeFileSync(join(dir, "a.txt"), "x\n");
       const order: string[] = [];
       const edit = withFileLock([join(dir, "a.txt")], async () => {
-        await Bun.sleep(100);
+        await sleep(100);
         order.push("edição");
       });
-      await Bun.sleep(20);
+      await sleep(20);
       const moved = await runBuiltin("move_path", { source: dir, destination: join(cwd, "nova") }, mainContext(cwd)).finally(() => order.push("mudança"));
       await edit;
       expect(moved.isError).toBe(false);
@@ -4436,7 +4386,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       const context = mainContext(cwd);
       let reading = true;
       const read = runBuiltin("read_file", { path, offset: 2_999_999 }, context).finally(() => { reading = false; });
-      await Bun.sleep(60);
+      await sleep(60);
       expect(reading).toBe(true);
       appendFileSync(path, "do usuário\n");
       await read;
@@ -4474,13 +4424,13 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       });
       await session.send("crie");
       await (session as unknown as { endCapture?: Promise<unknown> }).endCapture;
-      const done = Bun.sleep(300).then(() => writeFileSync(late, "x"));
+      const done = sleep(300).then(() => writeFileSync(late, "x"));
       session.context.backgroundTasks.register({ id: "sub_y", type: "subagent", description: "y", status: "running", startedAt: new Date().toISOString(), cancel: () => {}, done });
       session.context.backgroundTasks.kill("sub_y");
       // What it wrote after the turn asks for a confirmation.
       expect((await session.undoLastTurn()).detail).toContain("tarde.txt");
       expect((await session.undoLastTurn()).ok).toBe(true);
-      await Bun.sleep(300);
+      await sleep(300);
       expect([existsSync(late), existsSync(join(cwd, "novo.txt"))]).toEqual([false, false]);
       await session.close();
     });
@@ -4593,15 +4543,15 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
           const pidFile = join(cwd, "pid");
           const fake = await startFakeProvider(scripts(pidFile));
           writeFileSync(join(dataDir, "config.json"), JSON.stringify(configFor(fake.baseURL, extra)));
-          const child = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.tsx"), "run", "--json", "rode"], {
-            cwd, env: { ...process.env, SILICONFLOWER_DATA_DIR: dataDir }, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+          const child = start([process.execPath, ...TS, join(import.meta.dirname, "..", "src", "index.tsx"), "run", "--json", "rode"], {
+            cwd, env: { ...process.env, SILICONFLOWER_DATA_DIR: dataDir },
           });
           try {
             await until(() => existsSync(extra ? join(cwd, "marca") : pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
-            if (!extra) await Bun.sleep(300);
+            if (!extra) await sleep(300);
             child.kill(signal);
             await child.exited;
-            await Bun.sleep(200);
+            await sleep(200);
             expect(alive(pidFile)).toBe(false);
           } finally {
             child.kill("SIGKILL");

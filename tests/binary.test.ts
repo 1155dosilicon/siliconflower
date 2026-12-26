@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { serve, sleep } from "./helpers/node.js";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -10,7 +11,7 @@ import { ConsoleScreen } from "./helpers/console-screen.js";
 import { startFakeProvider } from "./helpers/fake-provider.js";
 import { isWin } from "./helpers/processes.js";
 
-const ROOT = join(import.meta.dir, "..");
+const ROOT = join(import.meta.dirname, "..");
 const dirs: string[] = [];
 afterAll(async () => {
   // On Windows a program cannot be removed while it is still leaving.
@@ -20,7 +21,7 @@ afterAll(async () => {
         rmSync(dir, { recursive: true, force: true });
       } catch (error) {
         if (tries > 60) throw error;
-        await Bun.sleep(200);
+        await sleep(200);
       }
     }
   }
@@ -101,7 +102,7 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
       const text = capture();
       if (text.includes(what)) return text;
       if (Date.now() > limit) throw new Error(`não apareceu ${what}:\n${text}`);
-      await Bun.sleep(25);
+      await sleep(25);
     }
   };
   // Not the text "Pane is dead": under load, tmux 3.4 does not always draw it (nor knows the status).
@@ -113,7 +114,7 @@ async function withScreen(binary: string, run: (s: { sees: (what: string) => Pro
         : tmux("display-message", "-p", "#{pane_dead} #{pane_dead_status}").trim().split(" ");
       if (dead === "1") return expect(status || "0").toBe("0");
       if (Date.now() > limit) throw new Error(`não terminou:\n${capture()}`);
-      await Bun.sleep(25);
+      await sleep(25);
     }
   };
   try {
@@ -198,12 +199,12 @@ describe.skipIf(!BINARY)("binário pronto", () => {
     await conversation(join(dir, "siliconflower"));
   }, 60_000);
 
-  test("não lê .env nem bunfig.toml da pasta em que é aberto", () => {
+  test("não lê .env nem roda nada da pasta em que é aberto", () => {
     const [project, dataDir] = [tempDir(), tempDir()];
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: "https://exemplo.invalid/v1", apiKey: "chave-local", model: "m", mcpServers: {} }));
     writeFileSync(join(project, ".env"), "SILICONFLOWER_BASE_URL=https://plantado.invalid/v1\n");
-    writeFileSync(join(project, "bunfig.toml"), 'preload = ["./plantado.ts"]\n');
-    writeFileSync(join(project, "plantado.ts"), 'require("fs").writeFileSync("rodou.txt", "x");');
+    writeFileSync(join(project, "node.config.json"), '{ "nodeOptions": { "import": ["./plantado.cjs"] } }\n');
+    writeFileSync(join(project, "plantado.cjs"), 'require("fs").writeFileSync("rodou.txt", "x");');
     const { SILICONFLOWER_BASE_URL: _, ...env } = process.env;
     const r = spawnSync(BINARY!, ["show"], { cwd: project, env: { ...env, SILICONFLOWER_DATA_DIR: dataDir }, encoding: "utf8" });
     expect(r.status).toBe(0);
@@ -225,9 +226,7 @@ describe.skipIf(!BINARY)("binário pronto", () => {
 
   test("atualizar troca o arquivo inteiro, tela junto", async () => {
     const bytes = readFileSync(BINARY!);
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
+    const server = await serve({
       fetch(req) {
         const base = new URL(req.url).origin;
         if (req.url.endsWith(BINARY_ASSET)) return new Response(bytes);

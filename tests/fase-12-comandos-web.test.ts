@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { expandCommand } from "../src/commands.js";
 import { webFetch, webSearch } from "../src/services/web.js";
 

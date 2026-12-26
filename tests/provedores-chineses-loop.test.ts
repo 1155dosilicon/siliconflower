@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "vitest";
+import { serve } from "./helpers/node.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,11 +118,9 @@ interface FakeProvider {
 }
 
 /** Servidor falso em 127.0.0.1:0: guarda o corpo JSON de toda requisição recebida. */
-function startFakeProvider(respond: (body: WireBody, index: number) => Response | Promise<Response>): FakeProvider {
+async function startFakeProvider(respond: (body: WireBody, index: number) => Response | Promise<Response>): Promise<FakeProvider> {
   const bodies: WireBody[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = await serve({
     async fetch(req) {
       const body = (await req.json()) as WireBody;
       bodies.push(body);
@@ -216,7 +215,7 @@ describe("loop de ferramentas com 3+ passos", () => {
       const finalReasoning = `RACIOCINIO-LOOP-FINAL-${testCase.family}: ` + "d".repeat(200);
       const finalText = "fim do loop";
 
-      const provider = startFakeProvider((_body, index) => {
+      const provider = await startFakeProvider((_body, index) => {
         const step = steps[index];
         return step
           ? toolCallResponse(step.reasoning, step.id, step.path)
@@ -332,7 +331,7 @@ describe("loop de ferramentas com 3+ passos", () => {
 
   for (const testCase of CASES) {
     test(`${testCase.family}: assistant sem reasoning no histórico ou com tool call sem reasoning não quebra o protocolo`, async () => {
-      const provider = startFakeProvider((_body, index) => {
+      const provider = await startFakeProvider((_body, index) => {
         if (index === 0) return toolCallResponse(undefined, "call-sem-raciocinio", "sem.txt");
         return textResponse("RACIOCINIO-DEPOIS-DA-FERRAMENTA: " + "z".repeat(120), "fim");
       });
@@ -626,7 +625,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
       expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const streamBodies: WireBody[] = [];
       const summaryBodies: WireBody[] = [];
-      const provider = startFakeProvider((body) => {
+      const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           // A compactação semântica é tentada antes do primeiro passo; falha e cai no fallback.
           summaryBodies.push(body);
@@ -740,7 +739,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
       ];
       const streamBodies: WireBody[] = [];
       const summaryBodies: WireBody[] = [];
-      const provider = startFakeProvider((body) => {
+      const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
           return Response.json({ error: { message: "resumo não esperado neste cenário" } }, { status: 400 });
@@ -883,7 +882,7 @@ describe("reasoning gigante do passo atual acima do orçamento", () => {
       // seguinte leva o pedido e o resultado pequeno íntegros, sem o reasoning que não cabe.
       const streamBodies: WireBody[] = [];
       const summaryBodies: WireBody[] = [];
-      const provider = startFakeProvider((body) => {
+      const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
           return Response.json({ error: { message: "resumo não esperado neste cenário" } }, { status: 400 });
@@ -975,7 +974,7 @@ describe("retomada de conversa salva", () => {
       ];
       const streamBodies: WireBody[] = [];
       const summaryBodies: WireBody[] = [];
-      const provider = startFakeProvider((body) => {
+      const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
           return Response.json({ error: { message: "resumo não esperado neste cenário" } }, { status: 400 });
@@ -1137,7 +1136,7 @@ describe("retomada de conversa salva", () => {
       ];
       const streamBodies: WireBody[] = [];
       const summaryBodies: WireBody[] = [];
-      const provider = startFakeProvider((body) => {
+      const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
           return Response.json({

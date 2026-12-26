@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "vitest";
+import { sleep } from "./helpers/node.js";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { completeHistory, conversationTitle, ConversationStore, type ConversationBody } from "../src/services/conversations.js";
@@ -68,8 +69,8 @@ describe("conversation history on disk", () => {
     writeFileSync(join(dir, "fora.jsonl"), "{}\n{}\n");
     const store = new ConversationStore(join(dir, "sessions"));
     for (const id of ["../fora", "..\\fora", "C:\\Windows\\win", "A", ""]) {
-      expect(store.load(id)).rejects.toThrow();
-      expect(store.remove(id)).rejects.toThrow();
+      await expect(store.load(id)).rejects.toThrow();
+      await expect(store.remove(id)).rejects.toThrow();
     }
     expect(existsSync(join(dir, "fora.jsonl"))).toBe(true);
   });
@@ -130,7 +131,7 @@ describe("session with saved conversations", () => {
     const session = new AgentSession(CONFIG, {}, { store: new ConversationStore(dir), stream: echoStream() });
     await session.send("oi");
     const file = join(dir, `${session.getState().conversationId}.jsonl`);
-    expect(await Bun.file(file).text()).not.toContain(CONFIG.apiKey);
+    expect(readFileSync(file, "utf8")).not.toContain(CONFIG.apiKey);
   });
 
   test("an empty conversation is not saved, and starting one clears the screen and the tasks", async () => {
@@ -158,7 +159,7 @@ describe("session with saved conversations", () => {
     };
     const session = new AgentSession(CONFIG, {}, { store: new ConversationStore(dir), stream });
     const turn = session.send("demorado");
-    while (!release) await Bun.sleep(1); // a fixed wait is too short on a busy machine
+    while (!release) await sleep(1); // a fixed wait is too short on a busy machine
     session.newConversation();
     expect(await session.resumeConversation("x")).toBe(false);
     await session.deleteConversation("x");
@@ -180,7 +181,7 @@ describe("session with saved conversations", () => {
     };
     const session = new AgentSession(CONFIG, {}, { store, stream });
     const turn = session.send("fechando");
-    while (!waiting) await Bun.sleep(1);
+    while (!waiting) await sleep(1);
     await session.close();
     await turn;
     const [saved] = (await store.list()).items;
@@ -246,7 +247,7 @@ class SlowStore extends ConversationStore {
 
 /** Waits for the turn to be over on the screen, with `count` messages; its save may still be held. */
 async function turnShown(session: AgentSession, count: number): Promise<void> {
-  while (session.getState().streaming || session.getState().messages.length < count) await Bun.sleep(1);
+  while (session.getState().streaming || session.getState().messages.length < count) await sleep(1);
 }
 
 describe("saving while the user switches conversations", () => {

@@ -1,4 +1,6 @@
 import { Terminal } from "@xterm/headless";
+import { spawn, type IPty } from "@lydell/node-pty";
+import { sleep } from "./node.js";
 
 const KEYS: Record<string, string> = {
   Enter: "\r",
@@ -14,18 +16,17 @@ const KEYS: Record<string, string> = {
 /** A program in a Windows pseudoconsole, and what its window would show. Does the job of tmux. */
 export class ConsoleScreen {
   private readonly view = new Terminal({ cols: 100, rows: 30, allowProposedApi: true });
-  private readonly child: Bun.Subprocess;
+  private readonly child: IPty;
+  private code: number | null = null;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(command: string[], cwd: string, env: Record<string, string>) {
     const view = this.view;
-    this.child = Bun.spawn(command, {
-      cwd,
-      env: { ...process.env, ...env },
-      terminal: { cols: 100, rows: 30, data: (_terminal, data) => view.write(data) },
-    });
+    this.child = spawn(command[0]!, command.slice(1), { cols: 100, rows: 30, cwd, env: { ...process.env, ...env } });
+    this.child.onData((data) => view.write(data));
+    this.child.onExit(({ exitCode }) => { this.code = exitCode; });
     // The pseudoconsole asks the terminal things (cursor position), and waits for the answer.
-    view.onData((data) => this.child.terminal?.write(data));
+    view.onData((data) => { if (!this.ended) this.child.write(data); });
   }
 
   text(): string {
@@ -34,7 +35,7 @@ export class ConsoleScreen {
   }
 
   get exitCode(): number | null {
-    return this.child.exitCode;
+    return this.code;
   }
 
   get ended(): boolean {
@@ -51,7 +52,7 @@ export class ConsoleScreen {
     // Like a person, only sends what is already in the box.
     const box = `│ ${text}`;
     this.queue = this.queue.then(async () => {
-      for (let i = 0; i < 200 && !this.text().includes(box); i++) await Bun.sleep(25);
+      for (let i = 0; i < 200 && !this.text().includes(box); i++) await sleep(25);
     });
     this.press("Enter");
   }
@@ -67,14 +68,13 @@ export class ConsoleScreen {
 
   close(): void {
     if (!this.ended) this.child.kill();
-    this.child.terminal?.close();
   }
 
   /** One at a time with a pause: keys that arrive together are a paste. */
   private send(data: string): void {
     this.queue = this.queue.then(async () => {
-      if (!this.ended) this.child.terminal?.write(data);
-      await Bun.sleep(50);
+      if (!this.ended) this.child.write(data);
+      await sleep(50);
     });
   }
 }

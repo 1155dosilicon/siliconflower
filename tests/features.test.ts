@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "vitest";
+import { TS, importPath, start } from "./helpers/node.js";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationStore, cleanTitle, type ConversationBody } from "../src/services/conversations.js";
@@ -100,7 +101,7 @@ describe("files attached in the interface", () => {
     expect(sent.media![0]!.path).toMatch(/uploads.*print_da_tela\.png$/);
     expect(session.getState().messages[0]!.content).toContain("[anexo: print da tela.png]");
     const file = readdirSync(dir).find((f) => f.endsWith(".jsonl"))!;
-    expect(await Bun.file(join(dir, file)).text()).not.toContain(PNG);
+    expect(readFileSync(join(dir, file), "utf8")).not.toContain(PNG);
   });
 
   test("only attachments, no text, is a valid message", async () => {
@@ -151,19 +152,20 @@ describe("background tasks in the interface", () => {
 
 describe("MCP servers", () => {
   const serverScript = (dir: string) => {
-    const file = join(dir, "server.ts");
-    const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+    const file = join(dir, "server.mts");
+    const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
     writeFileSync(file, `
-import { McpServer } from ${JSON.stringify(join(sdk, "server", "mcp.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
-import { WebStandardStreamableHTTPServerTransport } from ${JSON.stringify(join(sdk, "server", "webStandardStreamableHttp.js"))};
+import { McpServer } from ${JSON.stringify(importPath(sdk, "server", "mcp.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
+import { WebStandardStreamableHTTPServerTransport } from ${JSON.stringify(importPath(sdk, "server", "webStandardStreamableHttp.js"))};
+import { serve } from ${JSON.stringify(importPath(import.meta.dirname, "helpers", "node.ts"))};
 const make = () => {
   const server = new McpServer({ name: "teste", version: "1.0.0" });
   server.registerTool("pid", { description: "pid do servidor" }, async () => ({ content: [{ type: "text", text: String(process.pid) }] }));
   return server;
 };
 if (process.argv[2] === "http") {
-  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+  const http = await serve({ async fetch(req) {
     if (req.headers.get("x-chave") !== "segredo") return new Response("nao", { status: 401 });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     await make().connect(transport);
@@ -179,7 +181,7 @@ if (process.argv[2] === "http") {
 
   test("a server that died is started again before the next call", async () => {
     const mcp = new McpManager();
-    const tools = await mcp.connectAll({ local: { command: process.execPath, args: ["run", serverScript(tempDir())] } });
+    const tools = await mcp.connectAll({ local: { command: process.execPath, args: [...TS, serverScript(tempDir())] } });
     try {
       expect(mcp.connectFailures()).toEqual([]);
       expect(tools.length).toBe(1);
@@ -196,12 +198,10 @@ if (process.argv[2] === "http") {
   }, 30_000);
 
   test("a remote server is reached by HTTP, with its headers", async () => {
-    const child = Bun.spawn([process.execPath, "run", serverScript(tempDir()), "http"], { stdout: "pipe", stderr: "ignore" });
+    const child = start([process.execPath, ...TS, serverScript(tempDir()), "http"]);
     const mcp = new McpManager();
     try {
-      const reader = child.stdout.getReader();
-      const port = Number(new TextDecoder().decode((await reader.read()).value).trim());
-      reader.releaseLock();
+      const port = Number((await child.firstOutput()).trim());
       const url = `http://127.0.0.1:${port}/mcp`;
       const tools = await mcp.connectAll({ remoto: { url, headers: { "x-chave": "segredo" } }, semChave: { url } });
       expect(mcp.connectFailures().map((f) => f.server)).toEqual(["semChave"]);

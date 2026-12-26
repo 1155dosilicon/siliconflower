@@ -1,4 +1,4 @@
-import { describe, expect, test, afterEach } from "bun:test";
+import { describe, expect, test, afterEach } from "vitest";
 import { smartEditFile } from "../src/services/smart-edit.js";
 import { writeFile, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";

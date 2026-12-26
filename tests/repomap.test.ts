@@ -1,4 +1,4 @@
-import { describe, expect, test, afterEach } from "bun:test";
+import { describe, expect, test, afterEach } from "vitest";
 import { generateRepoMap, findSymbolInRepo, extractSymbols } from "../src/services/repomap.js";
 import { writeFile, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";

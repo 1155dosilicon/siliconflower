@@ -9,6 +9,9 @@
     "linux",
     "win32"
   ],
+  "engines": {
+    "node": ">=24"
+  },
   "type": "module",
   "license": "MIT",
   "author": "1155dosilicon",
@@ -32,31 +35,39 @@
     "glm",
     "reasoning",
     "tools",
-    "bun"
+    "nodejs"
   ],
   "bin": {
     "siliconflower": "bin/siliconflower.js"
   },
   "scripts": {
-    "start": "bun run src/index.tsx",
-    "dev": "bun run src/index.tsx",
-    "build": "bun run build.ts",
+    "start": "tsx src/index.tsx",
+    "dev": "tsx src/index.tsx",
+    "build": "tsx build.ts",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "install:bin": "node scripts/install-bin.js",
-    "release": "bun scripts/release.ts"
+    "release": "tsx scripts/release.ts"
   },
   "dependencies": {
     "@inquirer/prompts": "^7.2.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "commander": "^12.1.0",
     "cross-spawn": "^7.0.6",
+    "koffi": "^3.5.1",
     "openai": "^4.73.0",
-    "tsx": "^4.19.2"
+    "tsx": "^4.19.2",
+    "undici": "^7.30.5"
   },
   "devDependencies": {
+    "@lydell/node-pty": "^1.1.0",
     "@types/cross-spawn": "^6.0.6",
+    "@types/node": "^24.19.5",
     "@xterm/headless": "^6.0.0",
-    "bun-types": "^1.2.0",
-    "typescript": "^5.7.2"
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6",
+    "resedit": "^3.1.1",
+    "typescript": "^5.7.2",
+    "vitest": "^5.1.2"
   }
 }

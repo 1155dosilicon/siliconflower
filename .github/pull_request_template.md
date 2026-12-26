@@ -4,7 +4,7 @@
 
 ## Checklist
 
-- [ ] `bun run typecheck` e `bun test` passam
+- [ ] `npm run typecheck` e `npm test` passam
 - [ ] Teste novo ou atualizado (bug corrigido ganha teste em `tests/regressions.test.ts`)
 - [ ] Uma linha por item em `CHANGELOG.md`, seção `[Unreleased]`
 - [ ] Docs conferidas, mesmo que não precisem mudar:

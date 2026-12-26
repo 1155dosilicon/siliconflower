@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServerConfig } from "../../src/types.js";
 import { isWin } from "./processes.js";
+import { TS, TS_LINE, sleep } from "./node.js";
 
 /** How the fake server misbehaves; read again on every request, so a test can change it. */
 export interface FakeMcpControl {
@@ -34,15 +35,15 @@ export function fakeMcp(opts: { tools?: number; ignoreEof?: boolean; shell?: boo
   writeFileSync(control, "{}");
   writeFileSync(pids, "");
   const script = join(dir, "server.cmd");
-  if (opts.shell && isWin) writeFileSync(script, `@"${process.execPath}" "${import.meta.path}"\r\n`);
+  if (opts.shell && isWin) writeFileSync(script, `@"${process.execPath}" ${TS_LINE} "${import.meta.filename}"\r\n`);
   const spawned = () => readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number);
   const alive = () => spawned().filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
   const kill = () => { for (const pid of alive()) process.kill(pid, "SIGKILL"); };
   const env = { FAKE_MCP_DIR: dir, FAKE_MCP_TOOLS: String(opts.tools ?? 2), ...(opts.ignoreEof ? { FAKE_MCP_IGNORE_EOF: "1" } : {}) };
   return {
     config: opts.shell
-      ? { ...(isWin ? { command: script, args: [] } : { command: "sh", args: ["-c", `"${process.execPath}" "${import.meta.path}"; true`] }), env }
-      : { command: process.execPath, args: [import.meta.path], env },
+      ? { ...(isWin ? { command: script, args: [] } : { command: "sh", args: ["-c", `"${process.execPath}" ${TS_LINE} "${import.meta.filename}"; true`] }), env }
+      : { command: process.execPath, args: [...TS, import.meta.filename], env },
     control: (value) => writeFileSync(control, JSON.stringify(value)),
     spawned,
     alive,
@@ -61,7 +62,7 @@ function serve(dir: string): void {
     if (m.id === undefined) return;
     const { id } = m;
     const control = JSON.parse(readFileSync(join(dir, "control.json"), "utf8")) as FakeMcpControl;
-    if (control.slowMs?.[m.method]) await Bun.sleep(control.slowMs[m.method]!);
+    if (control.slowMs?.[m.method]) await sleep(control.slowMs[m.method]!);
     if (control.hang?.includes(m.method)) return;
     if (control.fail?.includes(m.method)) return send({ id, error: { code: -32603, message: `falha em ${m.method}` } });
     if (m.method === "initialize") {

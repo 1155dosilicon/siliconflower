@@ -1,8 +1,9 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { configFile } from "../src/config.js";
+import { applyNetworkSettings } from "../src/network.js";
 import { formatDoctorReport, runDoctor, type DoctorReport } from "../src/doctor.js";
 import { getWorkspaceDataDir } from "../src/fs-util.js";
 import { checkProvider } from "../src/provider-check.js";
@@ -703,6 +704,7 @@ async function withOfficialProvider(run: (provider: FakeProvider) => Promise<voi
   process.env.http_proxy = `http://127.0.0.1:${port}`;
   delete process.env.NO_PROXY;
   delete process.env.no_proxy;
+  applyNetworkSettings();
   try {
     await run(provider);
   } finally {
@@ -710,6 +712,7 @@ async function withOfficialProvider(run: (provider: FakeProvider) => Promise<voi
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    applyNetworkSettings();
     await provider.close();
   }
 }

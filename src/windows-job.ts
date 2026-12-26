@@ -1,43 +1,52 @@
-import { createRequire } from "node:module";
+import { loadKoffi } from "./koffi-native.js";
 
 /**
  * Windows has no process groups: a Job Object plays their part. Whatever a process of the job
  * starts is in the job too, even after its parent is gone, so the whole tree can be counted and
- * ended. Bun has a job of its own around these, which ends with it: nothing outlives siliconflower,
- * even if it is killed. Without Bun (the source on Node) there is no FFI, and `shell.ts` uses taskkill.
+ * ended. The system closes the job when siliconflower ends, and that ends whatever is in it: nothing
+ * outlives siliconflower, even if it is killed. If koffi does not load, `shell.ts` uses taskkill.
  */
 interface Kernel32 {
-  CreateJobObjectW(attributes: null, name: null): number | null;
-  OpenProcess(access: number, inherit: number, pid: number): number | null;
-  AssignProcessToJobObject(job: number, process: number): number;
-  TerminateJobObject(job: number, exitCode: number): number;
-  QueryInformationJobObject(job: number, kind: number, info: Uint8Array, size: number, returned: null): number;
-  CloseHandle(handle: number): number;
+  CreateJobObjectW(attributes: null, name: null): Handle | null;
+  SetInformationJobObject(job: Handle, kind: number, info: Uint8Array, size: number): number;
+  OpenProcess(access: number, inherit: number, pid: number): Handle | null;
+  AssignProcessToJobObject(job: Handle, process: Handle): number;
+  TerminateJobObject(job: Handle, exitCode: number): number;
+  QueryInformationJobObject(job: Handle, kind: number, info: Uint8Array, size: number, returned: null): number;
+  CloseHandle(handle: Handle): number;
 }
+type Handle = bigint;
+
+const PROTOTYPES: Record<keyof Kernel32, string> = {
+  CreateJobObjectW: "void* __stdcall CreateJobObjectW(void*, void*)",
+  SetInformationJobObject: "int __stdcall SetInformationJobObject(void*, int, uint8_t*, uint32_t)",
+  OpenProcess: "void* __stdcall OpenProcess(uint32_t, int, uint32_t)",
+  AssignProcessToJobObject: "int __stdcall AssignProcessToJobObject(void*, void*)",
+  TerminateJobObject: "int __stdcall TerminateJobObject(void*, uint32_t)",
+  QueryInformationJobObject: "int __stdcall QueryInformationJobObject(void*, int, _Out_ uint8_t*, uint32_t, void*)",
+  CloseHandle: "int __stdcall CloseHandle(void*)",
+};
 
 const PROCESS_TERMINATE_AND_SET_QUOTA = 0x0101;
 const BASIC_ACCOUNTING = 1;
 const BASIC_ACCOUNTING_SIZE = 48;
 const ACTIVE_PROCESSES_OFFSET = 40;
+/** JOBOBJECT_EXTENDED_LIMIT_INFORMATION with only KILL_ON_JOB_CLOSE. */
+const EXTENDED_LIMITS = 9;
+const KILL_ON_CLOSE = new Uint8Array(144);
+new DataView(KILL_ON_CLOSE.buffer).setUint32(16, 0x2000, true);
 
 let kernel: Kernel32 | null | undefined;
 /** Jobs that may still have a process, by the PID that started each one. */
-const jobs = new Map<number, number>();
+const jobs = new Map<number, Handle>();
 
 function kernel32(): Kernel32 | null {
   if (kernel !== undefined) return kernel;
   kernel = null;
-  if (process.platform !== "win32" || !process.versions.bun) return kernel;
+  if (process.platform !== "win32") return kernel;
   try {
-    const { dlopen } = createRequire(import.meta.url)("bun:ffi") as typeof import("bun:ffi");
-    kernel = dlopen("kernel32.dll", {
-      CreateJobObjectW: { args: ["ptr", "ptr"], returns: "ptr" },
-      OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
-      AssignProcessToJobObject: { args: ["ptr", "ptr"], returns: "i32" },
-      TerminateJobObject: { args: ["ptr", "u32"], returns: "i32" },
-      QueryInformationJobObject: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
-      CloseHandle: { args: ["ptr"], returns: "i32" },
-    }).symbols as unknown as Kernel32;
+    const library = loadKoffi().load("kernel32.dll");
+    kernel = Object.fromEntries(Object.entries(PROTOTYPES).map(([name, prototype]) => [name, library.func(prototype)])) as unknown as Kernel32;
   } catch {
     /* taskkill it is */
   }
@@ -48,11 +57,13 @@ function kernel32(): Kernel32 | null {
 export function adoptProcess(pid: number): void {
   const k = kernel32();
   if (!k) return;
-  release(pid); // the number of a process that ended may come back
   // At the `exit` event the job still counts the process: the ones left from before go now.
   for (const old of [...jobs.keys()]) jobAlive(old);
+  // The number of a process that ended may come back. What it left running goes on: its job stays open.
+  jobs.delete(pid);
   const job = k.CreateJobObjectW(null, null);
   if (!job) return;
+  k.SetInformationJobObject(job, EXTENDED_LIMITS, KILL_ON_CLOSE, KILL_ON_CLOSE.length);
   const handle = k.OpenProcess(PROCESS_TERMINATE_AND_SET_QUOTA, 0, pid);
   const adopted = handle ? k.AssignProcessToJobObject(job, handle) : 0;
   if (handle) k.CloseHandle(handle);

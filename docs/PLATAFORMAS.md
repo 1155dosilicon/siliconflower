@@ -8,8 +8,8 @@ O Siliconflower suporta **Linux e Windows em x86_64**, como programa de terminal
 | :--- | :--- |
 | Arquitetura | `x86_64` (sem ARM nem 32 bits) |
 | CPU | SSE4.2 (Intel 2008 / AMD 2011 em diante) |
-| glibc | 2.17+ |
-| Kernel | 3.10+ (5.6+ recomendado pelo Bun) |
+| glibc | 2.28+ (Debian 10, Ubuntu 18.10, RHEL 8 em diante) |
+| Kernel | 4.18+ |
 | Shell | `$SHELL` (ou `/bin/bash`) aceitando `-c` |
 | Terminal | com cores e UTF-8 |
 
@@ -23,7 +23,7 @@ Opcionais, cada um para uma coisa:
 | `pkexec` | comandos de administrador | o agente não os executa |
 | `typescript-language-server`, `rust-analyzer`, `clangd`, `pyright`/`basedpyright`, `gopls` | erros novos depois de cada edição | a edição funciona, sem o aviso |
 
-Para compilar: Bun e Rust.
+Para compilar: Node.js 24 ou mais novo e Rust. O binário pronto não precisa de nenhum dos dois.
 
 ## Requisitos no Windows
 
@@ -33,7 +33,7 @@ Para compilar: Bun e Rust.
 | Shell | Windows PowerShell 5.1, que já vem no sistema |
 | Terminal | Windows Terminal (recomendado) ou o console comum |
 
-`git`, `rg` e os servidores de linguagem são opcionais, como no Linux. Copiar e colar não precisam de programa. Para compilar: Bun e Rust (`msvc` ou `gnullvm`).
+`git`, `rg` e os servidores de linguagem são opcionais, como no Linux. Copiar e colar não precisam de programa. Para compilar: Node.js 24 ou mais novo e Rust (`msvc` ou `gnullvm`).
 
 ## O que muda no Windows
 
@@ -56,4 +56,4 @@ O `-ExecutionPolicy Bypass` com que os comandos rodam vale só para aquele proce
 - **Execução de comandos (`src/shell.ts`)**: `$SHELL -c` não interativo e sem login (não carrega `.bashrc`/`.zshrc`/`.profile`). Cada comando roda em grupo de processos próprio (`detached: true`); em timeout ou cancelamento, `killProcessTree` envia `SIGTERM` ao grupo (`-pid`) e `SIGKILL` após 2 s.
 - **Permissões (`src/config.ts`, `src/doctor.ts`)**: `config.json` é gravado atomicamente com permissão `0600` (seguindo links simbólicos); `siliconflower doctor --fix` aplica `0700` à pasta de dados (`~/.siliconflower`).
 - **Sinais**: `SIGINT`, `SIGTERM` e `SIGHUP` encerram a CLI, o `run` e o servidor MCP limpando hooks, conexões MCP e tarefas em background.
-- **Build e instalação**: `bun run build` gera `dist/siliconflower` (`bun-linux-x64`); `npm run install:bin` (via `scripts/install.sh`) copia para `~/.local/bin/siliconflower`.
+- **Build e instalação**: `npm run build` gera `dist/siliconflower` (uma cópia do Node que rodou o build, com o programa dentro); `npm run install:bin` (via `scripts/install.sh`) copia para `~/.local/bin/siliconflower`.

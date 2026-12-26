@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
+import { serve } from "./helpers/node.js";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -80,7 +81,7 @@ describe("subagent service", () => {
 
   test("refuses a follow-up while the subagent is still working", async () => {
     // A provider that never answers keeps the background subagent running.
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
+    const server = await serve({ fetch: () => new Promise<Response>(() => {}) });
     try {
       const started = await runSubagentTask({
         config: { ...mockConfig, baseURL: `http://127.0.0.1:${server.port}/v1` },

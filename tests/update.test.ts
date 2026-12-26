@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "vitest";
+import { sleep, start } from "./helpers/node.js";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -161,20 +162,20 @@ describe("Fase 7 — versão e checksums", () => {
 });
 
 describe("Fase 7 — upgrade do binário", () => {
-  test("recusa quando roda pelo código-fonte (executável é o bun)", async () => {
+  test("recusa quando roda pelo código-fonte (executável é o node)", async () => {
     const server = await startReleaseServer({ version: "0.20.0" });
-    expect(runningFromSource("/usr/local/bin/bun")).toBe(true);
+    expect(runningFromSource("/usr/local/bin/node")).toBe(true);
     expect(runningFromSource("/usr/local/bin/siliconflower")).toBe(false);
     const res = await runUpgrade({
       apiUrl: server.apiUrl,
       yes: true,
       currentVersion: "0.19.0",
-      execPath: "/usr/local/bin/bun",
+      execPath: "/usr/local/bin/node",
     });
     expect(res.ok).toBe(false);
     expect(res.exitCode).toBe(1);
     expect(res.messages.join("\n")).toContain("código-fonte");
-    expect(res.messages.join("\n")).toContain("git pull && bun install && bun run build");
+    expect(res.messages.join("\n")).toContain("git pull && npm ci && npm run build");
     expect(server.hits.binary).toBe(0);
   });
 
@@ -258,7 +259,7 @@ describe("Fase 7 — upgrade do binário", () => {
     const ping = join(process.env.SystemRoot!, "System32", "PING.EXE");
     const open = [binary, `${binary}.old`].map((path) => {
       copyFileSync(ping, path);
-      return Bun.spawn([path, "-n", "60", "127.0.0.1"], { stdout: "ignore", stderr: "ignore" });
+      return start([path, "-n", "60", "127.0.0.1"], { stdio: "ignore" });
     });
     const upgrade = () => runUpgrade({ apiUrl: server.apiUrl, yes: true, currentVersion: "0.19.0", execPath: binary });
     try {
@@ -269,7 +270,7 @@ describe("Fase 7 — upgrade do binário", () => {
       for (const child of open) child.kill();
       await Promise.all(open.map((child) => child.exited));
     }
-    await Bun.sleep(300);
+    await sleep(300);
     expect(await upgrade()).toMatchObject({ ok: true });
     expect(readdirSync(dir).sort()).toEqual(["siliconflower.exe", "siliconflower.exe.old"]);
   }, 30_000);

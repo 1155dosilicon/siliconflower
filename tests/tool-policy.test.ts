@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { hasReadOnlyUse, isToolAllowedInMode } from "../src/tool-policy.js";
 
 describe("tool policy", () => {

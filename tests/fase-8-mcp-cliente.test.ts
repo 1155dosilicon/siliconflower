@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { TS, importPath } from "./helpers/node.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,26 +21,26 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const sdk = join(import.meta.dir, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
+const sdk = join(import.meta.dirname, "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm");
 let mockServerFile = "";
 let mockDir = "";
 
 beforeAll(() => {
   const dir = mkdtempSync(join(tmpdir(), "sf-fase8-mcp-mock-"));
   mockDir = dir;
-  mockServerFile = join(dir, "mock-fase8.ts");
+  mockServerFile = join(dir, "mock-fase8.mts");
   writeFileSync(
     mockServerFile,
     `
-import { Server } from ${JSON.stringify(join(sdk, "server", "index.js"))};
-import { StdioServerTransport } from ${JSON.stringify(join(sdk, "server", "stdio.js"))};
+import { Server } from ${JSON.stringify(importPath(sdk, "server", "index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(importPath(sdk, "server", "stdio.js"))};
 import {
   CallToolRequestSchema,
   CompleteResultSchema,
   ListPromptsRequestSchema,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
-} from ${JSON.stringify(join(sdk, "types.js"))};
+} from ${JSON.stringify(importPath(sdk, "types.js"))};
 
 const server = new Server(
   { name: "mock-fase8", version: "1.0.0" },
@@ -140,7 +141,7 @@ afterAll(() => {
 });
 
 function serverConfig(extra: Record<string, unknown> = {}) {
-  return { command: process.execPath, args: ["run", mockServerFile], timeoutMs: 30_000, ...extra };
+  return { command: process.execPath, args: [...TS, mockServerFile], timeoutMs: 30_000, ...extra };
 }
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

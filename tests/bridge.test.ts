@@ -1,4 +1,5 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "vitest";
+import { TS, sleep } from "./helpers/node.js";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { SLASH_COMMANDS } from "../src/cli/commands.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
 import { isWin, processIds } from "./helpers/processes.js";
 
-const ENTRY = join(import.meta.dir, "..", "src", "index.tsx");
+const ENTRY = join(import.meta.dirname, "..", "src", "index.tsx");
 const dirs: string[] = [];
 const open: { close: () => Promise<void> }[] = [];
 
@@ -80,7 +81,7 @@ async function start(scripts: FakeScript[], config: Record<string, unknown> = {}
 }
 
 function spawnBridge(project: string, dataDir: string, home: string, fake: FakeProvider, args: string[] = []): Bridge {
-  const child = spawn(process.execPath, [ENTRY, ...args, "bridge"], {
+  const child = spawn(process.execPath, [...TS, ENTRY, ...args, "bridge"], {
     cwd: project,
     env: {
       ...process.env,
@@ -296,7 +297,7 @@ describe("bridge: permissões", () => {
     await b.next("turn_end", (e) => e.cancelled);
     // The refusal of the late answer can come before or after the end of the turn.
     const refused = () => b.events.some((e) => e.type === "note" && e.text.includes("chegou tarde"));
-    for (let i = 0; i < 500 && !refused(); i++) await Bun.sleep(10);
+    for (let i = 0; i < 500 && !refused(); i++) await sleep(10);
     expect(refused()).toBe(true);
     expect(readdirSync(b.project)).toEqual([]);
   }, 30_000);
@@ -316,7 +317,7 @@ describe("bridge: permissões", () => {
 });
 
 describe("bridge: comandos", () => {
-  const FALSO = { mcpServers: { falso: { command: process.execPath, args: [join(import.meta.dir, "helpers", "mcp-falso.ts")] } } };
+  const FALSO = { mcpServers: { falso: { command: process.execPath, args: [...TS, join(import.meta.dirname, "helpers", "mcp-falso.ts")] } } };
   let id = 100;
   /** Runs a slash command and returns what it wrote, without the colors. */
   const run = async (b: Bridge, text: string) => {
@@ -528,7 +529,7 @@ describe("bridge: comandos", () => {
   test("motor religado volta com o modo, o agente e as permissões que valiam", async () => {
     const b = await start([], { bypassPermissions: true });
     const restore = { model: "outro", level: "low", mode: "plano", agent: null, bypass: false };
-    const child = spawn(process.execPath, [ENTRY, "bridge", "--restore", JSON.stringify(restore)], {
+    const child = spawn(process.execPath, [...TS, ENTRY, "bridge", "--restore", JSON.stringify(restore)], {
       cwd: b.project,
       env: { ...process.env, HOME: tempDir(), SILICONFLOWER_DATA_DIR: b.dataDir, SILICONFLOWER_NO_UPDATE_CHECK: "1" },
       stdio: ["pipe", "pipe", "pipe"],
@@ -566,7 +567,7 @@ describe("bridge: fim", () => {
   test("sem configuração, sai com a explicação em vez de esperar uma resposta", async () => {
     const dataDir = tempDir();
     mkdirSync(dataDir, { recursive: true });
-    const r = spawnSync(process.execPath, [ENTRY, "bridge"], {
+    const r = spawnSync(process.execPath, [...TS, ENTRY, "bridge"], {
       cwd: tempDir(),
       env: { PATH: process.env.PATH, HOME: tempDir(), SILICONFLOWER_DATA_DIR: dataDir },
       encoding: "utf8",

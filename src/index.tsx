@@ -1,4 +1,3 @@
-#!/usr/bin/env bun
 import { Command, CommanderError, Option } from "commander";
 import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow } from "./config.js";
 import { ensureConfig, runSetup } from "./wizard.js";
@@ -15,9 +14,12 @@ import { findProject, markerIn, resolveWorkspaceRoot, DEFAULT_MARKER, PROJECT_TE
 import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { APP_VERSION } from "./version.js";
+import { applyNetworkSettings } from "./network.js";
 import type { SessionQuestion } from "./session.js";
 import type { BridgeRestore } from "./bridge.js";
 import type { ProjectMcpProposal } from "./mcp-project.js";
+
+applyNetworkSettings();
 
 const program = new Command();
 // Thrown instead of exiting (subcommands inherit it), so `run --json` can report a bad option too.
@@ -189,8 +191,7 @@ program
         await settleWithin(Promise.allSettled([session.close(), session.killAllBackgroundTasks()]), 5_000);
       }
       // Flushed before process.exit, which is needed: an MCP handle could keep the process running.
-      // The callback of the write itself: in Bun, the one of an empty write comes before the rest
-      // is out, and a slow reader got the JSON cut at 64 KB.
+      // The callback of the write itself: a slow reader must not get the JSON cut.
       await flushed;
       process.exit(exitCode);
     } catch (error) {

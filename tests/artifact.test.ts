@@ -1,4 +1,4 @@
-import { describe, expect, test, afterAll } from "bun:test";
+import { describe, expect, test, afterAll } from "vitest";
 import { createArtifact, readArtifact, listArtifacts, deleteArtifact } from "../src/services/artifact.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";

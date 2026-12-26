@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { checkProvider } from "../src/provider-check.js";
 import { resolveModelPrice } from "../src/cost.js";
 import { contextWindowFor, modelSpec } from "../src/providers/catalog.js";

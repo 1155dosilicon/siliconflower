@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { htmlToMarkdown, isPrivateAddress, lookupAll, parseDuckDuckGoHtml, webFetch } from "../src/services/web.js";
 
 describe("web fetch and markdown conversion", () => {
