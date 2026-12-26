@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { hasRootProcess, runProgram, runShell, withoutSecrets } from "../src/shell.js";
-import { htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
+import { githubLimitHint, htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
 import { buildOpenAIMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
@@ -3661,6 +3661,38 @@ describe("erros do provedor", () => {
       server.close();
     }
   }, 20_000);
+
+  test("conexão que não abre a tempo é repetida e explicada", async () => {
+    const timedOut = () =>
+      Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("Connect Timeout Error"), { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" }),
+      });
+    const provider = await startFakeProvider([{ kind: "text", text: "voltou" }]);
+    const spy = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(timedOut());
+    const statuses: string[] = [];
+    try {
+      const session = new AgentSession(config(provider.baseURL), {}, { cwd: tmpdir() });
+      session.onStreamEvent((event) => { if (event.type === "retry") statuses.push(event.message); });
+      await session.send("oi");
+      expect(statuses[0]).toContain("sem conexão com o provedor");
+      expect(session.getState().error).toBeNull();
+      expect(session.getState().messages.at(-1)!.content).toBe("voltou");
+    } finally {
+      spy.mockRestore();
+      await provider.close();
+    }
+    expect(enrichError({ message: "Request timed out.", cause: timedOut() }, config("http://x/v1"))).toContain("demorou demais para abrir");
+    const byWindows = { message: "Request timed out.", cause: { message: "fetch failed", cause: { code: "ETIMEDOUT", syscall: "connect" } } };
+    expect(enrichError(byWindows, config("http://x/v1"))).toContain("demorou demais para abrir");
+    expect(enrichError({ message: "read ETIMEDOUT", code: "ETIMEDOUT", syscall: "read" }, config("http://x/v1"))).toContain("caiu antes do fim");
+  }, 20_000);
+
+  test("web_fetch indica o gh só quando a cota da API do GitHub acaba", () => {
+    const reply = (status: number, remaining: string) => new Response(null, { status, headers: { "x-ratelimit-remaining": remaining } });
+    expect(githubLimitHint("https://api.github.com/repos/a/b", reply(403, "0"))).toContain("gh api");
+    expect(githubLimitHint("https://api.github.com/repos/a/b", reply(403, "12"))).toBe("");
+    expect(githubLimitHint("https://example.com/", reply(403, "0"))).toBe("");
+  });
 
   test("falta de saldo falha na hora; cota ambígua continua sendo repetida", async () => {
     const poor = await startFakeProvider([{ kind: "error", status: 429, message: "Insufficient balance" }]);

@@ -5,12 +5,18 @@ import { Agent, EnvHttpProxyAgent, setGlobalDispatcher, type Dispatcher } from "
 const PROXY_OPTIONS = { proxyTunnel: false };
 
 /**
+ * Time to open a connection. The default of undici (10 s) is too short for a slow or busy
+ * network: the request failed before reaching a provider that was working.
+ */
+const CONNECT = { timeout: 30_000 };
+
+/**
  * Makes every `fetch` follow HTTP_PROXY, HTTPS_PROXY and NO_PROXY, which Node ignores on its own.
- * The time limits of undici are off: a model may think for minutes without sending a byte, and
+ * The other time limits of undici are off: a model may think for minutes without sending a byte, and
  * whoever calls already has limits of its own (`providers/http.ts`).
  */
 export function applyNetworkSettings(): void {
-  setGlobalDispatcher(new EnvHttpProxyAgent({ ...PROXY_OPTIONS, headersTimeout: 0, bodyTimeout: 0 }));
+  setGlobalDispatcher(new EnvHttpProxyAgent({ ...PROXY_OPTIONS, connect: CONNECT, proxyTls: CONNECT, headersTimeout: 0, bodyTimeout: 0 }));
 }
 
 function hasProxy(): boolean {

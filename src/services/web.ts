@@ -215,7 +215,7 @@ export async function webFetch(
       if (!response.ok) {
         return {
           url: targetUrl,
-          content: `Erro HTTP ${response.status}: ${response.statusText}`,
+          content: `Erro HTTP ${response.status}: ${response.statusText}${githubLimitHint(targetUrl, response)}`,
           isError: true,
         };
       }
@@ -263,6 +263,16 @@ export async function webFetch(
       isError: true,
     };
   }
+}
+
+/**
+ * web_fetch reads the GitHub API without an account (60 requests an hour per IP). The token of
+ * `gh` is never sent from here: the model chooses the URL, and a page could make it misuse it.
+ */
+export function githubLimitHint(url: string, response: Pick<Response, "status" | "headers">): string {
+  if (new URL(url).hostname !== "api.github.com") return "";
+  if (![403, 429].includes(response.status) || response.headers.get("x-ratelimit-remaining") !== "0") return "";
+  return ". A cota da API do GitHub sem login acabou: use `gh api <caminho>` com execute_command (usa o login do gh) ou leia a página em github.com";
 }
 
 const RAW_HTML_LIMIT = 3_000_000;

@@ -110,6 +110,8 @@ export function isConnectionDrop(err: unknown): boolean {
   return false;
 }
 
+const CONNECT_TIMED_OUT = "a conexão demorou demais para abrir: a internet pode estar lenta ou instável";
+
 const CONNECT_FAILURE_CODES: Record<string, string> = {
   ECONNREFUSED: "o servidor recusou a conexão ou está fora do ar",
   ConnectionRefused: "o servidor recusou a conexão ou está fora do ar",
@@ -118,15 +120,19 @@ const CONNECT_FAILURE_CODES: Record<string, string> = {
   ENETUNREACH: "a rede não está acessível: confira a internet",
   ENETDOWN: "a rede não está acessível: confira a internet",
   EHOSTUNREACH: "o servidor não está acessível: confira a internet",
+  UND_ERR_CONNECT_TIMEOUT: CONNECT_TIMED_OUT,
   FailedToOpenSocket: "não foi possível abrir a conexão: confira a internet e o baseURL",
 };
 
 /** Why the request never reached the provider (the SDK only says "Connection error."); undefined for other errors. */
 export function connectFailureReason(err: unknown): string | undefined {
-  let e = err as { code?: unknown; status?: unknown; cause?: unknown } | undefined;
+  let e = err as { code?: unknown; syscall?: unknown; errors?: unknown; status?: unknown; cause?: unknown } | undefined;
   for (let depth = 0; e && typeof e === "object" && depth < 4; depth++) {
     if (e.status !== undefined) return undefined;
     if (typeof e.code === "string" && Object.hasOwn(CONNECT_FAILURE_CODES, e.code)) return CONNECT_FAILURE_CODES[e.code];
+    // Windows gives up on its own after about 21 s. Without `connect` (or the list of addresses
+    // tried), ETIMEDOUT is an open connection that died: `isConnectionDrop`.
+    if (e.code === "ETIMEDOUT" && (e.syscall === "connect" || Array.isArray(e.errors))) return CONNECT_TIMED_OUT;
     e = e.cause as typeof e;
   }
   return undefined;
