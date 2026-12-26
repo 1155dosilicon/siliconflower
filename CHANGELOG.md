@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-26
+
 ### Alterado
 - **O siliconflower roda em Node.js, e não mais em Bun**: quem usa o binário não precisa instalar nada; para compilar ou rodar pelo código-fonte, Node 24 ou mais novo e `npm ci` (`build.ts`, `package.json`).
 - **No Linux, o binário precisa de glibc 2.28 e kernel 4.18**, que são os do Node 24; antes bastavam glibc 2.17 e kernel 3.10.
