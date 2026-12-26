@@ -1,4 +1,3 @@
-import "openai/shims/web"; // the fetch of Node, not node-fetch: same proxy and limits as the rest
 import OpenAI from "openai";
 import { log } from "../logger.js";
 import { knownSecrets, redactKnownSecrets } from "../config.js";

@@ -15,6 +15,7 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 - **O `web_fetch` conecta no IP que foi validado também ao rodar pelo código-fonte com Node** (`src/network.ts`).
 - **O binário ignora `NODE_OPTIONS`** (`build.ts`).
 - **Dependências com falhas conhecidas atualizadas**; a do `cross-spawn` permitia injetar comandos no Windows (`package.json`).
+- **SDK `openai` atualizado da 4 para a 7, e `zod` para a versão corrigida**: a anterior podia esgotar a memória ao validar listas grandes demais (`package.json`, `src/llm.ts`, `src/services/sampling.ts`).
 
 ### Corrigido
 - **Na tela antiga, Enter não troca mais o comando digitado pela sugestão anterior** quando as teclas chegam juntas: `/exit` podia virar `/mode` (`src/cli/prompt.ts`).
