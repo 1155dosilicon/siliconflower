@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-27
+
 ### Corrigido
 - **Internet lenta não derruba mais o pedido em 10 segundos**: a conexão tem até 30 segundos para abrir (cerca de 20 no Windows, limite do sistema) e, se não abrir, o pedido é repetido, com uma mensagem que explica o motivo; antes aparecia só `Request timed out.` (`src/network.ts`, `src/providers/errors.ts`).
 - **O `web_fetch` explica quando a cota da API do GitHub acaba** e indica o `gh api`, que usa o login do usuário (`src/services/web.ts`).
