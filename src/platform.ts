@@ -1,5 +1,5 @@
-import { accessSync, constants, lstatSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { accessSync, constants, existsSync, lstatSync } from "node:fs";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 
 export function isLinux(): boolean {
   return process.platform === "linux";
@@ -66,6 +66,14 @@ export function resolveProgram(name: string, env: NodeJS.ProcessEnv = process.en
 /** Like `resolveProgram`, for a direct `spawn`: a program that is missing fails as not found. */
 export function programPath(name: string): string {
   return resolveProgram(name) ?? join(systemDir(), name);
+}
+
+/** On Windows, whether there is a program to start: a missing one goes through cmd.exe, which hides the reason. */
+export function programExists(name: string, env: NodeJS.ProcessEnv, cwd: string): boolean {
+  if (!isWindows()) return true;
+  if (!/[\\/:]/.test(name)) return resolveProgram(name, env) !== undefined;
+  const path = resolve(cwd, name);
+  return [path, ...withExtensions(path)].some((file) => existsSync(file));
 }
 
 /**

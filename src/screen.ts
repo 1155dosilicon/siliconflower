@@ -26,7 +26,9 @@ export async function extractScreen(bytes: Uint8Array, dir: string): Promise<str
       await rename(temp, path);
     } catch (e) {
       await rm(temp, { force: true }).catch(() => {});
-      throw e;
+      // Another window may have put it there, and be running it, at the same moment.
+      const other = await readFile(path).catch(() => undefined);
+      if (!other || Buffer.compare(other, bytes) !== 0) throw e;
     }
   }
   for (const name of await readdir(dir)) {

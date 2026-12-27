@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import crossSpawn from "cross-spawn";
 import { dirname } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { getDefaultShell, isWindows, programPath, resolveProgram } from "./platform.js";
 import { adoptProcess, jobAlive, terminateJob } from "./windows-job.js";
 
@@ -268,7 +269,7 @@ function startProgram(file: string, args: string[], opts: ShellOptions): { child
       });
     };
 
-    const collect = (bucket: Buffer[], stream: "stdout" | "stderr") => (chunk: Buffer) => {
+    const collect = (bucket: Buffer[], stream: "stdout" | "stderr", decoder = new StringDecoder("utf8")) => (chunk: Buffer) => {
       size += chunk.length;
       if (size > maxBuffer) {
         if (!error) error = `Saída excedeu o limite de ${maxBuffer} bytes`;
@@ -278,7 +279,8 @@ function startProgram(file: string, args: string[], opts: ShellOptions): { child
       bucket.push(chunk);
       if (opts.onOutput) {
         try {
-          opts.onOutput(stream, chunk.toString("utf8"));
+          const text = decoder.write(chunk); // a letter may arrive in two chunks
+          if (text) opts.onOutput(stream, text);
         } catch {
           /* a live-output listener must never break the command */
         }

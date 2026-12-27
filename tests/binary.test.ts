@@ -1,7 +1,8 @@
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
 import { serve, sleep } from "./helpers/node.js";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,6 +11,11 @@ import { BINARY_ASSET, CHECKSUM_ASSET, runUpgrade } from "../src/update.js";
 import { ConsoleScreen } from "./helpers/console-screen.js";
 import { startFakeProvider } from "./helpers/fake-provider.js";
 import { isWin } from "./helpers/processes.js";
+
+vi.mock("node:fs/promises", async (original) => {
+  const real = await original<typeof import("node:fs/promises")>();
+  return { ...real, readFile: vi.fn(real.readFile) };
+});
 
 const ROOT = join(import.meta.dirname, "..");
 const dirs: string[] = [];
@@ -57,6 +63,27 @@ describe("tela dentro do binário", () => {
     symlinkSync(other, path);
     await extractScreen(Buffer.from("certo"), dir);
     expect([readFileSync(path, "utf8"), readFileSync(other, "utf8")]).toEqual(["certo", "não mexa"]);
+  });
+
+  test.skipIf(!isWin)("janelas abertas ao mesmo tempo usam a mesma tela", async () => {
+    const dir = join(tempDir(), "bin");
+    const bytes = readFileSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "PING.EXE"));
+    const path = await extractScreen(bytes, dir);
+    // Another window wrote it and is running it, after this one saw that it was not there.
+    const running = spawn(path, ["-n", "30", "127.0.0.1"], { stdio: "ignore", windowsHide: true });
+    try {
+      await new Promise((done) => running.once("spawn", done));
+      let first = true;
+      vi.mocked(readFile).mockImplementation(async (...args) => {
+        if (first) { first = false; throw new Error("ainda não existe"); }
+        return (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).readFile(...args);
+      });
+      expect(await extractScreen(bytes, dir)).toBe(path);
+      expect(first).toBe(false);
+    } finally {
+      vi.mocked(readFile).mockReset();
+      running.kill();
+    }
   });
 
   test.skipIf(isWin)("tela que não roda neste processador é recusada antes da troca", async () => {

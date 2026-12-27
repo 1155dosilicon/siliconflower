@@ -2,6 +2,7 @@ import { log } from "../logger.js";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { pinnedDispatcher } from "../network.js";
+import { setupFailureReason } from "../providers/errors.js";
 
 export type DnsResolver = (hostname: string, options: { all: true }) => Promise<{ address: string }[]>;
 
@@ -252,7 +253,7 @@ export async function webFetch(
   } catch (err: any) {
     const aborted = err?.name === "AbortError" || controller.signal.aborted;
     const errorMsg = !aborted
-      ? err?.message || String(err)
+      ? setupFailureReason(err) ?? (err?.message || String(err))
       : options.signal?.aborted
         ? USER_CANCELLED_MSG
         : `Tempo limite de ${timeoutMs}ms excedido`;

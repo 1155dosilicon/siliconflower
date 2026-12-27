@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import type { ChildProcess } from "node:child_process";
 import { log } from "../logger.js";
 import { pkexecExtension } from "../command-risk.js";
@@ -206,13 +207,13 @@ export class BackgroundTasks {
       const started = startShell(command, { cwd, timeout, extend: pkexecExtension(command) });
       child = started.child;
       // A server or a watcher never ends: its output so far must be readable while it runs.
-      const keepPartial = (chunk: Buffer) => {
+      const keepPartial = (decoder: StringDecoder) => (chunk: Buffer) => {
         if (taskRecord.status !== "running") return;
-        // Over the joined text: a key may arrive in two chunks.
-        taskRecord.result = redact((taskRecord.result ?? "") + chunk.toString("utf8")).slice(-MAX_PARTIAL_CHARS);
+        // Over the joined text: a key may arrive in two chunks, and so may a letter.
+        taskRecord.result = redact((taskRecord.result ?? "") + decoder.write(chunk)).slice(-MAX_PARTIAL_CHARS);
       };
-      child.stdout?.on("data", keepPartial);
-      child.stderr?.on("data", keepPartial);
+      child.stdout?.on("data", keepPartial(new StringDecoder("utf8")));
+      child.stderr?.on("data", keepPartial(new StringDecoder("utf8")));
       void started.done.then((res) => {
         taskRecord.completedAt = new Date().toISOString();
         // The process handle is no longer useful once it exits; drop it so it can be collected.

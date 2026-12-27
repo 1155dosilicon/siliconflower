@@ -4,6 +4,8 @@
  * (`{ status, message, headers, error }`), which is what the retry rules read.
  */
 
+import { INVALID_PROXY } from "../network.js";
+
 /** Rate limit or a provider-side failure: the same request usually works again a moment later. */
 export function isTransientFailure(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
@@ -124,8 +126,37 @@ const CONNECT_FAILURE_CODES: Record<string, string> = {
   FailedToOpenSocket: "não foi possível abrir a conexão: confira a internet e o baseURL",
 };
 
+const UNTRUSTED_CERTIFICATE =
+  "o certificado do servidor não é confiável: se a sua rede inspeciona HTTPS, aponte NODE_EXTRA_CA_CERTS para o certificado dela (.pem)";
+
+/** Failures that only end when someone changes the setup: repeating the request does not help. */
+const SETUP_FAILURE_CODES: Record<string, string> = {
+  SELF_SIGNED_CERT_IN_CHAIN: UNTRUSTED_CERTIFICATE,
+  DEPTH_ZERO_SELF_SIGNED_CERT: UNTRUSTED_CERTIFICATE,
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: UNTRUSTED_CERTIFICATE,
+  UNABLE_TO_GET_ISSUER_CERT: UNTRUSTED_CERTIFICATE,
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: UNTRUSTED_CERTIFICATE,
+  CERT_HAS_EXPIRED: "o certificado do servidor venceu: confira a data e a hora do computador",
+  CERT_NOT_YET_VALID: "o certificado do servidor ainda não vale: confira a data e a hora do computador",
+  ERR_TLS_CERT_ALTNAME_INVALID: "o certificado do servidor é de outro endereço: confira o endereço e o proxy",
+  [INVALID_PROXY]: "o endereço em HTTP_PROXY ou HTTPS_PROXY é inválido: use o formato http://servidor:porta",
+};
+
+/** What to change in the setup (certificate, proxy) for the request to work; undefined for other errors. */
+export function setupFailureReason(err: unknown): string | undefined {
+  let e = err as { code?: unknown; status?: unknown; cause?: unknown } | undefined;
+  for (let depth = 0; e && typeof e === "object" && depth < 4; depth++) {
+    if (e.status !== undefined) return undefined;
+    if (typeof e.code === "string" && Object.hasOwn(SETUP_FAILURE_CODES, e.code)) return SETUP_FAILURE_CODES[e.code];
+    e = e.cause as typeof e;
+  }
+  return undefined;
+}
+
 /** Why the request never reached the provider (the SDK only says "Connection error."); undefined for other errors. */
 export function connectFailureReason(err: unknown): string | undefined {
+  const setup = setupFailureReason(err);
+  if (setup) return setup;
   let e = err as { code?: unknown; syscall?: unknown; errors?: unknown; status?: unknown; cause?: unknown } | undefined;
   for (let depth = 0; e && typeof e === "object" && depth < 4; depth++) {
     if (e.status !== undefined) return undefined;

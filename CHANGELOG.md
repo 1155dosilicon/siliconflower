@@ -9,6 +9,19 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 ### Corrigido
 - **Internet lenta não derruba mais o pedido em 10 segundos**: a conexão tem até 30 segundos para abrir (cerca de 20 no Windows, limite do sistema) e, se não abrir, o pedido é repetido, com uma mensagem que explica o motivo; antes aparecia só `Request timed out.` (`src/network.ts`, `src/providers/errors.ts`).
 - **O `web_fetch` explica quando a cota da API do GitHub acaba** e indica o `gh api`, que usa o login do usuário (`src/services/web.ts`).
+- **`HTTP_PROXY=127.0.0.1:8080`, sem `http://`, funciona**; antes o programa caía ao abrir. Com um endereço inválido ele abre, e os pedidos falham explicando o motivo (`src/network.ts`).
+- **O `web_fetch` tem os mesmos 30 segundos para conectar e respeita os nomes do `NO_PROXY`** (`src/network.ts`).
+- **Certificado não confiável, vencido ou de outro endereço é explicado**, sem repetir o pedido à toa; antes aparecia só `Connection error.` (`src/providers/errors.ts`).
+- **Com um `git.cmd` no `PATH` do Windows, as ferramentas de escrita, o `/undo` e os worktrees funcionam**; antes davam `spawn EINVAL` (`src/services/snapshot.ts`, `src/services/worktree.ts`).
+- **Várias janelas abertas logo após instalar ou atualizar no Windows usam a tela nova**; antes algumas caíam na antiga (`src/screen.ts`).
+- **`siliconflower run` termina direito se quem lê o stdout fechar**; antes caía com um erro interno (`src/index.tsx`).
+- **Acentos não saem mais quebrados na saída ao vivo** de comandos e tarefas em background (`src/shell.ts`, `src/services/background-tasks.ts`).
+- **O `@arquivo` mostra nomes com acento quando o `rg` não está instalado** (`src/services/file-list.ts`).
+- **Servidor MCP com comando inexistente dá `programa não encontrado`**; no Windows aparecia `Connection closed` com texto corrompido (`src/mcp-stdio.ts`).
+- **`siliconflower config` e `ensure` sem terminal dão erro**; antes saíam com código 0 sem configurar nada (`src/wizard.ts`).
+
+### Segurança
+- **Ao rodar pelo código-fonte, o `tsconfig.json` da pasta aberta não é mais usado**: um repositório malicioso podia executar código assim que o programa abria. O binário não era afetado (`bin/loader.js`).
 
 ## [0.27.0] - 2026-12-26
 

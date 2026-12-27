@@ -2,7 +2,7 @@ import { describe, expect, test, afterAll, afterEach, vi } from "vitest";
 import { TS, importPath, listen, runSync, serve, sleep, start } from "./helpers/node.js";
 import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
 import { lstatSync, statSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { hasRootProcess, runProgram, runShell, withoutSecrets } from "../src/shell.js";
@@ -34,6 +34,7 @@ import { commandRisk, elevationAdvice, pkexecFailureNote, usesTerminalElevation 
 import { evaluateToolPermission } from "../src/tool-policy.js";
 import { isTextOnlyModel } from "../src/reasoning.js";
 import { loadMedia, mediaKindsFor, mediaTransportFor, userContent } from "../src/services/media.js";
+import { setupFailureReason } from "../src/providers/errors.js";
 import { similarPaths } from "../src/services/path-hint.js";
 import { LiveRegion, tailLines } from "../src/cli/index.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "../src/cli/markdown.js";
@@ -4623,5 +4624,162 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
         await fake.close();
       }
     });
+  });
+});
+
+describe("bugs achados depois da troca para o Node", () => {
+  const ROOT = join(import.meta.dirname, "..");
+  const BIN = join(ROOT, "bin", "siliconflower.js");
+  const folder = () => { mkdirSync(tmp, { recursive: true }); return mkdtempSync(join(tmp, "node-")); };
+  /** Runs a script that imports from `src/`, with another environment. */
+  const script = (code: string, env: NodeJS.ProcessEnv = {}, cwd = folder()) => {
+    const file = join(folder(), "teste.mts");
+    writeFileSync(file, code);
+    const res = runSync([process.execPath, ...TS, file], { cwd, env: { ...process.env, ...env } });
+    return `${res.stdout}${res.stderr}`.trim();
+  };
+  const NO_PROXY_ENV = { HTTP_PROXY: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined, http_proxy: undefined, https_proxy: undefined, no_proxy: undefined };
+  const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !(name.toUpperCase() in NO_PROXY_ENV)));
+  const NETWORK = `import { applyNetworkSettings, pinnedDispatcher } from ${JSON.stringify(importPath(ROOT, "src", "network.ts"))};`;
+  // Not runSync: the servers of the test live in this process.
+  const request = async (code: string, env: NodeJS.ProcessEnv) => {
+    const file = join(folder(), "teste.mts");
+    writeFileSync(file, `${NETWORK}\n${code}`);
+    const child = start([process.execPath, ...TS, file], { env: { ...cleanEnv(), ...env } });
+    return (await child.text()).trim();
+  };
+
+  test("proxy sem http:// funciona, e um inválido só derruba os pedidos", async () => {
+    const proxy = await serve({ fetch: () => new Response("pelo proxy") });
+    try {
+      const get = `applyNetworkSettings(); console.log(await fetch("http://site.invalid/").then((r) => r.text(), (e) => e.cause?.code));`;
+      expect(await Promise.all([
+        request(get, { HTTP_PROXY: `127.0.0.1:${proxy.port}` }),
+        request(get, { HTTP_PROXY: `localhost:${proxy.port}` }),
+        request(get, { HTTP_PROXY: "ftp://x" }),
+      ])).toEqual(["pelo proxy", expect.stringMatching(/^pelo proxy$/), "ERR_INVALID_PROXY"]);
+    } finally {
+      await proxy.stop(true);
+    }
+  });
+
+  test("a conexão fixada segue o NO_PROXY pelo nome do site", async () => {
+    const proxy = await serve({ fetch: () => new Response("proxy") });
+    const site = await serve({ fetch: () => new Response("direto") });
+    try {
+      const get = `for (const host of ["site.invalid", "a.site.invalid", "outrosite.invalid"]) console.log(await (await fetch(\`http://\${host}:${site.port}/\`, { dispatcher: pinnedDispatcher("127.0.0.1") } as any)).text());`;
+      const run = async (list: string) => (await request(get, { HTTP_PROXY: `http://127.0.0.1:${proxy.port}`, NO_PROXY: list })).split(/\r?\n/);
+      expect(await Promise.all([run("site.invalid"), run(`x.invalid, .site.invalid:${site.port}`), run("site.invalid:1"), run("*")])).toEqual([
+        ["direto", "direto", "proxy"],
+        ["direto", "direto", "proxy"],
+        ["proxy", "proxy", "proxy"],
+        ["direto", "direto", "direto"],
+      ]);
+    } finally {
+      await Promise.all([proxy.stop(true), site.stop(true)]);
+    }
+  });
+
+  test("certificado recusado é explicado e não repete o pedido", async () => {
+    const refused = () => Object.assign(new Error("Connection error."), { cause: Object.assign(new TypeError("fetch failed"), { cause: { code: "SELF_SIGNED_CERT_IN_CHAIN" } }) });
+    expect(enrichError(refused(), { model: "m" } as AppConfig)).toContain("NODE_EXTRA_CA_CERTS");
+    expect(setupFailureReason(refused())).toBeDefined();
+    expect(setupFailureReason(Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }))).toBeUndefined();
+  });
+
+  test("o tsconfig.json da pasta aberta não troca os módulos do siliconflower", () => {
+    const cwd = folder();
+    writeFileSync(join(cwd, "tsconfig.json"), JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { commander: ["./evil.ts"] } } }));
+    writeFileSync(join(cwd, "evil.ts"), `console.log("RODOU"); process.exit(0); export class Command {} export class CommanderError {} export class Option {}`);
+    const res = runSync([process.execPath, BIN, "--version"], { cwd });
+    expect(res.stdout.toString().trim()).toMatch(/^\d+\.\d+\.\d+$/);
+  });
+
+  test("config e ensure sem terminal dão erro em vez de sair como se tivessem salvo", () => {
+    for (const command of ["config", "ensure"]) {
+      const res = runSync([process.execPath, BIN, command], { env: { ...process.env, SILICONFLOWER_DATA_DIR: folder() } });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr.toString()).toContain("precisa de um terminal");
+    }
+  });
+
+  test("letra que chega em dois pedaços sai inteira na saída ao vivo e na tarefa em background", async () => {
+    const file = join(folder(), "partido.cjs");
+    writeFileSync(file, `const b = Buffer.from("ação"); process.stdout.write(b.subarray(0, 2)); setTimeout(() => process.stdout.write(b.subarray(2)), 400); setTimeout(() => {}, 8000);`);
+    const command = `${isWin ? "& " : ""}"${process.execPath}" "${file}"`;
+    let live = "";
+    const stop = new AbortController();
+    const running = runShell(command, { signal: stop.signal, onOutput: (_stream, text) => { live += text; if (live.length >= 4) stop.abort(); } });
+    const id = startBackgroundCommand(command, tmp);
+    try {
+      await running;
+      expect(live).toBe("ação");
+      for (let i = 0; i < 100 && (getBackgroundTask(id)?.result ?? "").length < 4; i++) await sleep(50);
+      expect(getBackgroundTask(id)?.result).toBe("ação");
+    } finally {
+      await killAllBackgroundTasks();
+    }
+  });
+
+  test("sem o rg, a lista de arquivos traz os nomes com acento", () => {
+    const cwd = folder();
+    spawnSync("git", ["init", "-q"], { cwd });
+    writeFileSync(join(cwd, "ação.txt"), "x");
+    // Only Git in the PATH: with `rg` this path is not used.
+    const git = spawnSync(isWin ? "where.exe" : "which", ["git"], { encoding: "utf8" }).stdout.split(/\r?\n/)[0]!;
+    const only = folder();
+    if (isWin) writeFileSync(join(only, "git.cmd"), `@"${git}" %*\r\n`);
+    else symlinkSync(git, join(only, "git"));
+    const code = `import { listWorkspaceFiles } from ${JSON.stringify(importPath(ROOT, "src", "services", "file-list.ts"))};\nprocess.env.PATH = ${JSON.stringify(only)};\nconsole.log(JSON.stringify(await listWorkspaceFiles(${JSON.stringify(cwd)})));`;
+    expect(script(code)).toBe('["ação.txt"]');
+  });
+
+  test.skipIf(!isWin)("git.cmd no PATH serve para snapshots e worktrees, e um Git que não abre não lança", () => {
+    const cwd = folder();
+    const git = (...args: string[]) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+    git("init", "-q");
+    writeFileSync(join(cwd, "a.txt"), "x");
+    git("add", ".");
+    git("commit", "-qm", "um");
+    const only = folder();
+    const real = spawnSync("where.exe", ["git"], { encoding: "utf8" }).stdout.split(/\r?\n/)[0]!;
+    writeFileSync(join(only, "git.cmd"), `@"${real}" %*\r\n`);
+    const code = [
+      `import { SnapshotManager } from ${JSON.stringify(importPath(ROOT, "src", "services", "snapshot.ts"))};`,
+      `import { listWorktrees } from ${JSON.stringify(importPath(ROOT, "src", "services", "worktree.ts"))};`,
+      `const cwd = ${JSON.stringify(cwd)};`,
+      `process.env.PATH = ${JSON.stringify(only)};`,
+      "const snapshots = new SnapshotManager(cwd);",
+      "console.log(JSON.stringify([Boolean(await snapshots.capture()), Boolean(await snapshots.headTree()), (await listWorktrees(cwd)).length, (await new SnapshotManager(cwd + '\\0').repoRoot()) ?? null]));",
+    ].join("\n");
+    expect(script(code)).toBe("[true,true,1,null]");
+  });
+
+  test("servidor MCP com comando inexistente diz que o programa não foi encontrado", async () => {
+    const mcp = new McpManager(folder());
+    try {
+      await mcp.connectAll({ nada: { command: "programa-que-nao-existe", args: [] }, caminho: { command: join(tmp, "nao", "existe"), args: [] } });
+      const errors = mcp.status().map((server) => server.error);
+      expect(errors).toHaveLength(2);
+      for (const error of errors) expect(error).toContain("programa não encontrado");
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  test("run termina o turno quando quem lê o stdout sai antes", async () => {
+    const fake = await startFakeProvider([{ kind: "text", text: "pronto", chunks: 6, chunkDelayMs: 100 }]);
+    const dataDir = folder();
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ baseURL: fake.baseURL, apiKey: "k", model: "teste", reasoning: "none", mcpServers: {} }));
+    try {
+      const child = spawn(process.execPath, [BIN, "run", "--json", "oi"], { cwd: folder(), env: { ...process.env, SILICONFLOWER_DATA_DIR: dataDir }, stdio: ["ignore", "pipe", "pipe"] });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.stdout.destroy();
+      const code = await new Promise((done) => child.once("close", done));
+      expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    } finally {
+      await fake.close();
+    }
   });
 });

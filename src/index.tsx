@@ -1,6 +1,6 @@
 import { Command, CommanderError, Option } from "commander";
 import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow } from "./config.js";
-import { ensureConfig, runSetup } from "./wizard.js";
+import { ensureConfig, requireTerminal, runSetup } from "./wizard.js";
 import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
 import { REASONING_LEVELS } from "./types.js";
 import { MODES } from "./modes.js";
@@ -92,6 +92,10 @@ program
     const { buildPrompt, formatRunErrorJson, readStdin, readUploads, runTurn } = await import("./run.js");
     // Ctrl+C before the turn exists (MCP servers connecting): there is no turn to cancel yet.
     const interrupt = new AbortController();
+    // Whoever reads the output may leave: without a listener the error would end the run on the
+    // spot, with no JSON and its commands left behind.
+    process.stdout.on("error", () => {});
+    process.stderr.on("error", () => {});
     try {
       if (opts.continue && opts.resume) throw new Error("use --continue ou --resume, não os dois.");
       const limits = {
@@ -129,9 +133,6 @@ program
         tasksEndWithTurn: true,
         ...(interactive ? { confirmProjectMcp: (proposal: ProjectMcpProposal) => confirmProjectMcpAtTerminal(proposal, () => onSigint()) } : {}),
       });
-      // Whoever reads stderr may leave: without a listener the error would end the run on the
-      // spot, with no JSON and its commands left behind.
-      process.stderr.on("error", () => {});
       const err = (text: string) => void process.stderr.write(text);
       let turnBegan = false;
       session.subscribe((state) => { turnBegan ||= state.streaming; });
@@ -326,6 +327,7 @@ program
   .command("config")
   .description("Re-run the setup wizard")
   .action(async () => {
+    requireTerminal();
     const existing = await loadStoredConfig();
     await runSetup(existing);
     console.log("Done. Run `siliconflower` to start.");

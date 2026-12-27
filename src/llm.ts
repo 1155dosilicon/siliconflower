@@ -32,6 +32,7 @@ import { isChatModel, maxOutputFor } from "./providers/catalog.js";
 import {
   describeApiError,
   connectFailureReason,
+  setupFailureReason,
   htmlErrorSummary,
   isConnectionDrop,
   isInvalidWorkspace,
@@ -724,6 +725,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
           } else if (
             !signal?.aborted &&
             !isOutOfBalance(err) &&
+            !setupFailureReason(err) &&
             (isTransientFailure(err) || connectFailureReason(err) !== undefined || isConnectionDrop(err)) &&
             transientRetries < TRANSIENT_RETRIES
           ) {

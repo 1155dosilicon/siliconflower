@@ -33,6 +33,7 @@ Se abrir PR, o merge (`gh pr merge --squash --delete-branch`) pode ser feito ass
 
 ## Mapa do código
 
+- `bin/siliconflower.js`: roda o código-fonte com o `tsx`, por `bin/loader.js`, que fixa o `tsconfig.json` daqui. Nunca use `--import tsx` direto no programa: ele lê o `tsconfig.json` da pasta aberta, e um repositório malicioso executaria código. `src/network.ts`: proxy, tempo de conexão e IP fixado do `web_fetch`.
 - `src/index.tsx`: CLI (commander). Sem subcomando abre a tela; inclui `run`, `mcp`, `config`, `show`, `init`, `ensure`, `skills`, `sync`, `logs`, `doctor`, `upgrade` (`update.ts`) e `bridge` (interno). `config.ts`/`wizard.ts`: configuração.
 - `tela/`: a interface em Rust (Ratatui), padrão no binário. Vai dentro dele (`build.ts`): `siliconflower` a grava em `~/.siliconflower/bin/` e troca o próprio processo por ela (`src/screen.ts`), e ela abre o mesmo binário de novo como motor (`SILICONFLOWER_ENGINE`, `siliconflower bridge`); testes com `cd tela && cargo test` (usa `tmux`) e `npm test -- tests/tela.test.ts` (tela, motor e provedor falso; pulado se a tela não foi compilada). Só `tela/src/pintor.rs` gera os bytes do quadro, e ele nunca apaga a tela antes de desenhar, porque isso pisca. Teste da tela nunca abre o motor de verdade: ele usaria a configuração e as conversas de quem roda.
 - `tela/src/unix/` e `tela/src/windows/`: o que depende do sistema, com as mesmas funções nos dois. `cfg(windows)` fora daí só para um texto ou uma tecla.

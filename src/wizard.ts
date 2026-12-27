@@ -154,11 +154,18 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
   return config;
 }
 
+/** With nobody to answer, the wizard would end in silence, as if it had saved something. */
+export function requireTerminal(): void {
+  if (process.stdin.isTTY && process.stdout.isTTY) return;
+  throw new Error(`a configuração faz perguntas e precisa de um terminal. Rode \`siliconflower config\` num terminal, ou crie ${configFile()}.`);
+}
+
 export async function ensureConfig(): Promise<AppConfig> {
   const effective = await loadConfig();
   if (effective && isValid(effective)) {
     return effective;
   }
+  requireTerminal();
   // Edit the stored file only, so environment overrides are never persisted.
   return runSetup(await loadStoredConfig());
 }

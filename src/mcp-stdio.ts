@@ -1,9 +1,11 @@
 import type { ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { settleWithin } from "./abort.js";
+import { programExists } from "./platform.js";
 import { killProcessTree, killTreeNow, processGroupAlive, spawnTree } from "./shell.js";
 
 /** After stdin closes, how long a server has to leave by itself before being killed. */
@@ -48,6 +50,11 @@ export class StdioTransport implements Transport {
 
   start(): Promise<void> {
     if (this.child) throw new Error("StdioTransport já iniciado");
+    const missing = () => new Error(`programa não encontrado: ${this.params.command}`);
+    if (!programExists(this.params.command, this.params.env, this.params.cwd)) {
+      this.end();
+      return Promise.reject(missing());
+    }
     return new Promise<void>((resolve, reject) => {
       const child = spawnTree(this.params.command, this.params.args, {
         cwd: this.params.cwd,
@@ -73,7 +80,9 @@ export class StdioTransport implements Transport {
         child.once("error", () => done());
       });
       child.once("spawn", () => resolve());
-      child.once("error", (error) => {
+      child.once("error", (cause: NodeJS.ErrnoException) => {
+        // A folder that does not exist gives the same code.
+        const error = cause.code === "ENOENT" && existsSync(this.params.cwd) ? missing() : cause;
         reject(error);
         this.onerror?.(error);
         this.end();

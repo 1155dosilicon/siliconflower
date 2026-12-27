@@ -1,12 +1,16 @@
-import { execFile } from "child_process";
-import { promisify } from "util";
 import { join, resolve, dirname } from "path";
 import { readFile, appendFile, mkdir } from "fs/promises";
 import { log } from "../logger.js";
-import { programPath } from "../platform.js";
+import { describeFailure, runProgram } from "../shell.js";
 import { isInside, realpathOrSelf } from "../fs-util.js";
 
-const execFileAsync = promisify(execFile);
+/** Git through `spawnTree`: on Windows it may be a `git.cmd`, which `execFile` refuses. */
+async function git(args: string[], cwd: string): Promise<{ stdout: string }> {
+  const res = await runProgram("git", args, { cwd });
+  const failure = describeFailure(res);
+  if (failure) throw new Error(`git ${args[0]}: ${res.stderr.trim() || failure}`);
+  return { stdout: res.stdout };
+}
 
 export interface WorktreeInfo {
   path: string;
@@ -19,7 +23,7 @@ export interface WorktreeInfo {
  */
 export async function listWorktrees(cwd: string = process.cwd()): Promise<WorktreeInfo[]> {
   try {
-    const { stdout } = await execFileAsync(programPath("git"), ["worktree", "list", "--porcelain"], { cwd, windowsHide: true });
+    const { stdout } = await git(["worktree", "list", "--porcelain"], cwd);
     const lines = stdout.split("\n");
     const worktrees: WorktreeInfo[] = [];
 
@@ -67,10 +71,10 @@ export async function enterWorktree(
   }
   try {
     // Anchor at the repository root so a call from a subdirectory doesn't nest .worktrees there.
-    const { stdout: top } = await execFileAsync(programPath("git"), ["rev-parse", "--show-toplevel"], { cwd, windowsHide: true });
+    const { stdout: top } = await git(["rev-parse", "--show-toplevel"], cwd);
     const repoRoot = resolve(top.trim());
     const targetDir = join(repoRoot, ".worktrees", safeBranch);
-    await execFileAsync(programPath("git"), ["worktree", "add", "-b", safeBranch, targetDir], { cwd: repoRoot, windowsHide: true });
+    await git(["worktree", "add", "-b", safeBranch, targetDir], repoRoot);
     await excludeWorktreesDir(repoRoot);
     await log("info", `enterWorktree: ${targetDir}`);
 
@@ -94,7 +98,7 @@ export async function enterWorktree(
  */
 async function excludeWorktreesDir(repoRoot: string): Promise<void> {
   try {
-    const { stdout } = await execFileAsync(programPath("git"), ["rev-parse", "--git-path", "info/exclude"], { cwd: repoRoot, windowsHide: true });
+    const { stdout } = await git(["rev-parse", "--git-path", "info/exclude"], repoRoot);
     const excludePath = resolve(repoRoot, stdout.trim());
     const current = await readFile(excludePath, "utf8").catch(() => "");
     if (current.split(/\r?\n/).some((line) => line.trim() === ".worktrees/" || line.trim() === "/.worktrees/")) return;
@@ -147,13 +151,13 @@ export async function exitWorktree(
     }
     const args = ["worktree", "remove", requestedPath];
     if (force) args.push("--force");
-    await execFileAsync(programPath("git"), args, { cwd, windowsHide: true });
+    await git(args, cwd);
     await log("info", `exitWorktree: ${requestedPath}`);
 
     let branchNote = "";
     if (deleteBranch && registered.branch) {
       try {
-        await execFileAsync(programPath("git"), ["branch", force ? "-D" : "-d", registered.branch], { cwd, windowsHide: true });
+        await git(["branch", force ? "-D" : "-d", registered.branch], cwd);
         branchNote = ` Branch '${registered.branch}' apagada.`;
       } catch (e: any) {
         branchNote = ` A branch '${registered.branch}' foi mantida: ${e.message || String(e)}`;
