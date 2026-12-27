@@ -417,11 +417,13 @@ O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --l
 
 - **Copiar ou colar não funciona no Linux:** instale o `xclip`. Para copiar sem ele, segure `Shift` e use o mouse do terminal.
 - **A tela abre diferente, sem ocupar o terminal todo:** é a anterior, que entra quando a nova não pode rodar. `siliconflower logs --level error` diz o motivo.
+- **O certificado do servidor não é confiável:** acontece em redes que inspecionam HTTPS (comum em empresas). Peça o certificado raiz à equipe de rede e aponte `NODE_EXTRA_CA_CERTS` para o arquivo `.pem` antes de abrir o siliconflower.
+- **Proxy:** `HTTP_PROXY`, `HTTPS_PROXY` e `NO_PROXY` valem para todos os pedidos, no formato `http://servidor:porta` (sem `http://` também serve). Com um endereço inválido o programa abre, mas os pedidos falham.
 - **HTTP 401:** confira a chave no `config.json` e em `SILICONFLOWER_API_KEY`.
 - **HTTP 404:** confira o endereço base (normalmente termina em `/v1`) e o nome exato do modelo.
 - **`config.json` com erro:** a CLI mostra o problema e não mexe no arquivo, para não perder hooks e servidores MCP. Corrija-o num editor ou apague-o para configurar do zero.
 - **Hooks pararam depois de atualizar:** `<projeto>/.siliconflower/hooks.json` não roda mais, porque um repositório clonado poderia executar comandos assim. Mova o arquivo para `~/.siliconflower/workspaces/<workspace-id>/hooks.json`; `show_hooks` mostra o caminho exato.
-- **MCP não conecta:** a CLI mostra o aviso e as ferramentas nativas continuam. `Executable not found in $PATH` no log quer dizer que o agente não acha o `command` (comum com `npx` do nvm, já que os comandos rodam sem carregar `.bashrc`/`.zshrc`): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH`.
+- **MCP não conecta:** a CLI mostra o aviso e as ferramentas nativas continuam. `programa não encontrado` no aviso quer dizer que o agente não acha o `command` (comum com `npx` do nvm, já que os comandos rodam sem carregar `.bashrc`/`.zshrc`): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH`.
 - **Alias ou função do shell não funciona em `execute_command` :** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc` (no Windows, no PowerShell sem o `$PROFILE`). Use caminhos completos.
 - **Memória de outro projeto, ou nenhuma:** a memória de projeto só existe dentro de uma pasta com `SILICONFLOWER.md`/`AGENTS.md`. Confira com `siliconflower show` (linha `Project`).
 - **Comando em background parou ao fechar:** sair da CLI (ou terminar o `run`) encerra as tarefas em background da sessão. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`; no Windows, o Agendador de Tarefas).

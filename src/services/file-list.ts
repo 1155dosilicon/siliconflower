@@ -13,9 +13,10 @@ export interface ListFilesOptions {
 
 async function gitFiles(cwd: string, signal?: AbortSignal): Promise<string[] | null> {
   try {
-    const res = await runProgram("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd, timeout: 8_000, signal });
+    const res = await runProgram("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { cwd, timeout: 8_000, signal });
     if (res.exitCode !== 0) return null;
-    return res.stdout.split(/\r?\n/).filter(Boolean);
+    // `-z`: without it, a name with accents comes quoted and escaped.
+    return res.stdout.split("\0").filter(Boolean);
   } catch {
     return null;
   }

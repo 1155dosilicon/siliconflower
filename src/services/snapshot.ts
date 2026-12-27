@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { chmod, lstat, mkdir, rm, writeFile, symlink, rmdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { withoutSecrets } from "../shell.js";
+import { killProcessTree, spawnTree, withoutSecrets } from "../shell.js";
 import { log } from "../logger.js";
-import { isWindows, programPath } from "../platform.js";
+import { isWindows } from "../platform.js";
 import { isInside, realpathOrSelf } from "../fs-util.js";
 
 /** State of the working tree captured as a Git tree object (no commit, no ref, no index). */
@@ -42,17 +42,23 @@ interface GitResult {
   stderr: string;
 }
 
+/** Never throws: a Git that does not even start must not stop the tool that asked for a snapshot. */
 function runGit(
   args: string[],
   opts: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = { cwd: process.cwd() }
 ): Promise<GitResult> {
   return new Promise((resolvePromise) => {
-    const child = spawn(programPath("git"), args, {
-      cwd: opts.cwd,
-      env: withoutSecrets({ ...process.env, ...(opts.env ?? {}) }),
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child: ChildProcess;
+    try {
+      // On Windows Git may be a `git.cmd`, which a plain spawn refuses.
+      child = spawnTree("git", args, {
+        cwd: opts.cwd,
+        env: withoutSecrets({ ...process.env, ...(opts.env ?? {}) }),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      return resolvePromise({ code: null, stdout: Buffer.alloc(0), stderr: e instanceof Error ? e.message : String(e) });
+    }
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let settled = false;
@@ -67,7 +73,7 @@ function runGit(
       });
     };
     const timer = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      void killProcessTree(child);
       finish(null, "tempo limite do git esgotado");
     }, opts.timeoutMs ?? 30_000);
     child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
