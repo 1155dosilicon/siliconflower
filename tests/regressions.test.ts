@@ -1,7 +1,7 @@
 import { describe, expect, test, afterAll, afterEach, vi } from "vitest";
 import { TS, importPath, listen, runSync, serve, sleep, start } from "./helpers/node.js";
 import { writeFile, readFile, rm, readdir, mkdir, utimes } from "node:fs/promises";
-import { lstatSync, statSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, statSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -3343,6 +3343,9 @@ describe("turno cortado por uma queda", () => {
       await crashed.send("um");
       const turn = crashed.send("dois");
       await until(() => crashed.getState().liveText.includes("lento"));
+      // The finished step is saved in the background, a few ms after the next text starts.
+      // `toolCalls` is only in the history: the activities name the tool before it ends.
+      await until(() => readdirSync(store).some((f) => f.endsWith(".jsonl") && readFileSync(join(store, f), "utf8").includes('"toolCalls"')));
 
       // What another process finds on disk if this one dies now.
       const reopened = new AgentSession(config, {}, { cwd, store: new ConversationStore(store) });
