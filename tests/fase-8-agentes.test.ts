@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeProvider, type FakeProvider } from "./helpers/fake-provider.js";
+import { flat } from "./helpers/wire.js";
 import { configForAgent, isSubagentToolAllowed, subagentPolicy, subagentTools, sendSubagentMessage, SubagentRegistry } from "../src/services/subagent.js";
 import { BackgroundTasks } from "../src/services/background-tasks.js";
 import { AgentSession } from "../src/session.js";
@@ -67,7 +68,7 @@ describe("Fase 8 — agentes customizados como subagentes", () => {
 
     const request = provider.requests[0]!;
     expect(request.model).toBe("modelo-do-agente");
-    const system = request.messages[0] as { role: string; content: string };
+    const system = flat(request.json)[0]!;
     expect(system.role).toBe("system");
     expect(system.content).toContain("Você é o revisor: analise o código com atenção.");
     expect(system.content).toContain("Tarefa: revisar diff");
@@ -188,7 +189,7 @@ describe("Fase 8 — agentes customizados como subagentes", () => {
     expect(follow.isError).toBe(false);
     expect(follow.result).toBe("seguimento");
     expect(provider.requests[1]!.model).toBe("modelo-do-agente");
-    expect((provider.requests[1]!.messages[0] as { content: string }).content).toContain("Você é o revisor");
+    expect(flat(provider.requests[1]!.json)[0]!.content).toContain("Você é o revisor");
   });
 
   test("/tasks mostra o agente e o prompt de sistema lista os agentes", async () => {

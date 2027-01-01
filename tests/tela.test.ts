@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { ConsoleScreen } from "./helpers/console-screen.js";
 import { isWin, processIds } from "./helpers/processes.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+import { flat } from "./helpers/wire.js";
 
 // The Rust interface with the real engine, typed at in a real terminal (tmux, or a Windows
 // pseudoconsole). Only the provider is fake. Skipped without tmux on Linux or without the interface built (`cd tela && cargo build`).
@@ -169,7 +170,7 @@ const engineOf = (dataDir: string) => {
 const END: FakeScript = { kind: "text", text: "Terminei **tudo**." };
 const ASK = { permissions: { ask: ["command:echo *"] } };
 const lastTool = (fake: FakeProvider) =>
-  (fake.requests.at(-1)!.messages as { role: string; content: string }[]).filter((m) => m.role === "tool").at(-1)?.content ?? "";
+  flat(fake.requests.at(-1)!.json).filter((m) => m.role === "tool").at(-1)?.content ?? "";
 
 describe.skipIf(!ready)("tela em Rust com o motor", () => {
   const each = test.concurrent;

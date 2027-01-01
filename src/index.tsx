@@ -1,5 +1,5 @@
 import { Command, CommanderError, Option } from "commander";
-import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow } from "./config.js";
+import { configExists, loadConfig, loadStoredConfig, applyEnvOverrides, isValid, configFile, configDir, askAfterMinutes, askAfterSteps, askAfterTokens, maskConfigForShow, messagesBaseURL } from "./config.js";
 import { ensureConfig, requireTerminal, runSetup } from "./wizard.js";
 import type { AppConfig, Mode, ReasoningLevel } from "./types.js";
 import { REASONING_LEVELS } from "./types.js";
@@ -27,7 +27,7 @@ program.exitOverride();
 
 program
   .name("siliconflower")
-  .description("AI agent with MCP, reasoning, skills, modes, and OpenAI-compatible backends.")
+  .description("AI agent with MCP, reasoning, skills, modes, and Alibaba Cloud models.")
   .version(APP_VERSION)
   .option("-m, --model <id>", "override the model")
   .option("-r, --reasoning <level>", `reasoning level: ${REASONING_LEVELS.join(", ")}`)
@@ -80,7 +80,7 @@ program
   .argument("[message...]", "the message; without it, it is read from stdin")
   .option("-c, --continue", "continue the project's most recent conversation")
   .option("--resume <id>", "continue the saved conversation with this id (see --json)")
-  .option("-a, --attach <files...>", "attach images, audio or video (up to 4)")
+  .option("-a, --attach <files...>", "attach images or video (up to 4)")
   .option("--stdin", "also read stdin and append it to the message (e.g. a log piped in)")
   .option("--json", "print one line of JSON at the end (answer, error, tools used, conversation id)")
   .option("-q, --quiet", "do not list the tools on stderr")
@@ -278,7 +278,7 @@ program
     if (
       !isValid({
         ...config,
-        ...(opts.baseUrl ? { baseURL: opts.baseUrl } : {}),
+        ...(opts.baseUrl ? { baseURL: messagesBaseURL(opts.baseUrl) } : {}),
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
         ...(opts.model ? { model: opts.model } : {}),
       })
@@ -534,7 +534,7 @@ async function resolveRun(
     if (!interactive) throw new ConfigRequiredError();
     config = applyEnvOverrides(await runSetup(await loadStoredConfig()));
   }
-  if (opts.baseUrl) config.baseURL = opts.baseUrl;
+  if (opts.baseUrl) config.baseURL = messagesBaseURL(opts.baseUrl);
   if (opts.apiKey) config.apiKey = opts.apiKey;
   return { config, overrides };
 }

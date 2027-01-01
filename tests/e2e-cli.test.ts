@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+import { flat } from "./helpers/wire.js";
 import { PTY_AVAILABLE, ptyTestName, startPty, type PtyProcess } from "./helpers/pty.js";
 import { isWin, processIds } from "./helpers/processes.js";
 
@@ -174,7 +175,7 @@ describe("Fase 7 — CLI real em PTY", () => {
     expect(output).toContain("🔨 execute_command");
     expect(output).toContain("│ vivo-e2e-permissao");
     expect(fake.requests.length).toBe(2);
-    expect(fake.requests[1]!.messages.some((m) => (m as { role?: string }).role === "tool")).toBe(true);
+    expect(flat(fake.requests[1]!.json).some((m) => m.role === "tool")).toBe(true);
     await waitNewPrompt(pty, initialPrompt);
     await exitPty(pty);
   }, 45_000);

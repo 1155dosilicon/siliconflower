@@ -1,7 +1,8 @@
+import { events, line, message, text, tool, stop, usage, type Part, type WireUsage } from "./wire.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 /**
- * Local OpenAI-compatible Chat Completions server for the e2e tests. It listens on
+ * Local Anthropic Messages server for the e2e tests. It listens on
  * 127.0.0.1:0 (no external network) and plays a programmable script per request:
  * plain text (optionally in chunks with a delay), tool calls, or an HTTP error.
  */
@@ -21,25 +22,26 @@ export type FakeScript =
       pieces?: string[];
       /** Wait this long before each chunk after the first (streamed responses). */
       chunkDelayMs?: number;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: WireUsage;
     }
   | {
       kind: "tool_calls";
       calls: FakeToolCall[];
       /** Optional assistant text sent with the tool calls. */
       text?: string;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: WireUsage;
     }
   | {
-      /** Raw stream deltas, sent in this order; the response then stays open until the client leaves. */
+      /** The start of a response, which then stays open until the client leaves. */
       kind: "stall";
-      deltas: Record<string, unknown>[];
+      parts: Part[];
     }
-  | { kind: "error"; status: number; message: string };
+  | { kind: "error"; status: number; message: string; code?: string };
 
 export interface FakeProviderRequest {
   model: string;
   stream: boolean;
+  /** Messages as sent; `flat(request.json)` shows them one by one, with the system prompt. */
   messages: unknown[];
   json: Record<string, unknown>;
   /** The client hung up before the response ended. */
@@ -52,14 +54,12 @@ export interface FakeProviderOptions {
 }
 
 export interface FakeProvider {
-  /** Full base URL to use as `baseURL` (ends in `/v1`). */
+  /** To use as `baseURL`. */
   baseURL: string;
   requests: FakeProviderRequest[];
   enqueue(...scripts: FakeScript[]): void;
   close(): Promise<void>;
 }
-
-const argsString = (args: FakeToolCall["arguments"]): string => (typeof args === "string" ? args : JSON.stringify(args));
 
 function splitText(text: string, chunks: number): string[] {
   if (chunks <= 1 || text.length < 2) return [text];
@@ -85,105 +85,39 @@ async function respond(
 ): Promise<void> {
   res.on("error", () => {});
   if (script.kind === "error") {
-    jsonResponse(res, script.status, { error: { message: script.message } });
+    jsonResponse(res, script.status, { request_id: `req_fake_${nextId()}`, code: script.code ?? "InvalidParameter", message: script.message });
     return;
   }
   const model = String(body.model ?? "fake-model");
+  const openStream = () => res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
   if (script.kind === "stall") {
-    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    for (const delta of script.deltas) {
-      const payload = { id: `chatcmpl_fake_${nextId()}`, object: "chat.completion.chunk", created: 0, model, choices: [{ index: 0, delta, finish_reason: null }] };
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
-    }
+    openStream();
+    for (const event of events(script.parts, model)) res.write(line(event));
     return;
   }
-  const usageIn = script.usage ?? {};
-  const promptTokens = usageIn.prompt_tokens ?? 12;
-  const completionTokens = usageIn.completion_tokens ?? 8;
-  const usage = { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens };
-  let id = `chatcmpl_fake_${nextId()}`;
-  const created = Math.floor(Date.now() / 1000);
-  const toolCalls =
+  const used = usage({ input: 12, output: 8, ...script.usage });
+  const parts: Part[] =
     script.kind === "tool_calls"
-      ? script.calls.map((call, index) => ({
-          id: `call_fake_${nextId()}_${index}`,
-          type: "function" as const,
-          function: { name: call.name, arguments: argsString(call.arguments) },
-        }))
-      : undefined;
-
+      ? [
+          ...(script.text ? [text(script.text)] : []),
+          ...script.calls.map((call, index) => tool(call.name, call.arguments, `call_fake_${nextId()}_${index}`)),
+          stop("tool_use"),
+          used,
+        ]
+      : [...(script.pieces ?? splitText(script.text, script.chunks ?? 1)).map(text), stop(), used];
   if (!body.stream) {
-    const content = script.kind === "tool_calls" ? (script.text ?? null) : script.text;
-    jsonResponse(res, 200, {
-      id,
-      object: "chat.completion",
-      created,
-      model,
-      choices: [
-        {
-          index: 0,
-          message: { role: "assistant", content, ...(toolCalls ? { tool_calls: toolCalls } : {}) },
-          finish_reason: toolCalls ? "tool_calls" : "stop",
-        },
-      ],
-      usage,
-    });
+    jsonResponse(res, 200, message(parts, model));
     return;
   }
-
-  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-  const send = (payload: unknown) => {
-    if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
-  };
-  const chunk = (choices: unknown[]) => ({ id, object: "chat.completion.chunk", created, model, choices });
-
-  if (script.kind === "tool_calls") {
-    send(
-      chunk([
-        {
-          index: 0,
-          delta: {
-            role: "assistant",
-            ...(script.text ? { content: script.text } : {}),
-            tool_calls: script.calls.map((call, index) => ({
-              index,
-              id: toolCalls![index]!.id,
-              type: "function",
-              function: { name: call.name, arguments: argsString(call.arguments) },
-            })),
-          },
-          finish_reason: null,
-        },
-      ])
-    );
-    send(chunk([{ index: 0, delta: {}, finish_reason: "tool_calls" }]));
-  } else {
-    const pieces = script.pieces ?? splitText(script.text, script.chunks ?? 1);
-    const delayMs = script.chunkDelayMs ?? 0;
-    for (let i = 0; i < pieces.length; i++) {
-      if (i > 0 && delayMs > 0) {
-        await wait(delayMs);
-        if (res.destroyed || req.socket.destroyed) return;
-      }
-      send(
-        chunk([
-          {
-            index: 0,
-            delta: { ...(i === 0 ? { role: "assistant" } : {}), content: pieces[i] },
-            finish_reason: null,
-          },
-        ])
-      );
-    }
+  openStream();
+  const delayMs = script.kind === "text" ? (script.chunkDelayMs ?? 0) : 0;
+  let pieces = 0;
+  for (const event of events(parts, model)) {
+    if (delayMs > 0 && event.type === "content_block_delta" && pieces++ > 0) await wait(delayMs);
     if (res.destroyed || req.socket.destroyed) return;
-    send(chunk([{ index: 0, delta: {}, finish_reason: "stop" }]));
+    res.write(line(event));
   }
-  if (res.destroyed || req.socket.destroyed) return;
-  send({ id, object: "chat.completion.chunk", created, model, choices: [], usage });
-  if (!res.destroyed && !res.writableEnded) {
-    res.write("data: [DONE]\n\n");
-    res.end();
-  }
+  res.end();
 }
 
 export async function startFakeProvider(scripts: FakeScript[] = [], options: FakeProviderOptions = {}): Promise<FakeProvider> {
@@ -192,8 +126,8 @@ export async function startFakeProvider(scripts: FakeScript[] = [], options: Fak
   let counter = 0;
   const server: Server = createServer((req, res) => {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
-    if (req.method !== "POST" || !path.endsWith("/chat/completions")) {
-      jsonResponse(res, 404, { error: { message: `rota desconhecida: ${req.method} ${path}` } });
+    if (req.method !== "POST" || !path.endsWith("/v1/messages")) {
+      jsonResponse(res, 404, { code: "NotFound", message: `rota desconhecida: ${req.method} ${path}` });
       return;
     }
     const chunks: Buffer[] = [];
@@ -227,7 +161,7 @@ export async function startFakeProvider(scripts: FakeScript[] = [], options: Fak
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : 0;
   return {
-    baseURL: `http://127.0.0.1:${port}/v1`,
+    baseURL: `http://127.0.0.1:${port}`,
     requests,
     enqueue: (...next) => queue.push(...next),
     close: () =>

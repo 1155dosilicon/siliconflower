@@ -1,5 +1,6 @@
 import { runTurn } from "../src/run.js";
 import { TS, importPath, serve, sleep } from "./helpers/node.js";
+import { flat, sse, stop, text, tool } from "./helpers/wire.js";
 import { afterAll, describe, expect, test } from "vitest";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,21 +35,7 @@ afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
-const CONFIG: AppConfig = { baseURL: "http://127.0.0.1:9/v1", apiKey: "k", model: "teste", reasoning: "none", mcpServers: {} };
-
-function sse(chunks: unknown[]): Response {
-  return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-function chunk(delta: unknown, finish_reason: string | null = null) {
-  return { id: "x", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason }] };
-}
-
-function toolCallChunk(index: number, id: string, name: string, args = "{}") {
-  return chunk({ tool_calls: [{ index, id, type: "function", function: { name, arguments: args } }] });
-}
+const CONFIG: AppConfig = { baseURL: "http://127.0.0.1:9", apiKey: "k", model: "teste", reasoning: "none", mcpServers: {} };
 
 async function until(check: () => boolean, ms = 3000): Promise<boolean> {
   const end = Date.now() + ms;
@@ -77,14 +64,14 @@ describe("Fase 3: execução paralela somente-leitura", () => {
       inputSchema: { type: "object", properties: {} },
       concurrencySafe: true,
     }));
-    const bodies: { messages: { role: string; content?: string; tool_call_id?: string }[] }[] = [];
+    const bodies: Record<string, unknown>[] = [];
     const server = await serve({
       async fetch(req) {
         bodies.push((await req.json()) as (typeof bodies)[number]);
         if (bodies.length === 1) {
-          return sse([...names.map((name, i) => toolCallChunk(i, `c${i}`, name)), chunk({}, "tool_calls")]);
+          return sse(...names.map((name, i) => tool(name, {}, `c${i}`)), stop("tool_use"));
         }
-        return sse([chunk({ content: "fim" }, "stop")]);
+        return sse(text("fim"), stop());
       },
     });
     let active = 0;
@@ -92,7 +79,7 @@ describe("Fase 3: execução paralela somente-leitura", () => {
     try {
       const events: StreamEvent[] = [];
       for await (const ev of streamChat({
-        config: { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        config: { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}` },
         messages: [{ role: "user", content: "oi" }],
         tools,
         reasoning: "none",
@@ -111,8 +98,8 @@ describe("Fase 3: execução paralela somente-leitura", () => {
       const results = events.filter((e) => e.type === "tool_result").map((e) => [(e as { id: string }).id, (e as { result: string }).result]);
       expect(results).toEqual(names.map((name, i) => [`c${i}`, `r:${name}`]));
       // The next request carries the tool messages in the same order as the calls.
-      const sent = bodies[1]!.messages.filter((m) => m.role === "tool");
-      expect(sent.map((m) => m.tool_call_id)).toEqual(names.map((_, i) => `c${i}`));
+      const sent = flat(bodies[1]!).filter((m) => m.role === "tool");
+      expect(sent.map((m) => m.callId)).toEqual(names.map((_, i) => `c${i}`));
       expect(sent.map((m) => m.content)).toEqual(names.map((name) => `r:${name}`));
     } finally {
       server.stop(true);
@@ -126,13 +113,13 @@ describe("Fase 3: execução paralela somente-leitura", () => {
       { server: "builtin", name: "w", description: "w", inputSchema: { type: "object" }, concurrencySafe: false },
       { server: "builtin", name: "c", description: "c", inputSchema: { type: "object" }, concurrencySafe: true },
     ];
-    const calls = [toolCallChunk(0, "c1", "a"), toolCallChunk(1, "c2", "b"), toolCallChunk(2, "c3", "w"), toolCallChunk(3, "c4", "c")];
+    const calls = [tool("a", {}, "c1"), tool("b", {}, "c2"), tool("w", {}, "c3"), tool("c", {}, "c4")];
     let request = 0;
     const server = await serve({
       async fetch() {
         request++;
-        if (request === 1) return sse([...calls, chunk({}, "tool_calls")]);
-        return sse([chunk({ content: "fim" }, "stop")]);
+        if (request === 1) return sse(...calls, stop("tool_use"));
+        return sse(text("fim"), stop());
       },
     });
     let active = 0;
@@ -141,7 +128,7 @@ describe("Fase 3: execução paralela somente-leitura", () => {
     const execution: string[] = [];
     try {
       for await (const _ of streamChat({
-        config: { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        config: { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}` },
         messages: [{ role: "user", content: "oi" }],
         tools,
         reasoning: "none",
@@ -203,21 +190,20 @@ describe("Fase 3: SessionContext e cwd", () => {
     const prompt = await buildSubagentSystemPrompt("coder", "x", undefined, undefined, undefined, undefined, subdir);
     expect(prompt).toContain(`Diretório de trabalho: ${subdir.replaceAll("\\", "/")}`);
 
-    const bodies: { messages: { role: string; content?: string }[] }[] = [];
+    const bodies: Record<string, unknown>[] = [];
     const server = await serve({
       async fetch(req) {
         bodies.push((await req.json()) as (typeof bodies)[number]);
         if (bodies.length === 1) {
-          const args = JSON.stringify({ command: "pwd" });
-          return sse([toolCallChunk(0, "c1", "execute_command", args), chunk({}, "tool_calls")]);
+          return sse(tool("execute_command", { command: "pwd" }, "c1"), stop("tool_use"));
         }
-        return sse([chunk({ content: "fim" }, "stop")]);
+        return sse(text("fim"), stop());
       },
     });
     try {
       const subagents = new SubagentRegistry();
       const backgroundTasks = new BackgroundTasks();
-      const config: AppConfig = { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}/v1` };
+      const config: AppConfig = { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}` };
       const res = await runSubagentTask({
         config,
         description: "pwd no worktree",
@@ -228,7 +214,7 @@ describe("Fase 3: SessionContext e cwd", () => {
         backgroundTasks,
       });
       expect(res).toContain("fim");
-      const toolMessage = bodies[1]!.messages.find((m) => m.role === "tool");
+      const toolMessage = flat(bodies[1]!).find((m) => m.role === "tool");
       expect(toolMessage?.content).toContain(subdir);
     } finally {
       server.stop(true);
@@ -264,20 +250,20 @@ describe("Fase 3: steering e wakeup", () => {
   });
 
   test("llm injeta o steering no histórico do próximo passo", async () => {
-    const bodies: { messages: { role: string; content?: string }[] }[] = [];
+    const bodies: Record<string, unknown>[] = [];
     let request = 0;
     const server = await serve({
       async fetch(req) {
         bodies.push((await req.json()) as (typeof bodies)[number]);
         request++;
-        if (request === 1) return sse([toolCallChunk(0, "c1", "read_file"), chunk({}, "tool_calls")]);
-        return sse([chunk({ content: "fim" }, "stop")]);
+        if (request === 1) return sse(tool("read_file", {}, "c1"), stop("tool_use"));
+        return sse(text("fim"), stop());
       },
     });
     const queue: string[] = [];
     try {
       for await (const _ of streamChat({
-        config: { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        config: { ...CONFIG, baseURL: `http://127.0.0.1:${server.port}` },
         messages: [{ role: "user", content: "faça" }],
         tools: [{ server: "builtin", name: "read_file", description: "r", inputSchema: { type: "object" }, concurrencySafe: true }],
         reasoning: "none",
@@ -289,8 +275,11 @@ describe("Fase 3: steering e wakeup", () => {
       })) {
         /* consume */
       }
-      const sent = bodies[1]!.messages;
-      expect(sent.some((m) => m.role === "user" && m.content === "mude para o arquivo b")).toBe(true);
+      // After the result of the step, which the API requires right after the call.
+      expect(flat(bodies[1]!).slice(-2)).toEqual([
+        { role: "tool", callId: "c1", content: "ok" },
+        { role: "user", content: "mude para o arquivo b" },
+      ]);
     } finally {
       server.stop(true);
     }
@@ -591,7 +580,7 @@ await server.connect(new StdioServerTransport());
     const script = serverScript(dir);
     const config: AppConfig = {
       ...CONFIG,
-      baseURL: "http://127.0.0.1:9/v1",
+      baseURL: "http://127.0.0.1:9",
       mcpServers: { local: { command: process.execPath, args: [...TS, script] } },
     };
     const pids: string[] = [];

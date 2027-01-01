@@ -122,9 +122,9 @@ describe("files attached in the interface", () => {
     expect(turns).toBe(0);
     expect(session.getState().messages.length).toBe(0);
     expect(session.getState().error).toContain("planilha.xlsx");
-    // Audio only on Qwen-Omni.
+    // Audio has no block in this protocol.
     await session.send("ouça", [{ name: "voz.mp3", data: PNG }]);
-    expect(session.getState().error).toContain("Qwen-Omni");
+    expect(session.getState().error).toContain("áudio não é suportado");
     await session.send("muitos", Array.from({ length: 5 }, (_, i) => ({ name: `${i}.png`, data: PNG })));
     expect(session.getState().error).toContain("no máximo 4");
     expect(turns).toBe(0);

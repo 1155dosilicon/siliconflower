@@ -14,7 +14,7 @@ import { MODES } from "./modes.js";
 import { REASONING_LEVELS } from "./types.js";
 import type { AppConfig, McpServerConfig, Mode, ReasoningLevel } from "./types.js";
 import { readUploads, runTurn, type RunResult, type RunStop } from "./run.js";
-import { askAfterMinutes, askAfterSteps, askAfterTokens, isValid, knownSecrets, loadStoredConfig, parseBoolEnv, redactKnownSecrets } from "./config.js";
+import { askAfterMinutes, askAfterSteps, askAfterTokens, isValid, knownSecrets, loadStoredConfig, messagesBaseURL, parseBoolEnv, redactKnownSecrets } from "./config.js";
 import { AgentSession, type SessionOverrides, type SessionUpload } from "./session.js";
 import { configKey, WorkspaceRuntime } from "./workspace-runtime.js";
 import type { streamChat } from "./llm.js";
@@ -63,7 +63,7 @@ export const TOOLS = [
           type: "array",
           items: { type: "string" },
           maxItems: MAX_ATTACHMENTS,
-          description: `Imagens, áudios ou vídeos para anexar (caminhos; relativos a cwd), no máximo ${MAX_ATTACHMENTS}.`,
+          description: `Imagens ou vídeos para anexar (caminhos; relativos a cwd), no máximo ${MAX_ATTACHMENTS}.`,
         },
         mode: { type: "string", enum: [...MODES], description: "programação (padrão do config), sistema, ou plano (só analisa, não altera nada)." },
         model: { type: "string", description: "Outro modelo só para este pedido (id do provedor configurado)." },
@@ -386,7 +386,7 @@ async function configFromEnv(env: NodeJS.ProcessEnv | undefined): Promise<AppCon
   const config: AppConfig = {
     ...stored,
     apiKey: value("SILICONFLOWER_API_KEY") || stored.apiKey,
-    baseURL: value("SILICONFLOWER_BASE_URL") || stored.baseURL,
+    baseURL: messagesBaseURL(value("SILICONFLOWER_BASE_URL") || stored.baseURL),
     model: value("SILICONFLOWER_MODEL") || stored.model,
     bypassPermissions: parseBoolEnv(value("SILICONFLOWER_BYPASS_PERMISSIONS")) ?? stored.bypassPermissions,
   };

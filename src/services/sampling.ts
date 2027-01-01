@@ -1,10 +1,9 @@
-import OpenAI from "openai";
+import type Anthropic from "@anthropic-ai/sdk";
 import { log } from "../logger.js";
 import { knownSecrets, redactKnownSecrets } from "../config.js";
 import { modelSpec } from "../providers/catalog.js";
-import { buildOpenAIMessages } from "../providers/openai-chat.js";
+import { buildMessages, createClient, ONE_SHOT_TIMEOUT_MS, responseText } from "../providers/anthropic-messages.js";
 import { initialOneShotParams, withOneShotFallback } from "../providers/one-shot.js";
-import { mediaKindsFor } from "./media.js";
 import { outputBudget } from "../llm.js";
 import type { AppConfig, ChatMessage, MediaAttachment } from "../types.js";
 
@@ -45,26 +44,11 @@ export interface SamplingResult {
 
 const DEFAULT_SAMPLING_MAX_TOKENS = 1024;
 
-const AUDIO_EXT: Record<string, string> = {
-  "audio/mpeg": "mp3",
-  "audio/mp3": "mp3",
-  "audio/wav": "wav",
-  "audio/x-wav": "wav",
-  "audio/wave": "wav",
-  "audio/flac": "flac",
-  "audio/x-flac": "flac",
-  "audio/mp4": "m4a",
-  "audio/m4a": "m4a",
-  "audio/x-m4a": "m4a",
-  "audio/ogg": "ogg",
-};
-
 /**
  * Converts the sampling messages into the internal history: text stays text, images become
- * media, and audio becomes media only when the configured model accepts audio
- * (Qwen-Omni); otherwise the model gets a note saying it was omitted.
+ * media, and the model gets a note in place of an audio, which is not supported.
  */
-export function samplingMessagesToChat(messages: SamplingMessage[], allowAudio = false): ChatMessage[] {
+export function samplingMessagesToChat(messages: SamplingMessage[]): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (const [index, message] of (messages ?? []).entries()) {
     const raw = Array.isArray(message.content) ? message.content : [message.content];
@@ -80,13 +64,7 @@ export function samplingMessagesToChat(messages: SamplingMessage[], allowAudio =
         const ext = mime.split("/")[1] ?? "png";
         media.push({ kind: "image", path: `mcp-sampling-${index + 1}.${ext}`, mime, data: part.data });
       } else if (type === "audio" && typeof part.data === "string") {
-        const mime = typeof part.mimeType === "string" && part.mimeType ? part.mimeType : "audio/mpeg";
-        if (allowAudio) {
-          const ext = AUDIO_EXT[mime.toLowerCase()] ?? (mime.split("/")[1] || "mp3");
-          media.push({ kind: "audio", path: `mcp-sampling-${index + 1}.${ext}`, mime, data: part.data });
-        } else {
-          texts.push(`[áudio do pedido de sampling omitido (${String(part.mimeType ?? "audio/x")}): não é suportado]`);
-        }
+        texts.push(`[áudio do pedido de sampling omitido (${String(part.mimeType ?? "audio/x")}): não é suportado]`);
       } else {
         texts.push(JSON.stringify(part));
       }
@@ -102,7 +80,7 @@ export function samplingMessagesToChat(messages: SamplingMessage[], allowAudio =
 
 /**
  * Model to use: only hints the catalog knows (`modelSpec`) are honored; everything else falls
- * back to the configured model. Every catalog model speaks the same OpenAI-compatible protocol.
+ * back to the configured model. Every catalog model speaks the same protocol.
  */
 export function resolveSamplingModel(config: AppConfig, preferences?: SamplingRequestParams["modelPreferences"]): string {
   for (const hint of preferences?.hints ?? []) {
@@ -137,33 +115,32 @@ export async function sampleViaProvider(
   const outputLimit = samplingOutputLimit(config, params.maxTokens, model);
   const system = typeof params.systemPrompt === "string" && params.systemPrompt.trim() ? params.systemPrompt.trim() : undefined;
   const callConfig: AppConfig = { ...config, model, ...(system ? { system } : {}) };
-  const messages = samplingMessagesToChat(params.messages ?? [], mediaKindsFor(callConfig).allowAudio);
+  const messages = samplingMessagesToChat(params.messages ?? []);
   if (!messages.length) messages.push({ role: "user", content: "" });
 
   try {
-    const client = new OpenAI({ baseURL: callConfig.baseURL, apiKey: callConfig.apiKey, maxRetries: 0 });
+    const client = createClient(callConfig);
     // A sampling request does not need reasoning (a model that only thinks is left as it is).
     const state = initialOneShotParams({
       model,
       reasoning: "none",
       maxTokens: outputLimit,
-      includePreserve: false,
     });
     const res = await withOneShotFallback(state, (params) =>
-      client.chat.completions.create(
+      client.messages.create(
         {
           model,
-          messages: buildOpenAIMessages(callConfig, messages, { echoReasoning: false }),
+          ...buildMessages(callConfig, messages, { echoReasoning: false }),
           stream: false,
           ...params,
-        } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-        { signal }
+        } as Anthropic.MessageCreateParamsNonStreaming,
+        { signal, timeout: ONE_SHOT_TIMEOUT_MS }
       )
     );
     if (state.reasoningDropped) {
       await log("warn", "Sampling MCP: o modelo recusou os parâmetros de raciocínio; repetido sem eles");
     }
-    const text = res.choices?.[0]?.message?.content?.trim() ?? undefined;
+    const text = responseText(res);
     if (!text) {
       await log("warn", `Sampling MCP: o provedor não respondeu (model=${model}, outputLimit=${outputLimit})`);
       return undefined;

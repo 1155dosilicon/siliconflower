@@ -12,6 +12,7 @@ import { processGroupAlive } from "../src/shell.js";
 import type { AppConfig, StreamEvent } from "../src/types.js";
 import { startFakeProvider, type FakeProvider, type FakeProviderOptions, type FakeProviderRequest, type FakeScript } from "./helpers/fake-provider.js";
 import { isWin } from "./helpers/processes.js";
+import { flat, text as textPart, tool, type FlatMessage } from "./helpers/wire.js";
 
 // Stress package: the real session (or the real CLI), real shell, real files and real Git
 // against a provider on 127.0.0.1. Nothing here reaches the network.
@@ -71,14 +72,8 @@ const calls = (...list: Call[]): FakeScript => ({ kind: "tool_calls", calls: lis
 const call = (name: string, args: Record<string, unknown> | string): Call => ({ name, arguments: args });
 const text = (value: string): FakeScript => ({ kind: "text", text: value });
 
-interface SentMessage {
-  role: string;
-  content?: string | null;
-  tool_call_id?: string;
-  tool_calls?: { id: string; function: { name: string; arguments: string } }[];
-}
-const sent = (request: FakeProviderRequest | undefined): SentMessage[] => request!.messages as SentMessage[];
-const toolResults = (request: FakeProviderRequest | undefined): string[] => sent(request).filter((m) => m.role === "tool").map((m) => String(m.content));
+const sent = (request: FakeProviderRequest | undefined): FlatMessage[] => flat(request!.json);
+const toolResults = (request: FakeProviderRequest | undefined): string[] => sent(request).filter((m) => m.role === "tool").map((m) => m.content);
 
 /** The rule providers enforce with a 400: each tool call is answered right after it, and nothing else is. */
 function expectValidHistory(request: FakeProviderRequest | undefined): void {
@@ -86,13 +81,13 @@ function expectValidHistory(request: FakeProviderRequest | undefined): void {
   let open: string[] = [];
   for (const message of messages) {
     if (message.role === "tool") {
-      expect(open).toContain(message.tool_call_id!);
-      open = open.filter((id) => id !== message.tool_call_id);
+      expect(open).toContain(message.callId!);
+      open = open.filter((id) => id !== message.callId);
       continue;
     }
     expect(open).toEqual([]);
-    for (const toolCall of message.tool_calls ?? []) {
-      expect(JSON.parse(toolCall.function.arguments)).toBeTypeOf("object");
+    for (const toolCall of message.calls ?? []) {
+      expect(toolCall.args).toBeTypeOf("object");
       open.push(toolCall.id);
     }
   }
@@ -101,14 +96,10 @@ function expectValidHistory(request: FakeProviderRequest | undefined): void {
 
 describe("estresse: cancelar no meio do streaming com tool call", () => {
   const MARK = "MARCA";
-  /** `args` of a write_file, then a text. The deltas arrive in order: seeing the text means the call was received. */
+  /** `args` of a write_file, then a text. The events arrive in order: seeing the text means the call was received. */
   const stalledWrite = (args: string): FakeScript => ({
     kind: "stall",
-    deltas: [
-      { role: "assistant", content: "vou gravar " },
-      { tool_calls: [{ index: 0, id: "pendente", type: "function", function: { name: "write_file", arguments: args } }] },
-      { content: MARK },
-    ],
+    parts: [textPart("vou gravar "), tool("write_file", args, "pendente"), textPart(MARK)],
   });
 
   for (const [label, cut] of [["pela metade", 0.5], ["já completos", 1]] as const) {
@@ -153,9 +144,8 @@ describe("estresse: cancelar no meio do streaming com tool call", () => {
 
     await session.send("continue");
     expectValidHistory(fake.requests[2]);
-    const made = sent(fake.requests[2]).flatMap((m) => m.tool_calls ?? []).map((c) => c.function.arguments);
-    expect(made).toHaveLength(1);
-    expect(made[0]).toContain("feito.txt");
+    const made = sent(fake.requests[2]).flatMap((m) => m.calls ?? []).map((c) => c.args);
+    expect(made).toEqual([{ path: "feito.txt", content: "feito" }]);
   });
 
   test("em cada evento do turno: o histórico diz a verdade sobre o que rodou", async () => {
@@ -183,8 +173,8 @@ describe("estresse: cancelar no meio do streaming com tool call", () => {
       expectValidHistory(request);
       const messages = sent(request);
       for (const [tool, file] of [["write_file", "a.txt"], ["execute_command", "b.txt"]] as const) {
-        const made = messages.flatMap((m) => m.tool_calls ?? []).find((c) => c.function.name === tool);
-        const result = messages.find((m) => m.role === "tool" && m.tool_call_id === made?.id)?.content;
+        const made = messages.flatMap((m) => m.calls ?? []).find((c) => c.name === tool);
+        const result = messages.find((m) => m.role === "tool" && m.callId === made?.id)?.content;
         const exists = existsSync(join(cwd, file));
         // Never a file the model does not know about, nor a success for something that did not run.
         if (exists) expect({ at, tool, known: Boolean(made) && result !== NOT_RUN_AFTER_CANCEL }).toEqual({ at, tool, known: true });
@@ -377,7 +367,7 @@ describe("estresse: /undo depois de um turno com subagente", () => {
     const { session, fake } = await open(cwd, [
       calls(call("run_task", { description: "mexer", prompt: "mexa" })),
       subagentWork[0]!,
-      { kind: "stall", deltas: [{ role: "assistant", content: "ainda vou" }] },
+      { kind: "stall", parts: [textPart("ainda vou")] },
     ]);
     const turn = session.send("delegue");
     await until(() => fake.requests.length === 3, "subagente no segundo passo");

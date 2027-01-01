@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { serve } from "./helpers/node.js";
-import { buildOpenAIMessages } from "../src/providers/openai-chat.js";
+import { flat, refusal, sse, stop, text, think, tool } from "./helpers/wire.js";
+import { buildMessages } from "../src/providers/anthropic-messages.js";
 import { CHAT_MODELS, isChatModel, modelNotice, modelSpec } from "../src/providers/catalog.js";
 import { modelFamily, reasoningEffortFor, thinkingFieldsFor } from "../src/reasoning.js";
 import { compressHistory } from "../src/context.js";
@@ -14,17 +15,6 @@ const config = (baseURL: string, model: string, extra: Partial<AppConfig> = {}):
   reasoning: "high",
   mcpServers: {},
   ...extra,
-});
-
-const sse = (events: unknown[]) =>
-  new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", {
-    headers: { "Content-Type": "text/event-stream" },
-  });
-const chunk = (delta: unknown, finish_reason: string | null = null) => ({
-  id: "x",
-  object: "chat.completion.chunk",
-  model: "m",
-  choices: [{ index: 0, delta, finish_reason }],
 });
 
 describe("famílias de modelos da Alibaba", () => {
@@ -48,24 +38,20 @@ describe("famílias de modelos da Alibaba", () => {
 
   test("cada família recebe os campos de raciocínio dela", () => {
     expect(thinkingFieldsFor("modelo", "high")).toEqual({});
-    expect(thinkingFieldsFor("auto", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
-    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high")).toEqual({ enable_thinking: true });
-    expect(thinkingFieldsFor("qwen4-max", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
-    expect(thinkingFieldsFor("qwen4-max", "none")).toEqual({
-      enable_thinking: false,
-    });
-    expect(thinkingFieldsFor("glm-5.4", "high")).toEqual({
-      enable_thinking: true,
-      clear_thinking: false,
-    });
+    for (const model of ["auto", "deepseek-v4.1-flash", "qwen4-max", "glm-5.4"]) {
+      expect(thinkingFieldsFor(model, "high")).toEqual({ thinking: { type: "enabled" } });
+    }
+    expect(thinkingFieldsFor("qwen4-max", "none")).toEqual({ thinking: { type: "disabled" } });
+    // Só pensa: desligar é recusado, então o campo não vai.
+    expect(thinkingFieldsFor("glm-5.4", "none")).toEqual({});
   });
 
-  test("reasoning_effort é mapeado para os níveis que cada família aceita", () => {
+  test("effort é mapeado para os níveis que cada família aceita", () => {
     expect(reasoningEffortFor("qwen4-max", "ultra")).toBe("max");
     expect(reasoningEffortFor("qwen4-max", "none")).toBeUndefined();
   });
 
-  test("o histórico completo volta com o reasoning_content integral das mensagens", () => {
+  test("o histórico completo volta com o thinking integral das mensagens", () => {
     const messages: ChatMessage[] = [
       { role: "user", content: "leia o arquivo" },
       {
@@ -79,14 +65,20 @@ describe("famílias de modelos da Alibaba", () => {
       { role: "user", content: "obrigado" },
     ];
     for (const model of ["qwen4-max", "glm-5.4", "deepseek-v4-pro", "auto"]) {
-      const out = buildOpenAIMessages(config("https://exemplo.test/v1", model, { system: "sistema" }), messages);
-      expect(out.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "assistant", "user"]);
-      const assistants = out.filter((m) => m.role === "assistant") as { reasoning_content?: string }[];
-      expect(assistants.map((m) => m.reasoning_content)).toEqual(["pensei antes da ferramenta", "pensei no fim"]);
+      const out = flat(buildMessages(config("https://exemplo.test", model, { system: "sistema" }), messages));
+      expect(out).toEqual([
+        { role: "system", content: "sistema" },
+        { role: "user", content: "leia o arquivo" },
+        { role: "assistant", content: "", thinking: "pensei antes da ferramenta", calls: [{ id: "c1", name: "read_file", args: { path: "a.txt" } }] },
+        { role: "tool", callId: "c1", content: "conteúdo" },
+        { role: "assistant", content: "pronto", thinking: "pensei no fim" },
+        { role: "user", content: "obrigado" },
+      ]);
     }
-    // An unknown model never gets the field (some reject unknown ones).
-    const generic = buildOpenAIMessages(config("https://exemplo.test/v1", "modelo-generico"), messages);
-    expect(generic.some((m) => "reasoning_content" in (m as object))).toBe(false);
+    // An unknown model never gets the thinking back (some reject unknown blocks).
+    const generic = flat(buildMessages(config("https://exemplo.test", "modelo-generico"), messages));
+    expect(generic.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
+    expect(generic.some((m) => "thinking" in m)).toBe(false);
   });
 
   test("a compactação não encurta o reasoning preservado (DeepSeek/Qwen/GLM)", () => {
@@ -121,15 +113,15 @@ describe("famílias de modelos da Alibaba", () => {
       async fetch(req) {
         bodies.push(await req.json());
         if ("tool_choice" in bodies.at(-1)) {
-          return Response.json({ error: { message: "[auto] auto does not support parameter(s): tool_choice" } }, { status: 400 });
+          return refusal("[auto] auto does not support parameter(s): tool_choice");
         }
-        return sse([chunk({ content: "ok" }, "stop")]);
+        return sse(text("ok"), stop());
       },
     });
     try {
       const events: StreamEvent[] = [];
       for await (const ev of streamChat({
-        config: config(`http://127.0.0.1:${server.port}/v1`, "auto"),
+        config: config(`http://127.0.0.1:${server.port}`, "auto"),
         messages: [{ role: "user", content: "oi" }],
         tools: [{ name: "read_file", description: "lê", inputSchema: { type: "object", properties: {} } }] as never,
         reasoning: "high",
@@ -151,18 +143,15 @@ describe("famílias de modelos da Alibaba", () => {
         bodies.push(await req.json());
         requests++;
         if (requests === 1) {
-          return sse([
-            chunk({ reasoning_content: "pensei na chamada" }),
-            chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] }, "tool_calls"),
-          ]);
+          return sse(think("pensei na chamada"), tool("read_file", { path: "a.txt" }, "c1"), stop("tool_use"));
         }
-        return sse([chunk({ content: "fim" }, "stop")]);
+        return sse(text("fim"), stop());
       },
     });
     try {
       const events: StreamEvent[] = [];
       for await (const ev of streamChat({
-        config: config(`http://127.0.0.1:${server.port}/v1`, "qwen4-max", { system: "sistema" }),
+        config: config(`http://127.0.0.1:${server.port}`, "qwen4-max", { system: "sistema" }),
         messages: [{ role: "user", content: "oi" }],
         tools: [{ server: "builtin", name: "read_file", description: "Read", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
         reasoning: "high",
@@ -171,22 +160,31 @@ describe("famílias de modelos da Alibaba", () => {
         events.push(ev);
       }
       expect(requests).toBe(2);
-      expect(bodies[0].enable_thinking).toBe(true);
-      expect(bodies[0].reasoning_effort).toBe("high");
-      expect(bodies[0].messages[0]).toEqual({ role: "system", content: "sistema" });
-      // Second request carries the whole prefix: system, user, assistant(tool_calls + reasoning), tool.
+      expect(bodies[0].thinking).toEqual({ type: "enabled" });
+      expect(bodies[0].output_config).toEqual({ effort: "high" });
+      expect(flat(bodies[0])).toEqual([
+        { role: "system", content: "sistema" },
+        { role: "user", content: "oi" },
+      ]);
+      // Second request carries the whole prefix: system, user, assistant (thinking + call), result.
       const second = bodies[1];
-      expect(second.messages[0]).toEqual({ role: "system", content: "sistema" });
-      expect(second.messages[1]).toEqual({ role: "user", content: "oi" });
-      expect(second.messages[2]).toMatchObject({
+      expect(flat(second)).toEqual([
+        ...flat(bodies[0]),
+        { role: "assistant", content: "", thinking: "pensei na chamada", calls: [{ id: "c1", name: "read_file", args: { path: "a.txt" } }] },
+        { role: "tool", callId: "c1", content: "conteudo" },
+      ]);
+      // On the wire, the thinking comes before the call, with the empty signature the provider sends.
+      expect(second.messages[1]).toEqual({
         role: "assistant",
-        reasoning_content: "pensei na chamada",
-        tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }],
+        content: [
+          { type: "thinking", thinking: "pensei na chamada", signature: "" },
+          { type: "tool_use", id: "c1", name: "read_file", input: { path: "a.txt" } },
+        ],
       });
-      expect(second.messages[3]).toMatchObject({ role: "tool", tool_call_id: "c1", content: "conteudo" });
       // The same tools and system prompt are re-sent, so the provider cache sees the same prefix.
       expect(second.tools).toEqual(bodies[0].tools);
-      expect(second.enable_thinking).toBe(true);
+      expect(second.system).toEqual(bodies[0].system);
+      expect(second.thinking).toEqual({ type: "enabled" });
       expect((events.find((e) => e.type === "done") as { content: string }).content).toContain("fim");
     } finally {
       server.stop(true);

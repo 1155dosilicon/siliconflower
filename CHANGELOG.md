@@ -6,6 +6,20 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+### Alterado
+- **O agente conversa com a Alibaba só pelo endpoint compatível com a Anthropic** (`/apps/anthropic/v1/messages`), no Token Plan e na API do Model Studio; o pacote `openai` saiu e o `@anthropic-ai/sdk` entrou (`src/providers/anthropic-messages.ts`, `src/llm.ts`).
+- **Endereço antigo é convertido sozinho**: `/compatible-mode/v1` no `config.json`, em `SILICONFLOWER_BASE_URL` ou em `--base-url` vira `/apps/anthropic`; chave, modelo, hooks e MCP ficam como estavam (`src/config.ts`).
+- **Cache marcado no system e no fim do histórico** (`cache_control`), o que liga o cache próprio do `qwen4-max`; os tokens gravados contam na entrada e têm preço opcional em `prices` (`cacheWrite`) (`src/cost.ts`).
+- **O raciocínio volta ao modelo em blocos, com a assinatura intacta** quando há uma; conversas salvas por versões anteriores continuam abrindo (`src/types.ts`).
+
+### Corrigido
+- **Conversa maior que a janela do modelo é compactada e repetida** também com a mensagem que a Alibaba usa hoje (`Range of input length should be ...`); antes o turno terminava em erro (`src/providers/errors.ts`).
+- **Falha do provedor no meio da resposta repete o passo**, como uma conexão que caiu (`src/providers/errors.ts`).
+- **Modelo que a Alibaba não conhece é explicado**, com a dica de trocar por `/model` (`src/llm.ts`).
+
+### Removido
+- **Áudio não é mais enviado ao modelo** (só os Qwen-Omni aceitavam): o arquivo é recusado com um aviso, e o áudio vindo de um servidor MCP vira nota (`src/services/media.ts`).
+
 ## [0.27.1] - 2026-12-27
 
 ### Corrigido

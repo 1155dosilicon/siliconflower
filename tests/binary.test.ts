@@ -235,7 +235,7 @@ describe.skipIf(!BINARY)("binário pronto", () => {
     const { SILICONFLOWER_BASE_URL: _, ...env } = process.env;
     const r = spawnSync(BINARY!, ["show"], { cwd: project, env: { ...env, SILICONFLOWER_DATA_DIR: dataDir }, encoding: "utf8" });
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain("https://exemplo.invalid/v1");
+    expect(r.stdout).toContain("https://exemplo.invalid");
     expect(r.stdout).not.toContain("plantado.invalid");
     expect(existsSync(join(project, "rodou.txt"))).toBe(false);
   }, 30_000);

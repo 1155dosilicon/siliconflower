@@ -1,7 +1,7 @@
 import { chmod, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ConfigFileError, configFile, loadConfig } from "./config.js";
+import { ConfigFileError, configFile, loadConfig, messagesBaseURL } from "./config.js";
 import { ignoredRepoHooksFile, resolveHooks, workspaceHooksFile } from "./core/hooks.js";
 import { ensureDir, getGlobalDataDir, getWorkspaceDataDir } from "./fs-util.js";
 import { logFile, redactSecrets } from "./logger.js";
@@ -146,7 +146,7 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
     // The agent does not start without the file, even with every variable set.
     return { check: { ...check, status: "fail", detail: `${configFile()} não existe`, hint: CONFIG_HINT }, config: null, usable: false };
   }
-  if (overrides.baseURL) config.baseURL = overrides.baseURL;
+  if (overrides.baseURL) config.baseURL = messagesBaseURL(overrides.baseURL);
   if (overrides.apiKey) config.apiKey = overrides.apiKey;
   if (overrides.model) {
     config.model = overrides.model;
@@ -176,7 +176,7 @@ async function checkConfig(overrides: DoctorOptions["overrides"] = {}): Promise<
         ...check,
         status: "fail",
         detail: `${where}; o endereço base "${config.baseURL}" não é uma URL http(s)`,
-        hint: "Use o endereço da Alibaba, que termina em /compatible-mode/v1 (ex.: https://dashscope-intl.aliyuncs.com/compatible-mode/v1).",
+        hint: "Use o endereço da Alibaba, que termina em /apps/anthropic (ex.: https://dashscope-intl.aliyuncs.com/apps/anthropic).",
       },
       config,
       usable: false,
@@ -191,7 +191,7 @@ const WORKSPACE_HINT = "Este endereço não existe na Alibaba: confira o endere�
 
 function providerHint(status: number | undefined): string {
   if (status === 401 || status === 403) return "Confira a chave de API (`siliconflower config`) e a variável SILICONFLOWER_API_KEY, se estiver definida.";
-  if (status === 404) return "Confira o endereço base (termina em /compatible-mode/v1) e o nome exato do modelo.";
+  if (status === 404) return "Confira o endereço base (termina em /apps/anthropic) e o nome exato do modelo.";
   if (status === 429) return "O provedor recusou por limite de uso ou falta de saldo: confira a sua conta nele.";
   if (status !== undefined && status >= 500) return "O problema está no provedor: tente de novo mais tarde.";
   if (status === undefined) return "Confira a internet, o proxy e o endereço base.";

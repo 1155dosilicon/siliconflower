@@ -17,36 +17,22 @@ import {
 } from "../src/reasoning.js";
 import { sampleViaProvider, samplingOutputLimit, type SamplingRequestParams } from "../src/services/sampling.js";
 import { startFakeProvider, type FakeProvider } from "./helpers/fake-provider.js";
+import { message, refusal, text } from "./helpers/wire.js";
 import type { AppConfig } from "../src/types.js";
 
 const CHECK_PROMPT = "Responda apenas: ok";
 const TEST_KEY = "sk-chave-segredo-123456";
-const REASONING_KEYS = [
-  "thinking",
-  "enable_thinking",
-  "preserve_thinking",
-  "clear_thinking",
-  "reasoning_effort",
-  "thinking_budget",
-] as const;
+const REASONING_KEYS = ["thinking", "output_config"] as const;
+/** Nomes do protocolo anterior, que nenhum pedido pode levar. */
+const OLD_KEYS = ["enable_thinking", "preserve_thinking", "clear_thinking", "reasoning_effort", "thinking_budget", "max_completion_tokens"] as const;
 
-const ALI = "https://dashscope.aliyuncs.com/compatible-mode/v1";
-const GENERIC = "https://exemplo.test/v1";
+const ALI = "https://dashscope.aliyuncs.com/apps/anthropic";
+const GENERIC = "https://exemplo.test";
 
 // Os mesmos hosts em http://, roteados para um servidor falso local via HTTP_PROXY nos testes de sampling.
-const ALI_HTTP = "http://dashscope.aliyuncs.com/compatible-mode/v1";
+const ALI_HTTP = "http://dashscope.aliyuncs.com/apps/anthropic";
 
-const okResponse = () =>
-  new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-  });
-
-const refusalResponse = (message: string, status = 400) =>
-  new Response(JSON.stringify({ error: { message } }), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+const okResponse = () => Response.json(message([text("ok")]));
 
 interface RecordedCall {
   url: string;
@@ -77,7 +63,7 @@ interface CheckCase {
   baseURL: string;
   model: string;
   apiKey: string;
-  enableThinking?: boolean;
+  thinking?: "enabled";
   effort?: string;
 }
 
@@ -87,15 +73,15 @@ const FAMILY_CASES: CheckCase[] = [
     baseURL: ALI,
     model: "deepseek-v4.1-flash",
     apiKey: "sk-deepseek-segredo-123456",
-    enableThinking: true,
+    thinking: "enabled",
     effort: "high",
   },
   {
-    name: "Qwen no Alibaba Model Studio (compatible-mode)",
+    name: "Qwen no Alibaba Model Studio",
     baseURL: ALI,
     model: "qwen4-max",
     apiKey: "sk-qwen-segredo-123456",
-    enableThinking: true,
+    thinking: "enabled",
     effort: "high",
   },
   {
@@ -103,14 +89,14 @@ const FAMILY_CASES: CheckCase[] = [
     baseURL: ALI,
     model: "glm-4.7",
     apiKey: "sk-qwen-segredo-123456",
-    enableThinking: true,
+    thinking: "enabled",
   },
   {
     name: "GLM-5.4 (effort high/max)",
     baseURL: ALI,
     model: "glm-5.4",
     apiKey: "sk-qwen-segredo-123456",
-    enableThinking: true,
+    thinking: "enabled",
     effort: "high",
   },
   {
@@ -118,7 +104,7 @@ const FAMILY_CASES: CheckCase[] = [
     baseURL: ALI,
     model: "glm-5.1",
     apiKey: "sk-qwen-segredo-123456",
-    enableThinking: true,
+    thinking: "enabled",
     effort: "high",
   },
   {
@@ -132,7 +118,7 @@ const FAMILY_CASES: CheckCase[] = [
     baseURL: ALI,
     model: "auto",
     apiKey: "sk-qwen-segredo-123456",
-    enableThinking: true,
+    thinking: "enabled",
     effort: "high",
   },
 ];
@@ -149,22 +135,21 @@ describe("checkProvider em cada família", () => {
       expect(check.message.includes("não está na lista")).toBe(!CHAT_MODELS.includes(c.model));
       expect(provider.calls).toHaveLength(1);
       const call = provider.calls[0]!;
-      expect(call.url).toBe(`${c.baseURL}/chat/completions`);
+      expect(call.url).toBe(`${c.baseURL}/v1/messages`);
       expect(call.method).toBe("POST");
       expect(call.headers).toMatchObject({
         Authorization: `Bearer ${c.apiKey}`,
         "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
       });
       expect(call.body).toMatchObject({
         model: c.model,
         messages: [{ role: "user", content: CHECK_PROMPT }],
       });
-      expect(call.body.max_completion_tokens).toBe(16);
-      expectAbsent(call.body, ["max_tokens", "thinking", "preserve_thinking", "clear_thinking", "thinking_budget"]);
-      expect(call.body.enable_thinking).toBe(c.enableThinking);
-      expect(call.body.reasoning_effort).toBe(c.effort);
-      // O check é um pedido mínimo: não precisa dos flags que preservam o histórico do turno.
-      expectAbsent(call.body, ["preserve_thinking", "clear_thinking"]);
+      expect(call.body.max_tokens).toBe(16);
+      expect(call.body.thinking).toEqual(c.thinking && { type: c.thinking });
+      expect(call.body.output_config).toEqual(c.effort && { effort: c.effort });
+      expectAbsent(call.body, OLD_KEYS);
     });
   }
 
@@ -174,7 +159,7 @@ describe("checkProvider em cada família", () => {
       { baseURL: `${ALI}/`, apiKey: "sk-deepseek-segredo-123456", model: "deepseek-v4.1-flash" },
       provider.fetchImpl
     );
-    expect(provider.calls[0]!.url).toBe(`${ALI}/chat/completions`);
+    expect(provider.calls[0]!.url).toBe(`${ALI}/v1/messages`);
   });
 
   test("modelo de voz, imagem ou vídeo é recusado com explicação, sem chamar a API", async () => {
@@ -197,15 +182,15 @@ describe("checkProvider em cada família", () => {
     expect(provider.calls[0]!.body).toEqual({
       model: "modelo-generico",
       messages: [{ role: "user", content: CHECK_PROMPT }],
-      max_completion_tokens: 16,
+      max_tokens: 16,
     });
   });
 
   test("modelos thinking-only recebem thinking habilitado no check (não tenta desligar)", async () => {
     const cases: { baseURL: string; model: string; expected: Record<string, unknown> }[] = [
-      { baseURL: ALI, model: "qwen3.8-2.4t", expected: { enable_thinking: true, reasoning_effort: "high" } },
-      { baseURL: ALI, model: "qwen3.7-max-preview", expected: { enable_thinking: true, reasoning_effort: "high" } },
-      { baseURL: ALI, model: "qwen3.7-max-2026-05-17", expected: { enable_thinking: true, reasoning_effort: "high" } },
+      { baseURL: ALI, model: "qwen3.8-2.4t", expected: { thinking: { type: "enabled" }, output_config: { effort: "high" } } },
+      { baseURL: ALI, model: "qwen3.7-max-preview", expected: { thinking: { type: "enabled" }, output_config: { effort: "high" } } },
+      { baseURL: ALI, model: "qwen3.7-max-2026-05-17", expected: { thinking: { type: "enabled" }, output_config: { effort: "high" } } },
     ];
     for (const c of cases) {
       const provider = scripted([okResponse()]);
@@ -213,16 +198,21 @@ describe("checkProvider em cada família", () => {
       expect(check.ok).toBe(true);
       const body = provider.calls[0]!.body;
       expect(body).toMatchObject(c.expected);
-      expect(body.max_completion_tokens).toBe(16);
-      expectAbsent(body, ["max_tokens", "preserve_thinking", "clear_thinking"]);
+      expect(body.max_tokens).toBe(16);
+      expectAbsent(body, OLD_KEYS);
     }
   });
 });
 
 describe("checkProvider: parâmetros recusados pelo modelo", () => {
-  for (const [model, field] of [["qwen4-max", "enable_thinking"], ["deepseek-v4-pro", "reasoning_effort"], ["glm-5.4", "enable_thinking"]] as const) {
+  // As mensagens da Alibaba usam os nomes dela para `thinking` e `output_config.effort`.
+  for (const [model, field, reason] of [
+    ["qwen4-max", "enable_thinking", "The value of the enable_thinking parameter is restricted to True."],
+    ["deepseek-v4-pro", "reasoning_effort", "'reasoning_effort' must be one of: 'low', 'high', 'max'"],
+    ["glm-5.4", "enable_thinking", "Unsupported parameter: enable_thinking"],
+  ] as const) {
     test(`${model} recusa ${field}: repete sem os parâmetros de raciocínio e ok com nota`, async () => {
-      const provider = scripted([refusalResponse(`Unsupported parameter: ${field}`), okResponse()]);
+      const provider = scripted([refusal(reason), okResponse()]);
       const check = await checkProvider({ baseURL: ALI, apiKey: TEST_KEY, model }, provider.fetchImpl);
 
       expect(check.ok).toBe(true);
@@ -230,15 +220,14 @@ describe("checkProvider: parâmetros recusados pelo modelo", () => {
       expect(check.message).toContain("recusa");
       expect(check.message).toContain("sem eles");
       expect(provider.calls).toHaveLength(2);
-      expect(provider.calls[0]!.body).toMatchObject({ enable_thinking: true, reasoning_effort: "high", max_completion_tokens: 16 });
-      expectAbsent(provider.calls[1]!.body, REASONING_KEYS);
-      expect(provider.calls[1]!.body.max_completion_tokens).toBe(16);
+      expect(provider.calls[0]!.body).toMatchObject({ thinking: { type: "enabled" }, output_config: { effort: "high" }, max_tokens: 16 });
+      expectAbsent(provider.calls[1]!.body, [...REASONING_KEYS, ...OLD_KEYS]);
+      expect(provider.calls[1]!.body.max_tokens).toBe(16);
     });
   }
 
-
   test("modelo genérico que recusa thinking não dispara fallback de raciocínio (nada foi enviado)", async () => {
-    const provider = scripted([refusalResponse("Unsupported parameter: thinking"), okResponse()]);
+    const provider = scripted([refusal("Unsupported parameter: thinking"), okResponse()]);
     const check = await checkProvider(
       { baseURL: GENERIC, apiKey: "sk-generico-segredo-123456", model: "modelo-generico" },
       provider.fetchImpl
@@ -251,14 +240,14 @@ describe("checkProvider: parâmetros recusados pelo modelo", () => {
 
   test("400 de valor grande não é confundido com recusa do nome do parâmetro de tokens", async () => {
     const cases: { baseURL: string; model: string; message: string }[] = [
-      { baseURL: ALI, model: "qwen4-max", message: "max_completion_tokens is too large: maximum is 8192" },
+      { baseURL: ALI, model: "qwen4-max", message: "Range of max_completion_tokens should be [1, 131072]" },
     ];
     for (const c of cases) {
-      const provider = scripted([refusalResponse(c.message, 400), okResponse()]);
+      const provider = scripted([refusal(c.message, 400), okResponse()]);
       const check = await checkProvider({ baseURL: c.baseURL, apiKey: TEST_KEY, model: c.model }, provider.fetchImpl);
       expect(provider.calls).toHaveLength(1);
       expect(check).toMatchObject({ ok: false, status: 400 });
-      expect(check.message).toContain("too large");
+      expect(check.message).toContain(c.message);
     }
   });
 });
@@ -273,8 +262,8 @@ describe("checkProvider: falha não é mascarada como fallback", () => {
     for (const status of [401, 403, 404, 500] as const) {
       test(`${target.label}: HTTP ${status} citando thinking/effort/max_tokens não repete e não vaza a chave`, async () => {
         const key = "sk-erro-segredo-123456";
-        const trap = `Invalid API key ${key}: Unsupported parameter thinking, reasoning_effort, max_tokens, max_completion_tokens`;
-        const provider = scripted([refusalResponse(trap, status), okResponse()]);
+        const trap = `Invalid API key ${key}: Unsupported parameter thinking, output_config.effort, reasoning_effort, max_tokens, max_completion_tokens`;
+        const provider = scripted([refusal(trap, status), okResponse()]);
         const check = await checkProvider({ baseURL: target.baseURL, apiKey: key, model: target.model }, provider.fetchImpl);
 
         expect(provider.calls).toHaveLength(1);
@@ -321,7 +310,7 @@ describe("checkProvider: falha não é mascarada como fallback", () => {
   });
 
   test("400 sem relação com parâmetros conhecidos retorna falha com o motivo do provedor", async () => {
-    const provider = scripted([refusalResponse("modelo não encontrado", 400), okResponse()]);
+    const provider = scripted([refusal("modelo não encontrado", 400), okResponse()]);
     const check = await checkProvider({ baseURL: ALI, apiKey: TEST_KEY, model: "glm-5.4" }, provider.fetchImpl);
 
     expect(provider.calls).toHaveLength(1);
@@ -330,43 +319,31 @@ describe("checkProvider: falha não é mascarada como fallback", () => {
   });
 });
 
-describe("parâmetros de preservação, effort e tokens que o turno real envia", () => {
-  test("preserve_thinking/clear_thinking só vão com o thinking ligado e o histórico preservado", () => {
-    // Qwen no Alibaba Model Studio: preserve_thinking para as gerações atuais.
-    expect(thinkingFieldsFor("qwen4-max", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
-    expect(thinkingFieldsFor("qwen3.8-max", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
-    expect(thinkingFieldsFor("qwen3.7-max-preview", "high")).toEqual({
-      enable_thinking: true,
-      preserve_thinking: true,
-    });
-    expect(thinkingFieldsFor("qwen3-max", "high")).toEqual({ enable_thinking: true });
-    expect(thinkingFieldsFor("qwen4-max", "none")).toEqual({ enable_thinking: false });
-    expect(thinkingFieldsFor("qwen3.8-2.4t", "high")).toEqual({ enable_thinking: true, preserve_thinking: true });
-
-    // GLM no Alibaba Model Studio: enable_thinking + clear_thinking; GLM-5.4 não desliga.
-    expect(thinkingFieldsFor("glm-5.4", "high")).toEqual({ enable_thinking: true, clear_thinking: false });
-    expect(thinkingFieldsFor("glm-5.3", "high")).toEqual({ enable_thinking: true, clear_thinking: false });
+describe("parâmetros de raciocínio, effort e tokens que o turno real envia", () => {
+  test("thinking vai ligado ou desligado conforme o nível, e nunca desligado em quem só pensa", () => {
+    for (const model of ["qwen4-max", "qwen3.8-max", "qwen3.7-max-preview", "qwen3-max", "qwen3.8-2.4t", "glm-5.4", "glm-5.3"]) {
+      expect(thinkingFieldsFor(model, "high")).toEqual({ thinking: { type: "enabled" } });
+    }
+    expect(thinkingFieldsFor("qwen4-max", "none")).toEqual({ thinking: { type: "disabled" } });
+    expect(thinkingFieldsFor("qwen4-max", "high", { lowered: true })).toEqual({ thinking: { type: "disabled" } });
+    // GLM-5.4 não desliga.
     expect(thinkingFieldsFor("glm-5.4", "none")).toEqual({});
-
-    // O check e o sampling pedem includePreserve: false; preserveThinking: false também omite os flags.
-    expect(thinkingFieldsFor("qwen4-max", "high", { includePreserve: false })).toEqual({ enable_thinking: true });
-    expect(thinkingFieldsFor("qwen4-max", "high", { preserveThinking: false })).toEqual({ enable_thinking: true });
   });
 
-  test("GLM-4.7 não é thinking-only: desliga e liga, sem reasoning_effort", () => {
+  test("GLM-4.7 não é thinking-only: desliga e liga, sem effort", () => {
     expect(canDisableThinking("glm-4.7")).toBe(true);
     expect(canDisableThinking("Pro/zai-org/GLM-4.7")).toBe(true);
-    expect(thinkingFieldsFor("glm-4.7", "none")).toEqual({ enable_thinking: false });
-    expect(thinkingFieldsFor("glm-4.7", "high")).toEqual({ enable_thinking: true });
+    expect(thinkingFieldsFor("glm-4.7", "none")).toEqual({ thinking: { type: "disabled" } });
+    expect(thinkingFieldsFor("glm-4.7", "high")).toEqual({ thinking: { type: "enabled" } });
     expect(reasoningEffortFor("glm-4.7", "high")).toBeUndefined();
     expect(reasoningOptions("glm-4.7")).toEqual(["none", "high"]);
   });
 
   test("modelos thinking-only nunca recebem parâmetro de desligar (e não oferecem none)", () => {
     const forced: { baseURL: string; model: string; high: Record<string, unknown> }[] = [
-      { baseURL: ALI, model: "qwen3.8-2.4t", high: { enable_thinking: true, preserve_thinking: true } },
-      { baseURL: ALI, model: "qwen3.7-max-preview", high: { enable_thinking: true, preserve_thinking: true } },
-      { baseURL: ALI, model: "qwen3.7-max-2026-05-17", high: { enable_thinking: true, preserve_thinking: true } },
+      { baseURL: ALI, model: "qwen3.8-2.4t", high: { thinking: { type: "enabled" } } },
+      { baseURL: ALI, model: "qwen3.7-max-preview", high: { thinking: { type: "enabled" } } },
+      { baseURL: ALI, model: "qwen3.7-max-2026-05-17", high: { thinking: { type: "enabled" } } },
     ];
     for (const f of forced) {
       expect(canDisableThinking(f.model)).toBe(false);
@@ -397,10 +374,7 @@ describe("parâmetros de preservação, effort e tokens que o turno real envia",
     }
   });
 
-  test("reasoning_effort é mapeado por modelo", () => {
-
-
-
+  test("o effort é mapeado por modelo", () => {
     // Alibaba: Qwen/DeepSeek/GLM-5.x recebem; GLM-5.1 usa xhigh no topo.
     expect(reasoningEffortFor("qwen4-max", "high")).toBe("high");
     expect(reasoningEffortFor("qwen4-max", "max")).toBe("max");
@@ -540,21 +514,21 @@ describe("doctor em cada família", () => {
       expect(check.status).toBe("ok");
       expect(check.detail).toStartWith(`Conexão ok: o modelo ${c.model} respondeu.`);
       expect(provider.calls).toHaveLength(1);
-      expect(provider.calls[0]!.url).toBe(`${c.baseURL}/chat/completions`);
+      expect(provider.calls[0]!.url).toBe(`${c.baseURL}/v1/messages`);
       const body = provider.calls[0]!.body;
       expect(body.model).toBe(c.model);
-      expect(body.max_completion_tokens).toBe(16);
-      expectAbsent(body, ["max_tokens", "thinking"]);
-      expect(body.enable_thinking).toBe(c.enableThinking);
-      expect(body.reasoning_effort).toBe(c.effort);
+      expect(body.max_tokens).toBe(16);
+      expect(body.thinking).toEqual(c.thinking && { type: c.thinking });
+      expect(body.output_config).toEqual(c.effort && { effort: c.effort });
+      expectAbsent(body, OLD_KEYS);
       expect(formatDoctorReport(report)).toContain(`[ok]    Provedor de IA: Conexão ok: o modelo ${c.model} respondeu.`);
     }, 60_000);
   }
 
-  test("reporta ok com nota quando o modelo recusa enable_thinking", async () => {
+  test("reporta ok com nota quando o modelo recusa o thinking", async () => {
     const key = "sk-doctor-alibaba-segredo-123456";
     writeConfig({ baseURL: ALI, apiKey: key, model: "Qwen/Qwen3.8-Max", reasoning: "high" });
-    const provider = scripted([refusalResponse("Unsupported parameter: enable_thinking"), okResponse()]);
+    const provider = scripted([refusal("Unsupported parameter: enable_thinking"), okResponse()]);
     const report = await runDoctor({ cwd, fetchImpl: provider.fetchImpl });
 
     expect(report.ok).toBe(true);
@@ -564,8 +538,8 @@ describe("doctor em cada família", () => {
     expect(check.detail).toContain("recusa");
     expect(check.detail).toContain("sem eles");
     expect(provider.calls).toHaveLength(2);
-    expect(provider.calls[0]!.body).toMatchObject({ enable_thinking: true, max_completion_tokens: 16 });
-    expectAbsent(provider.calls[1]!.body, REASONING_KEYS);
+    expect(provider.calls[0]!.body).toMatchObject({ thinking: { type: "enabled" }, max_tokens: 16 });
+    expectAbsent(provider.calls[1]!.body, [...REASONING_KEYS, ...OLD_KEYS]);
     const text = formatDoctorReport(report);
     expect(text).toContain("Provedor de IA: Conexão ok");
     expect(text).toContain("recusa");
@@ -574,7 +548,7 @@ describe("doctor em cada família", () => {
 
   test("host que não existe na Alibaba: a dica aponta o endereço, não a chave", async () => {
     writeConfig({ baseURL: ALI, apiKey: TEST_KEY, model: "qwen4-max", reasoning: "high" });
-    const report = await runDoctor({ cwd, fetchImpl: scripted([refusalResponse("Workspace endpoint is invalid.")]).fetchImpl });
+    const report = await runDoctor({ cwd, fetchImpl: scripted([refusal("Workspace endpoint is invalid.")]).fetchImpl });
     const check = find(report, "provider");
     expect(check.status).toBe("fail");
     expect(check.hint).toContain("Este endereço não existe na Alibaba");
@@ -587,8 +561,8 @@ describe("doctor em cada família", () => {
     test(`HTTP ${status} vira falha com dica e a chave não chega ao relatório`, async () => {
       const key = "sk-doctor-erro-segredo-123456";
       writeConfig({ baseURL: ALI, apiKey: key, model: "glm-5.4", reasoning: "high" });
-      const trap = `erro ${key}: Unsupported parameter thinking, reasoning_effort, max_tokens, max_completion_tokens`;
-      const provider = scripted([refusalResponse(trap, status)]);
+      const trap = `erro ${key}: Unsupported parameter thinking, output_config.effort, reasoning_effort, max_tokens, max_completion_tokens`;
+      const provider = scripted([refusal(trap, status)]);
       const report = await runDoctor({ cwd, fetchImpl: provider.fetchImpl });
 
       expect(report.ok).toBe(false);
@@ -636,7 +610,7 @@ describe("doctor em cada família", () => {
     expect(find(report, "config").detail).toContain("modelo glm-5.4");
     expect(provider.calls).toHaveLength(1);
     expect(provider.calls[0]!.body.model).toBe("glm-5.4");
-    expect(provider.calls[0]!.body).toMatchObject({ enable_thinking: true, reasoning_effort: "high", max_completion_tokens: 16 });
+    expect(provider.calls[0]!.body).toMatchObject({ thinking: { type: "enabled" }, output_config: { effort: "high" }, max_tokens: 16 });
   }, 60_000);
 });
 
@@ -719,11 +693,11 @@ async function withOfficialProvider(run: (provider: FakeProvider) => Promise<voi
 
 describe("sampleViaProvider em cada família", () => {
   for (const f of [
-    { name: "DeepSeek", model: "deepseek-v4.1-flash", enableThinking: false },
-    { name: "Qwen", model: "qwen4-max", enableThinking: false },
-    { name: "auto", model: "auto", enableThinking: false },
-    { name: "GLM", model: "glm-5.2", enableThinking: false },
-    { name: "Qwen3.5-Omni", model: "qwen3.5-omni", enableThinking: undefined },
+    { name: "DeepSeek", model: "deepseek-v4.1-flash", thinking: { type: "disabled" } },
+    { name: "Qwen", model: "qwen4-max", thinking: { type: "disabled" } },
+    { name: "auto", model: "auto", thinking: { type: "disabled" } },
+    { name: "GLM", model: "glm-5.2", thinking: { type: "disabled" } },
+    { name: "Qwen3.5-Omni", model: "qwen3.5-omni", thinking: undefined },
   ]) {
     test(`${f.name}: desliga o raciocínio quando pode e pede 1024 tokens por padrão`, async () => {
       await withProvider(async (provider) => {
@@ -741,10 +715,9 @@ describe("sampleViaProvider em cada família", () => {
         expect(provider.requests[0]!.stream).toBe(false);
         const body = provider.requests[0]!.json;
         expect(body.model).toBe(f.model);
-        expect(body.max_completion_tokens).toBe(1024);
-        expectAbsent(body, ["max_tokens", "thinking"]);
-        expect(body.enable_thinking).toBe(f.enableThinking);
-        expectAbsent(body, ["preserve_thinking", "clear_thinking", "reasoning_effort"]);
+        expect(body.max_tokens).toBe(1024);
+        expect(body.thinking).toEqual(f.thinking);
+        expectAbsent(body, ["output_config", ...OLD_KEYS]);
       });
     });
   }
@@ -768,8 +741,8 @@ describe("sampleViaProvider em cada família", () => {
         expect(provider.requests).toHaveLength(1);
         const body = provider.requests[0]!.json;
         expect(body.model).toBe(f.model);
-        expect(body.max_completion_tokens).toBe(f.limit);
-        expectAbsent(body, ["thinking", "enable_thinking", "preserve_thinking", "clear_thinking", "reasoning_effort", "max_tokens"]);
+        expect(body.max_tokens).toBe(f.limit);
+        expectAbsent(body, [...REASONING_KEYS, ...OLD_KEYS]);
       });
     });
   }
@@ -785,8 +758,8 @@ describe("sampleViaProvider em cada família", () => {
       );
       expect(first?.model).toBe("glm-5.4");
       expect(provider.requests[0]!.json.model).toBe("glm-5.4");
-      expect(provider.requests[0]!.json.max_completion_tokens).toBe(131_072);
-      expectAbsent(provider.requests[0]!.json, ["thinking", "enable_thinking"]);
+      expect(provider.requests[0]!.json.max_tokens).toBe(131_072);
+      expectAbsent(provider.requests[0]!.json, [...REASONING_KEYS, ...OLD_KEYS]);
 
       provider.enqueue({ kind: "text", text: "qwen" });
       const second = await sampleViaProvider(
@@ -795,8 +768,8 @@ describe("sampleViaProvider em cada família", () => {
       );
       expect(second?.model).toBe("qwen3.7-max-preview");
       expect(provider.requests[1]!.json.model).toBe("qwen3.7-max-preview");
-      expect(provider.requests[1]!.json.max_completion_tokens).toBe(131_072);
-      expectAbsent(provider.requests[1]!.json, ["thinking", "enable_thinking"]);
+      expect(provider.requests[1]!.json.max_tokens).toBe(131_072);
+      expectAbsent(provider.requests[1]!.json, [...REASONING_KEYS, ...OLD_KEYS]);
 
       provider.enqueue({ kind: "text", text: "omni" });
       const third = await sampleViaProvider(
@@ -805,8 +778,8 @@ describe("sampleViaProvider em cada família", () => {
       );
       expect(third?.model).toBe("qwen3.5-omni");
       expect(provider.requests[2]!.json.model).toBe("qwen3.5-omni");
-      expect(provider.requests[2]!.json.max_completion_tokens).toBe(65_536);
-      expectAbsent(provider.requests[2]!.json, ["thinking", "enable_thinking", "preserve_thinking"]);
+      expect(provider.requests[2]!.json.max_tokens).toBe(65_536);
+      expectAbsent(provider.requests[2]!.json, [...REASONING_KEYS, ...OLD_KEYS]);
     });
   });
 
@@ -839,9 +812,9 @@ describe("sampleViaProvider em cada família", () => {
         expect(result?.content.text).toBe("ok");
         const body = provider.requests[0]!.json;
         expect(body.model).toBe(model);
-        expect(body.max_completion_tokens).toBe(limit);
-        expect(body.max_completion_tokens).toBe(samplingOutputLimit(config, 999_999));
-        expectAbsent(body, ["max_tokens"]);
+        expect(body.max_tokens).toBe(limit);
+        expect(body.max_tokens).toBe(samplingOutputLimit(config, 999_999));
+        expectAbsent(body, OLD_KEYS);
       }
 
       // Valores pequenos ou inválidos são limitados/arredondados pelo helper.
@@ -868,8 +841,8 @@ describe("sampleViaProvider em cada família", () => {
       expect(result?.content.text).toBe("a chave *** e o token *** vazaram; resto ok");
       expect(result?.content.text).not.toContain(apiKey);
       expect(result?.content.text).not.toContain(envToken);
-      expect(provider.requests[0]!.json.max_completion_tokens).toBe(100);
-      expect(Object.keys(provider.requests[0]!.json)).not.toContain("max_tokens");
+      expect(provider.requests[0]!.json.max_tokens).toBe(100);
+      expectAbsent(provider.requests[0]!.json, OLD_KEYS);
     });
   });
 
@@ -883,18 +856,20 @@ describe("sampleViaProvider em cada família", () => {
     });
   });
 
-  test("systemPrompt vira mensagem system no pedido de sampling", async () => {
+  test("systemPrompt vira o campo system do pedido de sampling", async () => {
     await withProvider(async (provider) => {
       provider.enqueue({ kind: "text", text: "ok" });
       const config = samplingConfig(provider.baseURL, "glm-5.4", "sk-sampling-segredo-123456");
       await sampleViaProvider(config, ask({ systemPrompt: "seja breve" }));
-      expect(provider.requests[0]!.messages[0]).toEqual({ role: "system", content: "seja breve" });
-      expect(provider.requests[0]!.messages[1]).toMatchObject({ role: "user", content: "diga oi" });
+      expect(provider.requests[0]!.json.system).toEqual([{ type: "text", text: "seja breve" }]);
+      expect(provider.requests[0]!.messages).toEqual([{ role: "user", content: [{ type: "text", text: "diga oi" }] }]);
     });
   });
 
   describe("imagem e áudio no sampling", () => {
-    test("imagem vira image_url com data URL no pedido", async () => {
+    const AUDIO_NOTE = "ouça\n[áudio do pedido de sampling omitido (audio/mpeg): não é suportado]";
+
+    test("imagem vira bloco image com o Base64 no pedido", async () => {
       await withProvider(async (provider) => {
         provider.enqueue({ kind: "text", text: "vi" });
         const config = samplingConfig(provider.baseURL, "deepseek-v4.1-flash", "sk-sampling-segredo-123456");
@@ -903,13 +878,13 @@ describe("sampleViaProvider em cada família", () => {
         const body = provider.requests[0]!.json;
         expect((body.messages as any[])[0].content).toEqual([
           { type: "text", text: "olhe" },
-          { type: "image_url", image_url: { url: "data:image/png;base64,UE5H" } },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "UE5H" } },
         ]);
-        expect(body.enable_thinking).toBe(false);
+        expect(body.thinking).toEqual({ type: "disabled" });
       });
     });
 
-    test("áudio no Qwen-Omni e no Qwen de texto (aviso)", async () => {
+    test("áudio vira aviso de texto no Qwen-Omni e no Qwen de texto", async () => {
       await withOfficialProvider(async (provider) => {
         const run = async (baseURL: string, model: string) => {
           provider.requests.length = 0;
@@ -919,27 +894,21 @@ describe("sampleViaProvider em cada família", () => {
           return provider.requests[0]!.json;
         };
 
-        // Alibaba Model Studio: input_audio com data:;base64 e format.
-        const ali = await run(ALI_HTTP, "qwen3.5-omni");
-        expect(ali.max_completion_tokens).toBe(1024);
-        expectAbsent(ali, ["max_tokens", "thinking", "enable_thinking", "reasoning_effort"]);
-        expect((ali.messages as any[])[0].content).toEqual([
-          { type: "text", text: "ouça" },
-          { type: "input_audio", input_audio: { data: "data:;base64,TVAz", format: "mp3" } },
-        ]);
+        // Nem o Omni recebe áudio: o modelo lê um aviso no lugar dele, e o Base64 não vai.
+        const omni = await run(ALI_HTTP, "qwen3.5-omni");
+        expect(omni.max_tokens).toBe(1024);
+        expectAbsent(omni, [...REASONING_KEYS, ...OLD_KEYS]);
+        expect((omni.messages as any[])[0].content).toEqual([{ type: "text", text: AUDIO_NOTE }]);
+        expect(JSON.stringify(omni)).not.toContain("TVAz");
 
-        // Qwen de texto no Alibaba: áudio vira aviso de texto.
-        const aliText = await run(ALI_HTTP, "qwen4-max");
-        expect(aliText.enable_thinking).toBe(false);
-        expect(typeof (aliText.messages as any[])[0].content).toBe("string");
-        expect((aliText.messages as any[])[0].content).toContain(
-          "ouça\n[áudio do pedido de sampling omitido (audio/mpeg): não é suportado]"
-        );
-        expect(JSON.stringify(aliText.messages)).not.toContain("input_audio");
+        const qwen = await run(ALI_HTTP, "qwen4-max");
+        expect(qwen.thinking).toEqual({ type: "disabled" });
+        expect((qwen.messages as any[])[0].content).toEqual([{ type: "text", text: AUDIO_NOTE }]);
+        expect(JSON.stringify(qwen)).not.toContain("TVAz");
       });
     });
 
-    test("o hint de Qwen-Omni decide o transporte e o orçamento do áudio no sampling", async () => {
+    test("o hint de Qwen-Omni decide o modelo e o orçamento, e o áudio vira aviso", async () => {
       await withProvider(async (provider) => {
         provider.enqueue({ kind: "text", text: "ouvi" });
         const config = samplingConfig(provider.baseURL, "qwen4-max", "sk-sampling-segredo-123456");
@@ -950,21 +919,19 @@ describe("sampleViaProvider em cada família", () => {
         expect(result?.model).toBe("qwen3.5-omni");
         const body = provider.requests[0]!.json;
         expect(body.model).toBe("qwen3.5-omni");
-        expect(body.max_completion_tokens).toBe(65_536);
-        expectAbsent(body, ["enable_thinking", "thinking", "reasoning_effort"]);
-        expect((body.messages as any[])[0].content).toEqual([
-          { type: "text", text: "ouça" },
-          { type: "input_audio", input_audio: { data: "data:;base64,TVAz", format: "mp3" } },
-        ]);
+        expect(body.max_tokens).toBe(65_536);
+        expectAbsent(body, [...REASONING_KEYS, ...OLD_KEYS]);
+        expect((body.messages as any[])[0].content).toEqual([{ type: "text", text: AUDIO_NOTE }]);
+        expect(JSON.stringify(body)).not.toContain("TVAz");
       });
     });
   });
 
   describe("fallback one-shot para modelo que recusa parâmetros", () => {
-    test("recusa de enable_thinking repete sem o campo e devolve o resultado", async () => {
+    test("recusa do thinking repete sem o campo e devolve o resultado", async () => {
       await withProvider(async (provider) => {
         provider.enqueue(
-          { kind: "error", status: 400, message: "Unsupported parameter: enable_thinking" },
+          { kind: "error", status: 400, message: "The value of the enable_thinking parameter is restricted to True." },
           { kind: "text", text: "resposta após fallback" }
         );
         const config = samplingConfig(provider.baseURL, "qwen4-max", "sk-sampling-segredo-123456");
@@ -977,12 +944,12 @@ describe("sampleViaProvider em cada família", () => {
           stopReason: "endTurn",
         });
         expect(provider.requests).toHaveLength(2);
-        expect(provider.requests[0]!.json.enable_thinking).toBe(false);
-        expect(provider.requests[0]!.json.max_completion_tokens).toBe(1024);
+        expect(provider.requests[0]!.json.thinking).toEqual({ type: "disabled" });
+        expect(provider.requests[0]!.json.max_tokens).toBe(1024);
         const retry = provider.requests[1]!.json;
         expect(retry.model).toBe("qwen4-max");
-        expect(retry.max_completion_tokens).toBe(1024);
-        expectAbsent(retry, REASONING_KEYS);
+        expect(retry.max_tokens).toBe(1024);
+        expectAbsent(retry, [...REASONING_KEYS, ...OLD_KEYS]);
       });
     });
 
@@ -995,7 +962,7 @@ describe("sampleViaProvider em cada família", () => {
               {
                 kind: "error",
                 status,
-                message: `Invalid API key ${key}: Unsupported parameter thinking, reasoning_effort, max_tokens, max_completion_tokens`,
+                message: `Invalid API key ${key}: Unsupported parameter thinking, output_config.effort, reasoning_effort, max_tokens, max_completion_tokens`,
               },
               { kind: "text", text: "não deveria ser usado" }
             );

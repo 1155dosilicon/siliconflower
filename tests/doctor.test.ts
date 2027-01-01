@@ -115,7 +115,7 @@ describe("siliconflower doctor", () => {
     }) as unknown as typeof fetch;
     await runDoctor({ cwd, fetchImpl: spy, overrides: { baseURL: "https://outro.test/v1" } });
 
-    expect(urls).toEqual(["https://outro.test/v1/chat/completions"]);
+    expect(urls).toEqual(["https://outro.test/v1/messages"]);
   }, 60_000);
 
   test("a refused key fails with the way out, and the key never reaches the report", async () => {
@@ -135,7 +135,7 @@ describe("siliconflower doctor", () => {
     writeConfig(VALID);
     const report = await runDoctor({ cwd, fetchImpl: answers(404, "not found") });
 
-    expect(find(report, "provider").hint).toContain("/v1");
+    expect(find(report, "provider").hint).toContain("/apps/anthropic");
   }, 60_000);
 
   test("a config.json that is not JSON fails without being touched", async () => {

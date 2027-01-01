@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { serve } from "./helpers/node.js";
-import { buildOpenAIMessages } from "../src/providers/openai-chat.js";
+import { flat, refusal, sse, stop, text, think, tool } from "./helpers/wire.js";
+import { buildMessages } from "../src/providers/anthropic-messages.js";
 import { canDisableThinking, reasoningEffortFor, thinkingFieldsFor } from "../src/reasoning.js";
 import { streamChat } from "../src/llm.js";
 import { applyNetworkSettings } from "../src/network.js";
@@ -8,51 +9,27 @@ import type { AppConfig, ChatMessage, McpTool, ReasoningLevel, StreamEvent } fro
 
 /*
  * Parâmetros recusados pela Alibaba, modelos que só pensam (GLM-5.4/5.3, qwen3.8-2.4t...), o
- * mapeamento de reasoning_effort e o limite de saída, no loop de streaming (streamChat), em
- * thinkingFieldsFor e em buildOpenAIMessages.
+ * mapeamento de output_config.effort e o limite de saída, no loop de streaming (streamChat), em
+ * thinkingFieldsFor e em buildMessages. As recusas usam o nome que a Alibaba dá aos parâmetros
+ * (enable_thinking, reasoning_effort), que não é o do pedido.
  *
  * O host da Alibaba é alcançado por HTTP_PROXY apontando para um servidor local: o gateway falso vê
  * o mesmo corpo JSON que o host real veria, e nada sai da máquina.
  */
 
 const ENDPOINTS = {
-  alibaba: "http://dashscope.aliyuncs.com/compatible-mode/v1",
+  alibaba: "http://dashscope.aliyuncs.com/apps/anthropic",
 } as const;
 type EndpointName = keyof typeof ENDPOINTS;
 
 type Body = Record<string, any>;
 
-const sseResponse = (events: unknown[]) =>
-  new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", {
-    headers: { "Content-Type": "text/event-stream" },
-  });
-
-const chunk = (delta: unknown, finish_reason: string | null = null) => ({
-  id: "x",
-  object: "chat.completion.chunk",
-  model: "m",
-  choices: [{ index: 0, delta, finish_reason }],
-});
-
-const TEXT_OK = () => sseResponse([chunk({ content: "ok" }, "stop")]);
+const TEXT_OK = () => sse(text("ok"), stop());
 
 /** Resposta que gasta todo o limite de saída só pensando: dispara o retry com `lowered`. */
-const ONLY_THINKING = () => sseResponse([chunk({ reasoning_content: "pensando sem parar..." }), chunk({}, "length")]);
+const ONLY_THINKING = () => sse(think("pensando sem parar..."), stop("max_tokens"));
 
-const refusal = (message: string, status = 400) =>
-  new Response(JSON.stringify({ error: { message } }), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-
-const toolCallSSE = (reasoning?: string) =>
-  sseResponse([
-    ...(reasoning ? [chunk({ reasoning_content: reasoning })] : []),
-    chunk(
-      { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
-      "tool_calls"
-    ),
-  ]);
+const toolCallSSE = (reasoning: string) => sse(think(reasoning), tool("read_file", { path: "a.txt" }, "c1"), stop("tool_use"));
 
 const READ_FILE: McpTool = {
   server: "builtin",
@@ -61,12 +38,21 @@ const READ_FILE: McpTool = {
   inputSchema: { type: "object", properties: { path: { type: "string" } } },
 };
 
-/** Campos de raciocínio enviados na primeira requisição (high) de cada família. */
-const ENABLED_FIELDS = {
-  deepseekGateway: { enable_thinking: true, reasoning_effort: "high" },
-  qwenAlibaba: { enable_thinking: true, preserve_thinking: true, reasoning_effort: "high" },
-  glmAlibaba: { enable_thinking: true, clear_thinking: false, reasoning_effort: "high" },
-} as const;
+const THINKING_ON = { thinking: { type: "enabled" } } as const;
+const THINKING_OFF = { thinking: { type: "disabled" } } as const;
+const effort = (level: string) => ({ output_config: { effort: level } });
+
+/** Campos de raciocínio enviados na primeira requisição (high), iguais em todas as famílias. */
+const ENABLED_FIELDS = { ...THINKING_ON, ...effort("high") };
+
+/**
+ * Os parâmetros do pedido além do conteúdo e do limite de saída. Comparado com `toEqual`, também
+ * acusa um campo que não deveria ter sido enviado.
+ */
+function paramsOf(body: Body): Body {
+  const { model: _model, messages: _messages, stream: _stream, tools: _tools, max_tokens: _limit, ...params } = body;
+  return params;
+}
 
 type Reply = (body: Body, index: number) => Response | Promise<Response>;
 
@@ -160,17 +146,14 @@ const QWEN_THINKING_ONLY = [
   { model: "qwen3.7-max-2026-05-17" },
 ] as const;
 
-describe("thinking e preservação (builders)", () => {
-  test("GLM thinking-only (glm-5.4/5.3/5.3-flash): none e lowered não enviam parâmetro de desligar; high liga com clear_thinking quando aplicável", () => {
+describe("thinking e effort (builders)", () => {
+  test("GLM thinking-only (glm-5.4/5.3/5.3-flash): none e lowered não enviam parâmetro de desligar; high liga", () => {
     for (const { model } of GLM_THINKING_ONLY) {
       expect(canDisableThinking(model)).toBe(false);
 
-      // Alibaba Model Studio: `enable_thinking` + `clear_thinking: false` (só GLM-5.x leva clear).
       expect(thinkingFieldsFor(model, "none")).toEqual({});
       expect(thinkingFieldsFor(model, "high", { lowered: true })).toEqual({});
-      expect(thinkingFieldsFor(model, "high")).toEqual(
-        { enable_thinking: true, clear_thinking: false }
-      );
+      expect(thinkingFieldsFor(model, "high")).toEqual(THINKING_ON);
     }
   });
 
@@ -178,42 +161,35 @@ describe("thinking e preservação (builders)", () => {
     expect(canDisableThinking("glm-4.7")).toBe(true);
     expect(canDisableThinking("Pro/zai-org/GLM-4.7")).toBe(true);
 
-    // Alibaba: enable_thinking false/true; glm-4.7 não leva clear_thinking (só GLM-5.x).
-    expect(thinkingFieldsFor("glm-4.7", "none")).toEqual({ enable_thinking: false });
-    expect(thinkingFieldsFor("glm-4.7", "high", { lowered: true })).toEqual({
-      enable_thinking: false,
-    });
-    expect(thinkingFieldsFor("glm-4.7", "high")).toEqual({ enable_thinking: true });
+    expect(thinkingFieldsFor("glm-4.7", "none")).toEqual(THINKING_OFF);
+    expect(thinkingFieldsFor("glm-4.7", "high", { lowered: true })).toEqual(THINKING_OFF);
+    expect(thinkingFieldsFor("glm-4.7", "high")).toEqual(THINKING_ON);
   });
 
   test("deepseek-r1 é thinking-only: none e lowered não enviam parâmetro de desligar", () => {
     expect(canDisableThinking("deepseek-r1")).toBe(false);
     expect(thinkingFieldsFor("deepseek-r1", "none")).toEqual({});
-    expect(thinkingFieldsFor("deepseek-r1", "high")).toEqual({ enable_thinking: true });
+    expect(thinkingFieldsFor("deepseek-r1", "high")).toEqual(THINKING_ON);
   });
 
-  test("Qwen thinking-only (qwen3.8-2.4t, qwen3.7-max-preview, snapshot 2026-05-17): none e lowered sem desligar; high mantém preserve_thinking onde aplicável", () => {
+  test("Qwen thinking-only (qwen3.8-2.4t, qwen3.7-max-preview, snapshot 2026-05-17): none e lowered sem desligar; high liga", () => {
     for (const { model } of QWEN_THINKING_ONLY) {
       expect(canDisableThinking(model)).toBe(false);
 
-      // Alibaba: enable_thinking + preserve_thinking.
       expect(thinkingFieldsFor(model, "none")).toEqual({});
       expect(thinkingFieldsFor(model, "high", { lowered: true })).toEqual({});
-      expect(thinkingFieldsFor(model, "high")).toEqual({
-        enable_thinking: true,
-        preserve_thinking: true,
-      });
+      expect(thinkingFieldsFor(model, "high")).toEqual(THINKING_ON);
     }
   });
 
-  test("reasoning_effort no DeepSeek: medium→high, ultra→max", () => {
+  test("effort no DeepSeek: medium→high, ultra→max", () => {
     // Mesmo mapeamento dos níveis.
     expect(reasoningEffortFor("deepseek-ai/DeepSeek-V4-Pro", "medium")).toBe("high");
     expect(reasoningEffortFor("deepseek-ai/DeepSeek-V4-Pro", "high")).toBe("high");
     expect(reasoningEffortFor("deepseek-ai/DeepSeek-V4-Pro", "ultra")).toBe("max");
   });
 
-  test("reasoning_effort no GLM: só GLM-5.x (5.1→xhigh)", () => {
+  test("effort no GLM: só GLM-5.x (5.1→xhigh)", () => {
     // Alibaba: GLM-5.x recebem; glm-5.1 mapeia max/ultra→xhigh e medium→high; GLM-4.7 não.
     expect(reasoningEffortFor("glm-5.4", "ultra")).toBe("max");
     expect(reasoningEffortFor("glm-5.4", "medium")).toBe("high");
@@ -225,7 +201,7 @@ describe("thinking e preservação (builders)", () => {
     expect(reasoningEffortFor("glm-4.7", "high")).toBeUndefined();
   });
 
-  test("reasoning_effort no Qwen: ultra→max; Omni antigo sem effort", () => {
+  test("effort no Qwen: ultra→max; Omni antigo sem effort", () => {
     // Alibaba: low/medium/high/max passam; ultra→max; none não envia.
     expect(reasoningEffortFor("qwen4-max", "low")).toBe("low");
     expect(reasoningEffortFor("qwen4-max", "medium")).toBe("medium");
@@ -233,23 +209,20 @@ describe("thinking e preservação (builders)", () => {
     expect(reasoningEffortFor("qwen4-max", "max")).toBe("max");
     expect(reasoningEffortFor("qwen4-max", "ultra")).toBe("max");
     expect(reasoningEffortFor("qwen4-max", "none")).toBeUndefined();
-    // Qwen3.5-Omni não tem deep thinking: não recebe thinking nem reasoning_effort.
+    // Qwen3.5-Omni não tem deep thinking: não recebe thinking nem effort.
     expect(thinkingFieldsFor("qwen3.5-omni-flash", "high")).toEqual({});
     expect(reasoningEffortFor("qwen3.5-omni-flash", "high")).toBeUndefined();
     expect(reasoningEffortFor("qwen3.5-omni-flash", "ultra")).toBeUndefined();
-    // Qwen3-Omni-Flash usa só enable_thinking; Qwen3.8-Omni-Flash aceita effort.
-    expect(thinkingFieldsFor("qwen3-omni-flash", "high")).toEqual({ enable_thinking: true });
+    // Qwen3-Omni-Flash só liga e desliga o thinking; Qwen3.8-Omni-Flash aceita effort.
+    expect(thinkingFieldsFor("qwen3-omni-flash", "high")).toEqual(THINKING_ON);
     expect(reasoningEffortFor("qwen3-omni-flash", "high")).toBeUndefined();
     expect(reasoningEffortFor("qwen3-omni-flash", "ultra")).toBeUndefined();
-    expect(thinkingFieldsFor("qwen3.8-omni-flash", "high")).toEqual({
-      enable_thinking: true,
-      preserve_thinking: true,
-    });
+    expect(thinkingFieldsFor("qwen3.8-omni-flash", "high")).toEqual(THINKING_ON);
     expect(reasoningEffortFor("qwen3.8-omni-flash", "high")).toBe("high");
     expect(reasoningEffortFor("qwen3.8-omni-flash", "ultra")).toBe("max");
   });
 
-  test("buildOpenAIMessages: echoReasoning=false tira reasoning_content de todas as famílias (ajuste após recusa do gateway)", () => {
+  test("buildMessages: echoReasoning=false tira o thinking de todas as famílias (ajuste após recusa do gateway)", () => {
     const history: ChatMessage[] = [
       { role: "user", content: "oi" },
       { role: "assistant", content: "olá", reasoning: "pensei" },
@@ -265,10 +238,16 @@ describe("thinking e preservação (builders)", () => {
         reasoning: "high",
         mcpServers: {},
       };
-      const withEcho = buildOpenAIMessages(cfg, history);
-      expect(withEcho[1]).toMatchObject({ role: "assistant", reasoning_content: "pensei" });
-      const withoutEcho = buildOpenAIMessages(cfg, history, { echoReasoning: false });
-      expect("reasoning_content" in (withoutEcho[1] as object)).toBe(false);
+      const withEcho = buildMessages(cfg, history);
+      expect(withEcho.messages[1]).toEqual({
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "pensei", signature: "" },
+          { type: "text", text: "olá" },
+        ],
+      });
+      const withoutEcho = buildMessages(cfg, history, { echoReasoning: false });
+      expect(withoutEcho.messages[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "olá" }] });
     }
   });
 });
@@ -279,67 +258,29 @@ interface ThinkingFallbackCase {
   name: string;
   endpoint: EndpointName;
   model: string;
-  field: "thinking" | "enable_thinking";
-  first: Record<string, unknown>;
-  after: Record<string, unknown>;
-  absent: string[];
-  /** Campos que já não podem aparecer nem na primeira requisição (ex.: reasoning_effort no Omni). */
-  firstAbsent?: string[];
+  maxTokens: number;
 }
 
 const THINKING_FALLBACK_CASES: ThinkingFallbackCase[] = [
-  {
-    name: "DeepSeek no Alibaba (enable_thinking)",
-    endpoint: "alibaba",
-    model: "deepseek-ai/DeepSeek-V4-Pro",
-    field: "enable_thinking",
-    first: { ...ENABLED_FIELDS.deepseekGateway, max_completion_tokens: 393_216 },
-    after: { reasoning_effort: "high", max_completion_tokens: 393_216 },
-    firstAbsent: ["max_tokens"],
-    absent: ["enable_thinking", "thinking", "preserve_thinking", "clear_thinking"],
-  },
-  {
-    name: "Qwen no Alibaba (enable_thinking + preserve_thinking)",
-    endpoint: "alibaba",
-    model: "qwen4-max",
-    field: "enable_thinking",
-    // Sem enable_thinking o qwen4-max volta ao padrão (thinking ligado): o teto segue 262144.
-    first: { ...ENABLED_FIELDS.qwenAlibaba, max_completion_tokens: 262_144 },
-    after: { reasoning_effort: "high", max_completion_tokens: 262_144 },
-    firstAbsent: ["max_tokens"],
-    absent: ["enable_thinking", "preserve_thinking", "thinking", "clear_thinking"],
-  },
-  {
-    name: "GLM no Alibaba (enable_thinking + clear_thinking)",
-    endpoint: "alibaba",
-    model: "glm-5.4",
-    field: "enable_thinking",
-    first: { ...ENABLED_FIELDS.glmAlibaba, max_completion_tokens: 131_072 },
-    after: { reasoning_effort: "high", max_completion_tokens: 131_072 },
-    firstAbsent: ["max_tokens"],
-    absent: ["enable_thinking", "clear_thinking", "thinking", "preserve_thinking"],
-  },
+  { name: "DeepSeek no Alibaba", endpoint: "alibaba", model: "deepseek-ai/DeepSeek-V4-Pro", maxTokens: 393_216 },
+  // Sem o campo, o qwen4-max volta ao padrão (thinking ligado): o teto segue 262144.
+  { name: "Qwen no Alibaba", endpoint: "alibaba", model: "qwen4-max", maxTokens: 262_144 },
+  { name: "GLM no Alibaba", endpoint: "alibaba", model: "glm-5.4", maxTokens: 131_072 },
 ];
 
-describe("fallback de thinking / enable_thinking", () => {
+describe("fallback de thinking", () => {
   for (const c of THINKING_FALLBACK_CASES) {
-    test(`recusa de ${c.field}: ${c.name} repete sem o campo e o turno termina`, async () => {
+    test(`recusa de thinking: ${c.name} repete sem o campo e o turno termina`, async () => {
       const r = await runTurn({
         endpoint: c.endpoint,
         model: c.model,
-        reply: (body) => {
-          const present = c.field === "thinking" ? body.thinking !== undefined : body.enable_thinking !== undefined;
-          return present ? refusal(`Unsupported parameter: ${c.field}`) : TEXT_OK();
-        },
+        reply: (body) => (body.thinking !== undefined ? refusal("Unsupported parameter: enable_thinking") : TEXT_OK()),
       });
       expect(r.bodies).toHaveLength(2);
-      expect(r.bodies[0].model).toBe(c.model);
-      expect(r.bodies[0]).toMatchObject(c.first);
-      for (const field of c.firstAbsent ?? []) expect(r.bodies[0]).not.toHaveProperty(field);
-      expect(r.bodies[1]).toMatchObject(c.after);
-      for (const field of c.absent) expect(r.bodies[1]).not.toHaveProperty(field);
+      expect(r.bodies.map((b) => b.model)).toEqual([c.model, c.model]);
       // O fallback nunca tenta desligar o thinking: só remove o campo recusado.
-      expect(r.bodies.every((b) => b.enable_thinking !== false)).toBe(true);
+      expect(r.bodies.map(paramsOf)).toEqual([ENABLED_FIELDS, effort("high")]);
+      expect(r.bodies.map((b) => b.max_tokens)).toEqual([c.maxTokens, c.maxTokens]);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     });
@@ -349,17 +290,11 @@ describe("fallback de thinking / enable_thinking", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("thinking forçado no loop (none, lowered e high)", () => {
-  const FORCED = [
-    ...GLM_THINKING_ONLY.map(({ model }) => ({ model, enabled: ENABLED_FIELDS.glmAlibaba })),
-    ...QWEN_THINKING_ONLY.map(({ model }) => ({ model, enabled: ENABLED_FIELDS.qwenAlibaba })),
-  ];
-  const THINKING_FIELDS = ["enable_thinking", "preserve_thinking", "clear_thinking"];
-
-  for (const { model, enabled } of FORCED) {
+  for (const { model } of [...GLM_THINKING_ONLY, ...QWEN_THINKING_ONLY]) {
     test(`${model}: reasoning=none não envia parâmetro de desligar e o turno funciona`, async () => {
       const r = await runTurn({ endpoint: "alibaba", model, reasoning: "none", reply: () => TEXT_OK() });
       expect(r.bodies).toHaveLength(1);
-      for (const field of [...THINKING_FIELDS, "reasoning_effort"]) expect(r.bodies[0]).not.toHaveProperty(field);
+      expect(paramsOf(r.bodies[0])).toEqual({});
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     });
@@ -372,25 +307,21 @@ describe("thinking forçado no loop (none, lowered e high)", () => {
         reply: (_body, index) => (index === 0 ? ONLY_THINKING() : TEXT_OK()),
       });
       expect(r.bodies).toHaveLength(2);
-      expect(r.bodies[0]).toMatchObject(enabled);
-      for (const field of THINKING_FIELDS) expect(r.bodies[1]).not.toHaveProperty(field);
-      expect(r.bodies[1].reasoning_effort).toBe("low");
+      expect(r.bodies.map(paramsOf)).toEqual([ENABLED_FIELDS, effort("low")]);
       expect(r.events.some((e) => e.type === "retry" && e.message.includes("gastou o limite de saída pensando"))).toBe(true);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     });
 
-    test(`${model}: enable_thinking recusado sai do pedido, sem tentar desligar`, async () => {
+    test(`${model}: thinking recusado sai do pedido, sem tentar desligar`, async () => {
       const r = await runTurn({
         endpoint: "alibaba",
         model,
         reasoning: "high",
-        reply: (body) => (body.enable_thinking !== undefined ? refusal("Unsupported parameter: enable_thinking") : TEXT_OK()),
+        reply: (body) => (body.thinking !== undefined ? refusal("Unsupported parameter: enable_thinking") : TEXT_OK()),
       });
       expect(r.bodies).toHaveLength(2);
-      expect(r.bodies[0]).toMatchObject(enabled);
-      for (const field of THINKING_FIELDS) expect(r.bodies[1]).not.toHaveProperty(field);
-      expect(r.bodies[1].reasoning_effort).toBe("high");
+      expect(r.bodies.map(paramsOf)).toEqual([ENABLED_FIELDS, effort("high")]);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     });
@@ -398,23 +329,16 @@ describe("thinking forçado no loop (none, lowered e high)", () => {
 
   test("GLM-4.7 pode desligar thinking (não é thinking-only)", async () => {
     for (const [endpoint, model] of [["alibaba", "glm-4.7"]] as const) {
-      const disabled = { enable_thinking: false };
-      const enabled = { enable_thinking: true };
-
-      // none desliga de verdade; GLM-4.7 não recebe reasoning_effort.
+      // none desliga de verdade; GLM-4.7 não recebe effort.
       const none = await runTurn({ endpoint, model, reasoning: "none", reply: () => TEXT_OK() });
       expect(none.bodies).toHaveLength(1);
-      expect(none.bodies[0]).toMatchObject(disabled);
-      expect(none.bodies[0]).not.toHaveProperty("reasoning_effort");
+      expect(paramsOf(none.bodies[0])).toEqual(THINKING_OFF);
       expect(none.done?.content).toContain("ok");
       expect(none.error).toBeUndefined();
 
       const high = await runTurn({ endpoint, model, reasoning: "high", reply: () => TEXT_OK() });
       expect(high.bodies).toHaveLength(1);
-      expect(high.bodies[0]).toMatchObject(enabled);
-      expect(high.bodies[0]).not.toHaveProperty("reasoning_effort");
-      expect(high.bodies[0]).not.toHaveProperty("clear_thinking");
-      expect(high.bodies[0]).not.toHaveProperty("preserve_thinking");
+      expect(paramsOf(high.bodies[0])).toEqual(THINKING_ON);
       expect(high.done?.content).toContain("ok");
       expect(high.error).toBeUndefined();
 
@@ -426,10 +350,7 @@ describe("thinking forçado no loop (none, lowered e high)", () => {
         reply: (_body, index) => (index === 0 ? ONLY_THINKING() : TEXT_OK()),
       });
       expect(lowered.bodies).toHaveLength(2);
-      expect(lowered.bodies[0]).toMatchObject(enabled);
-      expect(lowered.bodies[1]).toMatchObject(disabled);
-      expect(lowered.bodies[1]).not.toHaveProperty("clear_thinking");
-      expect(lowered.bodies[1]).not.toHaveProperty("reasoning_effort");
+      expect(lowered.bodies.map(paramsOf)).toEqual([THINKING_ON, THINKING_OFF]);
       expect(lowered.events.some((e) => e.type === "retry" && e.message.includes("gastou o limite de saída pensando"))).toBe(true);
       expect(lowered.done?.content).toContain("ok");
       expect(lowered.error).toBeUndefined();
@@ -439,65 +360,7 @@ describe("thinking forçado no loop (none, lowered e high)", () => {
 
 /* -------------------------------------------------------------------------- */
 
-describe("fallback de preserve_thinking / clear_thinking", () => {
-  const cases = [
-    {
-      name: "Qwen no Alibaba (preserve_thinking)",
-      endpoint: "alibaba" as EndpointName,
-      model: "qwen4-max",
-      field: "preserve_thinking",
-      first: ENABLED_FIELDS.qwenAlibaba,
-      after: { enable_thinking: true, reasoning_effort: "high" },
-      message: "Unsupported parameter: preserve_thinking",
-    },
-    {
-      name: "Qwen thinking-only no Alibaba (preserve_thinking)",
-      endpoint: "alibaba" as EndpointName,
-      model: "qwen3.8-2.4t",
-      field: "preserve_thinking",
-      first: ENABLED_FIELDS.qwenAlibaba,
-      after: { enable_thinking: true, reasoning_effort: "high" },
-      message: "Unsupported parameter: preserve_thinking",
-    },
-    {
-      name: "GLM no Alibaba (clear_thinking)",
-      endpoint: "alibaba" as EndpointName,
-      model: "glm-5.4",
-      field: "clear_thinking",
-      first: ENABLED_FIELDS.glmAlibaba,
-      after: { enable_thinking: true, reasoning_effort: "high" },
-      message: "Unsupported parameter: clear_thinking",
-    },
-  ];
-
-  for (const c of cases) {
-    test(`${c.name}: recusa de ${c.field} repete sem o flag de preservação`, async () => {
-      const r = await runTurn({
-        endpoint: c.endpoint,
-        model: c.model,
-        reply: (body) => {
-          const hasPreserve =
-            body.preserve_thinking !== undefined ||
-            body.clear_thinking !== undefined ||
-            body.thinking?.clear_thinking !== undefined;
-          return hasPreserve ? refusal(c.message) : TEXT_OK();
-        },
-      });
-      expect(r.bodies).toHaveLength(2);
-      expect(r.bodies[0]).toMatchObject(c.first);
-      expect(r.bodies[1]).toMatchObject(c.after);
-      expect(r.bodies[1]).not.toHaveProperty("preserve_thinking");
-      expect(r.bodies[1]).not.toHaveProperty("clear_thinking");
-      expect(r.bodies[1].enable_thinking).toBe(true);
-      expect(r.done?.content).toContain("ok");
-      expect(r.error).toBeUndefined();
-    });
-  }
-});
-
-/* -------------------------------------------------------------------------- */
-
-describe("fallback de reasoning_effort", () => {
+describe("fallback de effort", () => {
   const extendedCases = [
     {
       name: "Qwen no Alibaba (ultra vira max)",
@@ -505,7 +368,6 @@ describe("fallback de reasoning_effort", () => {
       model: "qwen4-max",
       reasoning: "ultra" as ReasoningLevel,
       sent: "max",
-      thinking: ENABLED_FIELDS.qwenAlibaba,
       message: "'reasoning_effort' must be one of: low, medium, high",
     },
     {
@@ -514,7 +376,6 @@ describe("fallback de reasoning_effort", () => {
       model: "qwen3.8-2.4t",
       reasoning: "max" as ReasoningLevel,
       sent: "max",
-      thinking: ENABLED_FIELDS.qwenAlibaba,
       message: "'reasoning_effort' must be one of: low, medium, high",
     },
     {
@@ -523,7 +384,6 @@ describe("fallback de reasoning_effort", () => {
       model: "glm-5.4",
       reasoning: "max" as ReasoningLevel,
       sent: "max",
-      thinking: ENABLED_FIELDS.glmAlibaba,
       message: "reasoning_effort=max is not supported",
     },
     {
@@ -532,58 +392,50 @@ describe("fallback de reasoning_effort", () => {
       model: "deepseek-ai/DeepSeek-V4-Pro",
       reasoning: "ultra" as ReasoningLevel,
       sent: "max",
-      thinking: ENABLED_FIELDS.deepseekGateway,
       message: "'reasoning_effort' must be one of: low, medium, high",
     },
   ];
 
   for (const c of extendedCases) {
-    test(`reasoning_effort estendido recusado cai para high: ${c.name}`, async () => {
+    test(`effort estendido recusado cai para high: ${c.name}`, async () => {
       const r = await runTurn({
         endpoint: c.endpoint,
         model: c.model,
         reasoning: c.reasoning,
         reply: (body) => {
-          if (body.reasoning_effort !== undefined && !["low", "medium", "high"].includes(String(body.reasoning_effort))) {
+          if (body.output_config !== undefined && !["low", "medium", "high"].includes(String(body.output_config.effort))) {
             return refusal(c.message);
           }
           return TEXT_OK();
         },
       });
       expect(r.bodies).toHaveLength(2);
-      expect(r.bodies[0]).toMatchObject({ ...c.thinking, reasoning_effort: c.sent });
       // O thinking continua ligado; só o nível de esforço cai para high.
-      expect(r.bodies[1]).toMatchObject({ ...c.thinking, reasoning_effort: "high" });
+      expect(r.bodies.map(paramsOf)).toEqual([{ ...THINKING_ON, ...effort(c.sent) }, { ...THINKING_ON, ...effort("high") }]);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     });
   }
 
-  test("reasoning_effort recusado por completo é removido do pedido", async () => {
+  test("effort recusado por completo é removido do pedido", async () => {
     const cases = [
       {
         name: "Qwen no Alibaba (high recusado)",
         endpoint: "alibaba" as EndpointName,
         model: "qwen4-max",
         reasoning: "high" as ReasoningLevel,
-        efforts: ["high", undefined],
-        thinking: { enable_thinking: true, preserve_thinking: true },
       },
       {
         name: "DeepSeek no Alibaba (high recusado)",
         endpoint: "alibaba" as EndpointName,
         model: "deepseek-ai/DeepSeek-V4-Pro",
         reasoning: "high" as ReasoningLevel,
-        efforts: ["high", undefined],
-        thinking: { enable_thinking: true },
       },
       {
         name: "GLM no Alibaba (high recusado)",
         endpoint: "alibaba" as EndpointName,
         model: "glm-5.4",
         reasoning: "high" as ReasoningLevel,
-        efforts: ["high", undefined],
-        thinking: { enable_thinking: true, clear_thinking: false },
       },
     ];
     for (const c of cases) {
@@ -591,15 +443,10 @@ describe("fallback de reasoning_effort", () => {
         endpoint: c.endpoint,
         model: c.model,
         reasoning: c.reasoning,
-        reply: (body) => (body.reasoning_effort !== undefined ? refusal("Unsupported parameter: reasoning_effort") : TEXT_OK()),
+        reply: (body) => (body.output_config !== undefined ? refusal("Unsupported parameter: reasoning_effort") : TEXT_OK()),
       });
-      expect(r.bodies.map((b) => b.reasoning_effort)).toEqual(c.efforts);
-      // O thinking nunca é desligado por causa do reasoning_effort.
-      for (const body of r.bodies) {
-        expect(body).toMatchObject(c.thinking);
-        expect(body.thinking?.type).not.toBe("disabled");
-        expect(body.enable_thinking).not.toBe(false);
-      }
+      // O thinking nunca é desligado por causa do effort.
+      expect(r.bodies.map(paramsOf)).toEqual([ENABLED_FIELDS, THINKING_ON]);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     }
@@ -611,45 +458,41 @@ describe("fallback de reasoning_effort", () => {
       model: "glm-5.1",
       reasoning: "ultra",
       reply: (body) =>
-        body.reasoning_effort !== undefined
+        body.output_config !== undefined
           ? refusal("'reasoning_effort' must be one of: low, medium, high, max")
           : TEXT_OK(),
     });
     expect(r.bodies).toHaveLength(3);
     // ultra → xhigh (mapeado no glm-5.1/Alibaba); xhigh recusado → high; high recusado → sem effort.
-    expect(r.bodies.map((b) => b.reasoning_effort)).toEqual(["xhigh", "high", undefined]);
-    expect(r.bodies[2]).not.toHaveProperty("reasoning_effort");
-    // O thinking (enable_thinking + clear_thinking do GLM-5.x) continua ligado nas três tentativas.
-    for (const body of r.bodies) {
-      expect(body).toMatchObject({ enable_thinking: true, clear_thinking: false });
-      expect(body.enable_thinking).not.toBe(false);
-    }
+    // O thinking continua ligado nas três tentativas.
+    expect(r.bodies.map(paramsOf)).toEqual([
+      { ...THINKING_ON, ...effort("xhigh") },
+      { ...THINKING_ON, ...effort("high") },
+      THINKING_ON,
+    ]);
     expect(r.done?.content).toContain("ok");
     expect(r.error).toBeUndefined();
   });
 
-  test("endpoints/modelos sem reasoning_effort não o enviam nem caem no fallback", async () => {
+  test("endpoints/modelos sem effort não o enviam nem caem no fallback", async () => {
     const cases = [
       {
         name: "GLM-4.7 no Alibaba",
         endpoint: "alibaba" as EndpointName,
         model: "glm-4.7",
-        expected: { enable_thinking: true },
-        absent: ["reasoning_effort", "clear_thinking", "preserve_thinking"],
+        expected: THINKING_ON,
       },
       {
         name: "Qwen3.5-Omni no Alibaba (sem deep thinking)",
         endpoint: "alibaba" as EndpointName,
         model: "qwen3.5-omni-flash",
         expected: {},
-        absent: ["reasoning_effort", "thinking", "enable_thinking", "preserve_thinking", "clear_thinking"],
       },
       {
-        name: "Qwen3-Omni-Flash no Alibaba (só enable_thinking)",
+        name: "Qwen3-Omni-Flash no Alibaba (só liga e desliga o thinking)",
         endpoint: "alibaba" as EndpointName,
         model: "qwen3-omni-flash",
-        expected: { enable_thinking: true },
-        absent: ["reasoning_effort", "preserve_thinking"],
+        expected: THINKING_ON,
       },
     ];
     for (const c of cases) {
@@ -658,12 +501,10 @@ describe("fallback de reasoning_effort", () => {
         model: c.model,
         reasoning: "high",
         reply: (body) =>
-          body.reasoning_effort !== undefined ? refusal("Unsupported parameter: reasoning_effort") : TEXT_OK(),
+          body.output_config !== undefined ? refusal("Unsupported parameter: reasoning_effort") : TEXT_OK(),
       });
       expect(r.bodies).toHaveLength(1);
-      expect(r.bodies[0]).not.toHaveProperty("reasoning_effort");
-      expect(r.bodies[0]).toMatchObject(c.expected);
-      for (const field of c.absent) expect(r.bodies[0]).not.toHaveProperty(field);
+      expect(paramsOf(r.bodies[0])).toEqual(c.expected);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     }
@@ -678,48 +519,43 @@ describe("ajuste lembrado entre passos do turno", () => {
     endpoint: EndpointName;
     model: string;
     reasoning: ReasoningLevel;
-    field: string;
     refused: (body: Body) => boolean;
+    refusalMessage: string;
     first: Record<string, unknown>;
-    retryAbsent: string[];
-    retryPresent: Record<string, unknown>;
-    refusalMessage?: string;
+    /** Parâmetros da repetição e do passo seguinte. */
+    after: Record<string, unknown>;
   }
 
   const cases: MemoryCase[] = [
     {
-      name: "Qwen no Alibaba (enable_thinking recusado no passo 1)",
+      name: "Qwen no Alibaba (thinking recusado no passo 1)",
       endpoint: "alibaba",
       model: "qwen4-max",
       reasoning: "high",
-      field: "enable_thinking",
-      refused: (body) => body.enable_thinking !== undefined,
-      first: ENABLED_FIELDS.qwenAlibaba,
-      retryAbsent: ["enable_thinking", "preserve_thinking"],
-      retryPresent: { reasoning_effort: "high" },
+      refused: (body) => body.thinking !== undefined,
+      refusalMessage: "Unsupported parameter: enable_thinking",
+      first: ENABLED_FIELDS,
+      after: effort("high"),
     },
     {
-      name: "Qwen no Alibaba (preserve_thinking recusado no passo 1)",
+      name: "Qwen no Alibaba (effort recusado por completo no passo 1)",
       endpoint: "alibaba",
       model: "qwen4-max",
       reasoning: "high",
-      field: "preserve_thinking",
-      refused: (body) => body.preserve_thinking !== undefined,
-      first: ENABLED_FIELDS.qwenAlibaba,
-      retryAbsent: ["preserve_thinking"],
-      retryPresent: { enable_thinking: true, reasoning_effort: "high" },
+      refused: (body) => body.output_config !== undefined,
+      refusalMessage: "Unsupported parameter: reasoning_effort",
+      first: ENABLED_FIELDS,
+      after: THINKING_ON,
     },
     {
-      name: "Qwen no Alibaba (reasoning_effort max recusado no passo 1)",
+      name: "Qwen no Alibaba (effort max recusado no passo 1)",
       endpoint: "alibaba",
       model: "qwen4-max",
       reasoning: "ultra",
-      field: "reasoning_effort",
-      refused: (body) => body.reasoning_effort === "max" || body.reasoning_effort === "ultra",
-      first: { ...ENABLED_FIELDS.qwenAlibaba, reasoning_effort: "max" },
-      retryAbsent: [],
-      retryPresent: { enable_thinking: true, preserve_thinking: true, reasoning_effort: "high" },
+      refused: (body) => body.output_config?.effort === "max" || body.output_config?.effort === "ultra",
       refusalMessage: "'reasoning_effort' must be one of: low, medium, high",
+      first: { ...THINKING_ON, ...effort("max") },
+      after: ENABLED_FIELDS,
     },
   ];
 
@@ -732,24 +568,20 @@ describe("ajuste lembrado entre passos do turno", () => {
         reasoning: c.reasoning,
         tools: [READ_FILE],
         reply: (body) => {
-          if (c.refused(body)) return refusal(c.refusalMessage ?? `Unsupported parameter: ${c.field}`);
+          if (c.refused(body)) return refusal(c.refusalMessage);
           accepted++;
-          return accepted === 1 ? toolCallSSE("pensei na chamada") : sseResponse([chunk({ content: "fim" }, "stop")]);
+          return accepted === 1 ? toolCallSSE("pensei na chamada") : sse(text("fim"), stop());
         },
       });
       // 1 recusada + 1 com tool call + 1 final: o passo 2 não tentou o parâmetro de novo.
       expect(r.bodies).toHaveLength(3);
-      expect(r.bodies[0]).toMatchObject(c.first);
-      for (const body of [r.bodies[1], r.bodies[2]]) {
-        expect(body).toMatchObject(c.retryPresent);
-        for (const field of c.retryAbsent) expect(body).not.toHaveProperty(field);
-        expect(body.thinking?.type).not.toBe("disabled");
-        expect(body.enable_thinking).not.toBe(false);
-      }
-      // O segundo passo reenvia o histórico completo (assistant com tool_calls + reasoning + tool).
-      expect(r.bodies[2].messages.map((m: { role?: string }) => m.role)).toEqual(["user", "assistant", "tool"]);
-      expect(r.bodies[2].messages[1]).toMatchObject({ role: "assistant", reasoning_content: "pensei na chamada" });
-      expect(r.bodies[2].messages[2]).toMatchObject({ role: "tool", tool_call_id: "c1", content: "conteudo" });
+      expect(r.bodies.map(paramsOf)).toEqual([c.first, c.after, c.after]);
+      // O segundo passo reenvia o histórico completo (assistant com thinking + chamada, e o resultado).
+      expect(flat(r.bodies[2])).toEqual([
+        { role: "user", content: "oi" },
+        { role: "assistant", content: "", thinking: "pensei na chamada", calls: [{ id: "c1", name: "read_file", args: { path: "a.txt" } }] },
+        { role: "tool", callId: "c1", content: "conteudo" },
+      ]);
       expect(r.toolCalls).toHaveLength(1);
       expect(r.toolCalls[0]).toEqual({ name: "read_file", args: { path: "a.txt" } });
       expect(r.done?.content).toContain("fim");
@@ -761,46 +593,39 @@ describe("ajuste lembrado entre passos do turno", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("combinação de recusas no mesmo pedido", () => {
-  test("preserve_thinking e depois reasoning_effort max: repete e termina com sucesso", async () => {
+  const MAX_REFUSED = "'reasoning_effort' must be one of: low, medium, high";
+
+  test("thinking e depois effort max: repete e termina com sucesso", async () => {
     const r = await runTurn({
       endpoint: "alibaba",
       model: "qwen4-max",
       reasoning: "ultra",
       reply: (body) => {
-        if (body.preserve_thinking !== undefined) return refusal("Unsupported parameter: preserve_thinking");
-        if (body.reasoning_effort === "max" || body.reasoning_effort === "ultra") {
-          return refusal("'reasoning_effort' must be one of: low, medium, high");
-        }
+        if (body.thinking !== undefined) return refusal("Unsupported parameter: enable_thinking");
+        if (body.output_config?.effort === "max") return refusal(MAX_REFUSED);
         return TEXT_OK();
       },
     });
-    expect(r.bodies).toHaveLength(3);
-    expect(r.bodies[0]).toMatchObject({ enable_thinking: true, preserve_thinking: true, reasoning_effort: "max" });
-    expect(r.bodies[1]).toMatchObject({ enable_thinking: true, reasoning_effort: "max" });
-    expect(r.bodies[1]).not.toHaveProperty("preserve_thinking");
-    expect(r.bodies[2]).toMatchObject({ enable_thinking: true, reasoning_effort: "high" });
-    expect(r.bodies[2]).not.toHaveProperty("preserve_thinking");
+    expect(r.bodies.map(paramsOf)).toEqual([{ ...THINKING_ON, ...effort("max") }, effort("max"), effort("high")]);
+    expect(r.bodies.map((b) => b.max_tokens)).toEqual([262_144, 262_144, 262_144]);
     expect(r.done?.content).toContain("ok");
     expect(r.error).toBeUndefined();
   });
 
-  test("preserve_thinking, enable_thinking e reasoning_effort max: repete e termina com sucesso", async () => {
+  test("effort max, thinking e depois effort high: repete e termina com sucesso", async () => {
     const r = await runTurn({
       endpoint: "alibaba",
       model: "qwen4-max",
       reasoning: "ultra",
       reply: (body) => {
-        if (body.preserve_thinking !== undefined) return refusal("Unsupported parameter: preserve_thinking");
-        if (body.enable_thinking !== undefined) return refusal("Unsupported parameter: enable_thinking");
-        if (body.reasoning_effort === "max") return refusal("'reasoning_effort' must be one of: low, medium, high");
+        if (body.output_config?.effort === "max") return refusal(MAX_REFUSED);
+        if (body.thinking !== undefined) return refusal("Unsupported parameter: enable_thinking");
+        if (body.output_config !== undefined) return refusal("Unsupported parameter: reasoning_effort");
         return TEXT_OK();
       },
     });
-    expect(r.bodies).toHaveLength(4);
-    expect(r.bodies.map((b) => b.preserve_thinking)).toEqual([true, undefined, undefined, undefined]);
-    expect(r.bodies.map((b) => b.enable_thinking)).toEqual([true, true, undefined, undefined]);
-    expect(r.bodies.map((b) => b.reasoning_effort)).toEqual(["max", "max", "max", "high"]);
-    expect(r.bodies.every((b) => b.max_completion_tokens === 262_144 && !("max_tokens" in b))).toBe(true);
+    expect(r.bodies.map(paramsOf)).toEqual([{ ...THINKING_ON, ...effort("max") }, ENABLED_FIELDS, effort("high"), {}]);
+    expect(r.bodies.map((b) => b.max_tokens)).toEqual([262_144, 262_144, 262_144, 262_144]);
     expect(r.done?.content).toContain("ok");
     expect(r.error).toBeUndefined();
   });
@@ -809,7 +634,7 @@ describe("combinação de recusas no mesmo pedido", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("achados da API real do Alibaba Model Studio (2026-12)", () => {
-  test("qwen3.7/qwen3.6: reasoning_effort max/ultra vira xhigh (o endpoint recusa max/ultra)", async () => {
+  test("qwen3.7/qwen3.6: effort max/ultra vira xhigh (o endpoint recusa max/ultra)", async () => {
     for (const model of ["qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash"]) {
       for (const reasoning of ["max", "ultra"] as const) {
         const r = await runTurn({
@@ -818,12 +643,12 @@ describe("achados da API real do Alibaba Model Studio (2026-12)", () => {
           reasoning,
           reply: (body) => {
             // Enum real desses modelos: termina em xhigh; max/ultra retornam 400.
-            const ok = ["none", "minimal", "low", "medium", "high", "xhigh"].includes(String(body.reasoning_effort));
+            const ok = ["none", "minimal", "low", "medium", "high", "xhigh"].includes(String(body.output_config?.effort));
             return ok ? TEXT_OK() : refusal("'reasoning_effort' must be one of: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'");
           },
         });
         expect(r.bodies).toHaveLength(1);
-        expect(r.bodies[0].reasoning_effort).toBe("xhigh");
+        expect(r.bodies[0].output_config).toEqual({ effort: "xhigh" });
         expect(r.done?.content).toContain("ok");
         expect(r.error).toBeUndefined();
       }
@@ -832,7 +657,7 @@ describe("achados da API real do Alibaba Model Studio (2026-12)", () => {
     for (const model of ["qwen3.8-max", "qwen4-max"]) {
       const r = await runTurn({ endpoint: "alibaba", model, reasoning: "max", reply: () => TEXT_OK() });
       expect(r.bodies).toHaveLength(1);
-      expect(r.bodies[0].reasoning_effort).toBe("max");
+      expect(r.bodies[0].output_config).toEqual({ effort: "max" });
       expect(r.error).toBeUndefined();
     }
   });
@@ -840,19 +665,13 @@ describe("achados da API real do Alibaba Model Studio (2026-12)", () => {
   test("qwen4-max: teto 262144 com thinking ligado e 131072 quando o thinking é desligado (inclusive no retry lowered)", async () => {
     const on = await runTurn({ endpoint: "alibaba", model: "qwen4-max", reasoning: "high", reply: () => TEXT_OK() });
     expect(on.bodies).toHaveLength(1);
-    expect(on.bodies[0]).toMatchObject({
-      enable_thinking: true,
-      preserve_thinking: true,
-      max_completion_tokens: 262_144,
-      reasoning_effort: "high",
-    });
-    expect(on.bodies[0]).not.toHaveProperty("max_tokens");
+    expect(paramsOf(on.bodies[0])).toEqual(ENABLED_FIELDS);
+    expect(on.bodies[0].max_tokens).toBe(262_144);
 
     const off = await runTurn({ endpoint: "alibaba", model: "qwen4-max", reasoning: "none", reply: () => TEXT_OK() });
     expect(off.bodies).toHaveLength(1);
-    expect(off.bodies[0]).toMatchObject({ enable_thinking: false, max_completion_tokens: 131_072 });
-    expect(off.bodies[0]).not.toHaveProperty("preserve_thinking");
-    expect(off.bodies[0]).not.toHaveProperty("reasoning_effort");
+    expect(paramsOf(off.bodies[0])).toEqual(THINKING_OFF);
+    expect(off.bodies[0].max_tokens).toBe(131_072);
 
     // Limite gasto só pensando: o retry com menos raciocínio desliga o thinking; o teto do
     // pedido precisa cair para o limite sem thinking (131072), e não 262144.
@@ -863,37 +682,32 @@ describe("achados da API real do Alibaba Model Studio (2026-12)", () => {
       reply: (_body, index) => (index === 0 ? ONLY_THINKING() : TEXT_OK()),
     });
     expect(lowered.bodies).toHaveLength(2);
-    expect(lowered.bodies[0]).toMatchObject({ enable_thinking: true, max_completion_tokens: 262_144 });
-    expect(lowered.bodies[1]).toMatchObject({ enable_thinking: false, max_completion_tokens: 131_072 });
-    expect(lowered.bodies[1]).not.toHaveProperty("preserve_thinking");
+    expect(lowered.bodies.map(paramsOf)).toEqual([ENABLED_FIELDS, THINKING_OFF]);
+    expect(lowered.bodies.map((b) => b.max_tokens)).toEqual([262_144, 131_072]);
     expect(lowered.done?.content).toContain("ok");
     expect(lowered.error).toBeUndefined();
   });
 
-  test("GLM-5.4/5.3 no Alibaba: desligar é 400, mas clear_thinking e effort low/high/max são aceitos", async () => {
+  test("GLM-5.4/5.3 no Alibaba: desligar é 400, mas effort low/high/max é aceito", async () => {
     for (const model of ["glm-5.4", "glm-5.3"]) {
       const r = await runTurn({
         endpoint: "alibaba",
         model,
         reasoning: "high",
         reply: (body) => {
-          if (body.enable_thinking === false) {
+          if (body.thinking?.type === "disabled") {
             return refusal("The value of the enable_thinking parameter is restricted to True.");
           }
-          const effort = body.reasoning_effort;
-          if (effort !== undefined && !["low", "high", "max"].includes(String(effort))) {
+          const level = body.output_config?.effort;
+          if (level !== undefined && !["low", "high", "max"].includes(String(level))) {
             return refusal("'reasoning_effort' must be one of: 'low', 'high', 'max'");
           }
           return TEXT_OK();
         },
       });
       expect(r.bodies).toHaveLength(1);
-      expect(r.bodies[0]).toMatchObject({
-        enable_thinking: true,
-        clear_thinking: false,
-        reasoning_effort: "high",
-        max_completion_tokens: 131_072,
-      });
+      expect(paramsOf(r.bodies[0])).toEqual(ENABLED_FIELDS);
+      expect(r.bodies[0].max_tokens).toBe(131_072);
       expect(r.done?.content).toContain("ok");
       expect(r.error).toBeUndefined();
     }

@@ -40,7 +40,7 @@ function makeRepo(): string {
 }
 
 const BASE: AppConfig = {
-  baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
   apiKey: "k",
   model: "m",
   reasoning: "high",

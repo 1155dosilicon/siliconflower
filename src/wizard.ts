@@ -1,5 +1,5 @@
 import { select, input, password, editor, confirm } from "@inquirer/prompts";
-import { ALIBABA_ENDPOINTS, saveConfig, loadConfig, loadStoredConfig, isValid, configFile, configDir } from "./config.js";
+import { ALIBABA_ENDPOINTS, messagesBaseURL, saveConfig, loadConfig, loadStoredConfig, isValid, configFile, configDir } from "./config.js";
 import type { AppConfig, McpServerConfig, ReasoningLevel } from "./types.js";
 import { isWindows } from "./platform.js";
 import { CHAT_MODELS, isChatModel, modelNotice } from "./providers/catalog.js";
@@ -17,7 +17,7 @@ const LABELS: Record<ReasoningLevel, string> = {
 const OTHER = "";
 
 export function validateBaseURL(url: string): true | string {
-  return isAlibabaEndpoint(url.trim()) || "Use um endereço https da Alibaba Cloud (aliyuncs.com), terminado em /compatible-mode/v1.";
+  return isAlibabaEndpoint(url.trim()) || "Use um endereço https da Alibaba Cloud (aliyuncs.com), terminado em /apps/anthropic.";
 }
 
 export function validateModel(model: string): true | string {
@@ -29,7 +29,7 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
   console.clear();
   console.log("\n\x1b[35m✦ Setup Wizard\x1b[0m\n");
 
-  const currentURL = existing?.baseURL && validateBaseURL(existing.baseURL) === true ? existing.baseURL.trim() : undefined;
+  const currentURL = existing?.baseURL && validateBaseURL(existing.baseURL) === true ? messagesBaseURL(existing.baseURL) : undefined;
   let baseURL = await select<string>({
     message: "Endereço da Alibaba Cloud:",
     default: currentURL ?? ALIBABA_ENDPOINTS[0]!.url,
@@ -136,7 +136,7 @@ export async function runSetup(existing: AppConfig | null): Promise<AppConfig> {
   // permissions, bypassPermissions, askAfter*, tokenWeights, prices...) are preserved.
   const config: AppConfig = {
     ...(existing ?? {}),
-    baseURL: baseURL.trim(),
+    baseURL: messagesBaseURL(baseURL),
     apiKey: finalKey.trim(),
     model: model.trim(),
     reasoning,

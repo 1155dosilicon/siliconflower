@@ -2,12 +2,9 @@ export type ReasoningLevel = "none" | "low" | "medium" | "high" | "max" | "ultra
 export type Mode = "programação" | "sistema" | "plano";
 import type { TokenWeights } from "./turn-limits.js";
 
-/**
- * Wire protocol used to talk to the provider. Siliconflower only speaks Chat
- * Completions, on Alibaba Model Studio.
- */
-export type ProviderId = "openai-chat";
-export const PROVIDER_IDS: ProviderId[] = ["openai-chat"];
+/** Wire protocol used to talk to the provider: only Anthropic Messages, on Alibaba Model Studio. */
+export type ProviderId = "anthropic-messages";
+export const PROVIDER_IDS: ProviderId[] = ["anthropic-messages"];
 
 /** Model used by each role: the main loop, subagents and semantic compaction. */
 export interface ModelProfiles {
@@ -73,6 +70,8 @@ export interface ModelPrice {
   input?: number;
   output?: number;
   cacheHit?: number;
+  /** Input written to the prompt cache; the `input` price when absent. */
+  cacheWrite?: number;
   currency?: string;
 }
 
@@ -83,7 +82,7 @@ export interface AppConfig {
   baseURL: string;
   apiKey: string;
   model: string;
-  /** Kept only for compatibility with old config.json files; the only protocol is Chat Completions. */
+  /** Kept only for compatibility with old config.json files; the only protocol is Anthropic Messages. */
   provider?: ProviderId;
   /** Per-role model overrides (`main`, `subagent`, `compaction`). */
   modelProfiles?: ModelProfiles;
@@ -137,10 +136,16 @@ export interface MediaAttachment {
   rejected?: boolean;
 }
 
+/** A thinking block exactly as the provider sent it. */
+export type ThinkingBlock = { type: "thinking"; thinking: string; signature: string } | { type: "redacted_thinking"; data: string };
+
 export interface ChatMessage {
   role: "user" | "assistant" | "tool";
   content: string;
+  /** Text of the thinking: for the screen, and to rebuild the block when `thinkingBlocks` is absent. */
   reasoning?: string;
+  /** Only when the text is not enough (signature, hidden thinking, several blocks): sent back untouched. */
+  thinkingBlocks?: ThinkingBlock[];
   toolName?: string;
   toolCallId?: string;
   toolCalls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];
@@ -177,7 +182,7 @@ export type StreamEvent =
   | { type: "compact"; mode: "semantic" | "deterministic"; dropped: number }
   /** Progress notification of a running tool (e.g. MCP `notifications/progress`). */
   | { type: "tool_progress"; name: string; progress: number; total?: number; message?: string }
-  | { type: "usage"; totalTokens?: number; promptTokens?: number; completionTokens?: number; cachedTokens?: number }
+  | { type: "usage"; totalTokens?: number; promptTokens?: number; completionTokens?: number; cachedTokens?: number; cacheWriteTokens?: number }
   | { type: "error"; message: string }
   /**
    * The step is being requested again (the connection dropped, or the response was only thinking):

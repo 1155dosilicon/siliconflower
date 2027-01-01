@@ -3,7 +3,8 @@ import { serve } from "./helpers/node.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildOpenAIMessages, streamChat } from "../src/llm.js";
+import { flat, refusal, sse, stop, text, tool } from "./helpers/wire.js";
+import { buildMessages, streamChat } from "../src/llm.js";
 import { AgentSession } from "../src/session.js";
 import { ConversationStore } from "../src/services/conversations.js";
 import { MAX_MEDIA_BYTES, pruneMedia } from "../src/services/media.js";
@@ -19,21 +20,11 @@ function file(name: string, content: string | Uint8Array = "conteudo"): string {
   return path;
 }
 
-const OMNI: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "qwen3.5-omni", reasoning: "none" };
-const OTHER: AppConfig = { baseURL: "https://exemplo.test/v1", apiKey: "k", model: "m", reasoning: "none" };
+const OMNI: AppConfig = { baseURL: "https://exemplo.test", apiKey: "k", model: "qwen3.5-omni", reasoning: "none" };
+const OTHER: AppConfig = { baseURL: "https://exemplo.test", apiKey: "k", model: "m", reasoning: "none" };
 
-function sse(chunks: unknown[]): Response {
-  const body = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
-  return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
-}
-const toolCall = (name: string, args: unknown) => [
-  { choices: [{ delta: { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] },
-  { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
-];
-const answer = (text: string) => [
-  { choices: [{ delta: { content: text } }] },
-  { choices: [{ delta: {}, finish_reason: "stop" }] },
-];
+const toolCall = (name: string, args: Record<string, unknown>) => sse(tool(name, args, "c1"), stop("tool_use"));
+const answer = (value: string) => sse(text(value), stop());
 
 async function collect(gen: AsyncIterable<StreamEvent>): Promise<StreamEvent[]> {
   const events: StreamEvent[] = [];
@@ -49,13 +40,14 @@ describe("read_media", () => {
     expect(res.result).not.toContain(res.media![0]!.data!); // Base64 must not reach the tool message
   });
 
-  test("audio and video only on the models that take them", async () => {
-    for (const name of ["a.mp3", "b.mp4"]) {
-      const refused = await runBuiltin("read_media", { path: file(name) }, { config: OTHER });
+  test("video only on the models that take it, and audio on none", async () => {
+    const read = (name: string, config: AppConfig) => runBuiltin("read_media", { path: file(name) }, { config });
+    for (const refused of [await read("a.mp3", OTHER), await read("a.mp3", OMNI), await read("b.mp4", OTHER)]) {
       expect(refused.isError).toBe(true);
       expect(refused.media).toBeUndefined();
-      expect((await runBuiltin("read_media", { path: file(name) }, { config: OMNI })).isError).toBe(false);
     }
+    expect((await read("a.mp3", OMNI)).result).toContain("áudio não é suportado; envie apenas imagens ou vídeo");
+    expect((await read("b.mp4", OMNI)).isError).toBe(false);
   });
 
   test("limits fps to the range of the API and ignores invalid options", async () => {
@@ -86,26 +78,25 @@ describe("media in requests", () => {
     ...extra,
   });
 
-  test("uses the content parts documented by Alibaba", () => {
+  test("sends image and video blocks, and a note in place of the audio", () => {
     const messages: ChatMessage[] = [{
       role: "user",
       content: "nota",
       media: [attachment("image"), attachment("audio"), attachment("video", { fps: 1 })],
     }];
-    expect(buildOpenAIMessages(OMNI, messages)[0]!.content).toEqual([
-      { type: "text", text: "nota" },
-      { type: "image_url", image_url: { url: "data:image/x;base64,QUJD" } },
-      { type: "input_audio", input_audio: { data: "data:;base64,QUJD", format: "x" } },
-      { type: "video_url", video_url: { url: "data:;base64,QUJD" }, fps: 1 },
+    expect(buildMessages(OMNI, messages).messages[0]!.content).toEqual([
+      { type: "text", text: "nota\n[Áudio não é suportado e o modelo não recebeu o conteúdo dele: C:\\x\\audio.]" },
+      { type: "image", source: { type: "base64", media_type: "image/x", data: "QUJD" } },
+      { type: "video", source: { type: "base64", media_type: "video/x", data: "QUJD" }, fps: 1 },
     ] as any);
   });
 
-  test("a file without data becomes a note, and so does audio on other providers", () => {
+  test("a file without data becomes a note, and so does a video on other models", () => {
     const { data: _data, ...saved } = attachment("image");
-    const content = buildOpenAIMessages(OMNI, [{ role: "user", content: "nota", media: [saved] }])[0]!.content;
-    expect(content).toContain("read_media de novo");
-    expect(typeof content).toBe("string");
-    expect(buildOpenAIMessages(OTHER, [{ role: "user", content: "nota", media: [attachment("audio")] }])[0]!.content).toContain("não reenviada");
+    const contentFor = (config: AppConfig, media: ChatMessage["media"]) =>
+      buildMessages(config, [{ role: "user", content: "nota", media }]).messages[0]!.content;
+    expect(contentFor(OMNI, [saved])).toEqual([{ type: "text", text: expect.stringContaining("read_media de novo") }]);
+    expect(contentFor(OTHER, [attachment("video")])).toEqual([{ type: "text", text: expect.stringContaining("não reenviada") }]);
   });
 
   test("keeps only the newest files within the limits", () => {
@@ -121,16 +112,16 @@ describe("media in requests", () => {
 });
 
 describe("media in the tool loop", () => {
-  test("goes in a user message after the tool results, which stay text", async () => {
+  test("goes after the tool results, which stay text, in the same user message", async () => {
     const requests: any[] = [];
     const server = await serve({
       async fetch(req) {
         requests.push(await req.json());
-        return sse(requests.length === 1 ? toolCall("read_media", { path: file("tela.png") }) : answer("vi"));
+        return requests.length === 1 ? toolCall("read_media", { path: file("tela.png") }) : answer("vi");
       },
     });
     try {
-      const config: AppConfig = { ...OTHER, baseURL: `http://127.0.0.1:${server.port}/v1` };
+      const config: AppConfig = { ...OTHER, baseURL: `http://127.0.0.1:${server.port}` };
       const events = await collect(streamChat({
         config,
         messages: [{ role: "user", content: "olhe" }],
@@ -139,10 +130,15 @@ describe("media in the tool loop", () => {
         executeTool: (name, args) => runBuiltin(name, args, { config }),
       }));
       const sent = requests[1].messages;
-      expect(sent.map((m: any) => m.role)).toEqual(["user", "assistant", "tool", "user"]);
-      expect(typeof sent[2].content).toBe("string");
-      expect(sent[3].content[0].text).toContain("não é um pedido do usuário");
-      expect(sent[3].content[1].image_url.url).toStartWith("data:image/png;base64,");
+      expect(sent.map((m: any) => m.role)).toEqual(["user", "assistant", "user"]);
+      const [result, note, image] = sent[2].content;
+      expect(sent[2].content).toHaveLength(3);
+      expect(result).toMatchObject({ type: "tool_result", tool_use_id: "c1", content: expect.any(String) });
+      expect(note.text).toContain("não é um pedido do usuário");
+      expect(image).toEqual({
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: Buffer.from("conteudo").toString("base64") },
+      });
       const done = events.at(-1) as Extract<StreamEvent, { type: "done" }>;
       expect(done.content).toBe("vi");
       expect(done.messages?.map((m) => m.role)).toEqual(["assistant", "tool", "user", "assistant"]);
@@ -157,14 +153,12 @@ describe("media in the tool loop", () => {
       async fetch(req) {
         const body = await req.json();
         requests.push(body);
-        if (JSON.stringify(body.messages).includes("image_url")) {
-          return Response.json({ error: { message: "image not supported" } }, { status: 400 });
-        }
-        return sse(answer("sem imagem"));
+        if (flat(body).some((m) => m.media)) return refusal("image not supported");
+        return answer("sem imagem");
       },
     });
     try {
-      const config: AppConfig = { ...OTHER, baseURL: `http://127.0.0.1:${server.port}/v1` };
+      const config: AppConfig = { ...OTHER, baseURL: `http://127.0.0.1:${server.port}` };
       const history: ChatMessage[] = [{
         role: "user",
         content: "nota",
@@ -181,7 +175,8 @@ describe("media in the tool loop", () => {
       const events = await run();
       expect(events.some((e) => e.type === "error")).toBe(false);
       expect(requests.length).toBe(2);
-      expect(requests[1].messages[0].content).toContain("recusou");
+      expect(flat(requests[0])[0]!.media).toHaveLength(1);
+      expect(flat(requests[1])[0]!.content).toContain("recusou");
 
       // The history shared with the session no longer carries the file.
       await run();
@@ -192,10 +187,10 @@ describe("media in the tool loop", () => {
   });
 
   test("an error unrelated to media still reaches the user", async () => {
-    const server = await serve({ fetch: () => Response.json({ error: { message: "modelo invalido" } }, { status: 400 }) });
+    const server = await serve({ fetch: () => refusal("modelo invalido") });
     try {
       const events = await collect(streamChat({
-        config: { ...OTHER, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        config: { ...OTHER, baseURL: `http://127.0.0.1:${server.port}` },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning: "none",
@@ -216,15 +211,18 @@ describe("media through the session", () => {
       const server = await serve({
         async fetch(req) {
           requests.push(await req.json());
-          return sse(requests.length === 1 ? toolCall("read_media", { path: file("sessao.png") }) : answer("vi"));
+          return requests.length === 1 ? toolCall("read_media", { path: file("sessao.png") }) : answer("vi");
         },
       });
-      const session = new AgentSession({ ...OTHER, baseURL: `http://127.0.0.1:${server.port}/v1`, mcpServers: {} }, { mode });
+      const session = new AgentSession({ ...OTHER, baseURL: `http://127.0.0.1:${server.port}`, mcpServers: {} }, { mode });
       try {
         await session.send("olhe");
-        const last = requests[1].messages.at(-1);
+        const last = flat(requests[1]).at(-1)!;
         expect(last.role).toBe("user");
-        expect(last.content[1].image_url.url).toStartWith("data:image/png;base64,");
+        expect(last.media).toEqual([{
+          type: "image",
+          source: { type: "base64", media_type: "image/png", data: Buffer.from("conteudo").toString("base64") },
+        }]);
         expect(session.getState().messages.at(-1)?.content).toBe("vi");
         expect(session.getActivities()[0]?.result).not.toContain("base64");
       } finally {

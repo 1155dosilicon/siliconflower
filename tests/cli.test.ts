@@ -23,7 +23,7 @@ afterAll(() => {
 });
 
 const CONFIG: AppConfig = {
-  baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
   apiKey: "sk-test",
   model: "deepseek-ai/DeepSeek-V4-Pro",
   reasoning: "high",

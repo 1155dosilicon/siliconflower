@@ -463,7 +463,7 @@ describe("MCP fase 2 — lazy loading e ferramentas nativas", () => {
 
 describe("MCP fase 2 — sessão, CLI e runtime", () => {
   const baseConfig = (mcpServers: AppConfig["mcpServers"]): AppConfig => ({
-    baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
     apiKey: "sk-test",
     model: "teste",
     reasoning: "none",

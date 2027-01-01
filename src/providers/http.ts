@@ -1,4 +1,4 @@
-/** Timeouts shared by the OpenAI-compatible loop (connect timeout and stalled-stream timeout). */
+/** Timeouts shared by the agent loop (connect timeout and stalled-stream timeout). */
 
 export const STREAM_CONNECT_TIMEOUT_MS = 300_000;
 /** Time without any data in an open stream: the provider or the network stopped answering. */

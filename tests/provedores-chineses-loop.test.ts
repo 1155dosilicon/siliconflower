@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "vitest";
 import { serve } from "./helpers/node.js";
+import { flat, message as wireMessage, refusal, sse, stop, text, think, tool, usage, type FlatMessage } from "./helpers/wire.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,10 +13,10 @@ import type { AppConfig, ChatMessage, McpTool, StreamEvent } from "../src/types.
 
 /*
  * O que estes testes protegem:
- * - o histórico inteiro (system, tools, mensagens, reasoning_content integral) é reenviado a
+ * - o histórico inteiro (system, tools, mensagens, thinking integral) é reenviado a
  *   cada passo do loop, para o cache de prefixo do provedor continuar acertando;
  * - compressão determinística e semântica nunca encurtam o raciocínio preservado: DeepSeek,
- *   Qwen e GLM mantêm o reasoning_content de todo assistant;
+ *   Qwen e GLM mantêm o thinking de todo assistant;
  * - conversa salva (inclusive já compactada) retomada em outra sessão reenvia o reasoning
  *   integral do histórico retomado e mantém o prefixo estável.
  */
@@ -57,58 +58,41 @@ function appConfig(baseURL: string, model: string, extra: Partial<AppConfig> = {
   };
 }
 
-type WireToolCall = { id: string; type: string; function: { name: string; arguments: string } };
-type WireMessage = {
-  role: string;
-  content?: unknown;
-  reasoning_content?: string;
-  tool_calls?: WireToolCall[];
-  tool_call_id?: string;
-};
+type WireBlock = { type: string; cache_control?: unknown; [key: string]: unknown };
+type WireMessage = { role: string; content: WireBlock[] };
 type WireBody = {
   model?: string;
   stream?: boolean;
+  system?: unknown;
   messages: WireMessage[];
   tools?: unknown[];
   [key: string]: unknown;
 };
 
-/** SSE no formato Chat Completions: chunks de raciocínio, tool call ou texto + finish_reason. */
-function sse(events: unknown[]): Response {
-  const body = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
-  return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+/** O system do loop: um bloco de texto, marcado para o cache. */
+const SYSTEM_BLOCKS = [{ type: "text", text: "sistema fixo do teste", cache_control: { type: "ephemeral" } }];
+
+/** As mensagens como foram enviadas, sem as marcas de cache: elas andam a cada passo, o conteúdo não. */
+function unmarked(messages: WireMessage[]): WireMessage[] {
+  return messages.map((message) => ({
+    ...message,
+    content: message.content.map(({ cache_control: _mark, ...block }) => block as WireBlock),
+  }));
 }
 
-const chunk = (delta: unknown, finish_reason: string | null = null) => ({
-  id: "chatcmpl-teste",
-  object: "chat.completion.chunk",
-  model: "modelo-falso",
-  choices: [{ index: 0, delta, finish_reason }],
-});
+/** Compara o prefixo que o cache vê: system, ferramentas e mensagens já enviadas. */
+function expectSamePrefix(current: WireBody, previous: WireBody): void {
+  expect(unmarked(current.messages).slice(0, previous.messages.length)).toEqual(unmarked(previous.messages));
+  expect(current.system).toEqual(previous.system);
+  expect(current.tools).toEqual(previous.tools);
+}
 
 function toolCallResponse(reasoning: string | undefined, id: string, filePath: string): Response {
-  return sse([
-    ...(reasoning !== undefined ? [chunk({ reasoning_content: reasoning })] : []),
-    chunk({
-      tool_calls: [
-        {
-          index: 0,
-          id,
-          type: "function",
-          function: { name: "read_file", arguments: JSON.stringify({ path: filePath }) },
-        },
-      ],
-    }),
-    chunk({}, "tool_calls"),
-  ]);
+  return sse(...(reasoning !== undefined ? [think(reasoning)] : []), tool("read_file", { path: filePath }, id), stop("tool_use"));
 }
 
-function textResponse(reasoning: string | undefined, text: string): Response {
-  return sse([
-    ...(reasoning !== undefined ? [chunk({ reasoning_content: reasoning })] : []),
-    chunk({ content: text }),
-    chunk({}, "stop"),
-  ]);
+function textResponse(reasoning: string | undefined, content: string): Response {
+  return sse(...(reasoning !== undefined ? [think(reasoning)] : []), text(content), stop());
 }
 
 interface FakeProvider {
@@ -128,7 +112,7 @@ async function startFakeProvider(respond: (body: WireBody, index: number) => Res
     },
   });
   return {
-    baseURL: `http://127.0.0.1:${server.port}/v1`,
+    baseURL: `http://127.0.0.1:${server.port}`,
     bodies,
     stop: () => server.stop(true),
   };
@@ -150,23 +134,20 @@ const TOOLS: McpTool[] = [
 ];
 
 /**
- * Valida o protocolo OpenAI no histórico da API: nenhum `tool` sem o assistant(tool_calls)
- * que o originou (nem no começo), e todo assistant com tool_calls seguido dos resultados
- * correspondentes, na ordem. É a garantia que o descarte de turnos precisa manter.
+ * Valida o protocolo no pedido enviado: começa pelo usuário e alterna os papéis, e toda mensagem
+ * assistant com tool_use é seguida da mensagem do usuário que começa pelos tool_result
+ * correspondentes, na ordem; nenhum tool_result sem a chamada que o originou. É a garantia que o
+ * descarte de turnos precisa manter.
  */
 function expectCompleteWire(messages: WireMessage[]): void {
-  let pending: string[] = [];
+  let pending: unknown[] = [];
   messages.forEach((message, index) => {
-    if (pending.length) {
-      expect(message.role).toBe("tool");
-      expect(pending).toContain(message.tool_call_id!);
-      pending = pending.filter((id) => id !== message.tool_call_id!);
-      return;
-    }
-    if (message.role === "tool") throw new Error(`tool órfão em messages[${index}]`);
-    if (message.role === "assistant" && message.tool_calls?.length) {
-      pending = message.tool_calls.map((call) => call.id);
-    }
+    expect(message.role).toBe(index % 2 === 0 ? "user" : "assistant");
+    expect(message.content.length).toBeGreaterThan(0);
+    const results = message.content.filter((block) => block.type === "tool_result");
+    expect(results.map((block) => block.tool_use_id)).toEqual(pending);
+    expect(message.content.slice(0, results.length)).toEqual(results);
+    pending = message.content.filter((block) => block.type === "tool_use").map((block) => block.id);
   });
   expect(pending).toEqual([]);
 }
@@ -203,7 +184,7 @@ function readSavedConversation(dir: string, id: string): { raw: string; header: 
 
 describe("loop de ferramentas com 3+ passos", () => {
   for (const testCase of CASES) {
-    test(`${testCase.family}: 3 chamadas + resposta final reenviam o prefixo completo e o reasoning_content integral`, async () => {
+    test(`${testCase.family}: 3 chamadas + resposta final reenviam o prefixo completo e o thinking integral`, async () => {
       // O contrato é o das funções de reasoning.ts, não uma suposição do teste.
       expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
 
@@ -244,54 +225,44 @@ describe("loop de ferramentas com 3+ passos", () => {
           expect(body.model).toBe(testCase.model);
           expect(body.stream).toBe(true);
           // O mesmo system e as mesmas ferramentas em todo passo: o prefixo que o cache vê.
-          expect(body.messages[0]).toEqual({ role: "system", content: "sistema fixo do teste" });
+          expect(body.system).toEqual(SYSTEM_BLOCKS);
           expect(body.tools).toEqual(bodies[0]!.tools);
           expect(JSON.stringify(body.tools)).toContain('"name":"read_file"');
           // Parâmetro de pensamento/effort de cada família, mantido em todos os passos.
-          expect(body.enable_thinking).toBe(true);
-          expect(body.thinking).toBeUndefined();
-          expect(body.reasoning_effort).toBe("high");
-          expect(body.max_completion_tokens).toBeGreaterThan(0);
-          expect(body.max_completion_tokens).toBe(bodies[0]!.max_completion_tokens);
-          expect(body.max_tokens).toBeUndefined();
+          expect(body.thinking).toEqual({ type: "enabled" });
+          expect(body.output_config).toEqual({ effort: "high" });
+          expect(body.max_tokens).toBeGreaterThan(0);
+          expect(body.max_tokens).toBe(bodies[0]!.max_tokens);
+          for (const old of ["enable_thinking", "reasoning_effort", "max_completion_tokens"]) expect(body).not.toHaveProperty(old);
         }
 
-        // Prefixo exato: cada requisição é a anterior + assistant(tool_call) + resultado tool.
+        // Prefixo exato: cada requisição é a anterior + assistant(tool_use) + resultado.
         for (let n = 1; n < bodies.length; n++) {
           const previous = bodies[n - 1]!;
           const current = bodies[n]!;
-          expect(current.messages.slice(0, previous.messages.length)).toEqual(previous.messages);
+          expectSamePrefix(current, previous);
           expect(current.messages.length).toBe(previous.messages.length + 2);
-          expect(current.tools).toEqual(bodies[0]!.tools);
-          expect(current.messages[0]).toEqual(bodies[0]!.messages[0]);
 
           const step = steps[n - 1]!;
-          const assistant = current.messages[previous.messages.length]!;
-          const result = current.messages[previous.messages.length + 1]!;
+          const [assistant, result] = unmarked(current.messages).slice(previous.messages.length);
           // O raciocínio do passo anterior volta integral, inclusive nas mensagens de tool call.
           expect(assistant).toEqual({
             role: "assistant",
-            content: "",
-            tool_calls: [
-              {
-                id: step.id,
-                type: "function",
-                function: { name: "read_file", arguments: JSON.stringify({ path: step.path }) },
-              },
+            content: [
+              { type: "thinking", thinking: step.reasoning, signature: "" },
+              { type: "tool_use", id: step.id, name: "read_file", input: { path: step.path } },
             ],
-            reasoning_content: step.reasoning,
           });
           expect(result).toEqual({
-            role: "tool",
-            content: `conteudo de ${step.path}`,
-            tool_call_id: step.id,
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: step.id, content: `conteudo de ${step.path}` }],
           });
           expectCompleteWire(current.messages);
         }
 
         // A última requisição antes da resposta final contém os 3 passos, na ordem.
-        const lastRequest = bodies[3]!;
-        expect(lastRequest.messages.map((m) => m.role)).toEqual([
+        const lastRequest = flat(bodies[3]!);
+        expect(lastRequest.map((m) => m.role)).toEqual([
           "system",
           "user",
           "assistant",
@@ -301,7 +272,7 @@ describe("loop de ferramentas com 3+ passos", () => {
           "assistant",
           "tool",
         ]);
-        expect(lastRequest.messages.filter((m) => m.role === "assistant").map((m) => m.reasoning_content)).toEqual(
+        expect(lastRequest.filter((m) => m.role === "assistant").map((m) => m.thinking)).toEqual(
           steps.map((step) => step.reasoning)
         );
 
@@ -356,29 +327,23 @@ describe("loop de ferramentas com 3+ passos", () => {
         expectCompleteWire(first.messages);
         expectCompleteWire(second.messages);
 
-        // Prefixo estável: a segunda requisição é a primeira + assistant(tool_call) + tool.
-        expect(second.messages.slice(0, first.messages.length)).toEqual(first.messages);
+        // Prefixo estável: a segunda requisição é a primeira + assistant(tool_use) + resultado.
+        expectSamePrefix(second, first);
         expect(second.messages.length).toBe(first.messages.length + 2);
 
+        // Sem raciocínio não vai bloco thinking, nem vazio, em nenhuma das três famílias.
         const oldAssistant = first.messages.find((m) => m.role === "assistant")!;
-        expect(oldAssistant.content).toBe("resposta antiga sem raciocinio");
-        if (testCase.family === "deepseek") {
-          // DeepSeek exige o campo em todo assistant, mesmo sem raciocínio: vai vazio, não ausente.
-          expect(oldAssistant.reasoning_content).toBe("");
-        } else {
-          expect("reasoning_content" in oldAssistant).toBe(false);
-        }
+        expect(oldAssistant.content).toEqual([{ type: "text", text: "resposta antiga sem raciocinio" }]);
 
-        // O passo de tool call não trouxe reasoning; a mensagem ainda vai completa com o campo
-        // vazio (as três famílias exigem reasoning_content no assistant que precede o tool).
-        const toolCallAssistant = second.messages[first.messages.length]!;
-        expect(toolCallAssistant.role).toBe("assistant");
-        expect(toolCallAssistant.tool_calls?.[0]?.id).toBe("call-sem-raciocinio");
-        expect(toolCallAssistant.reasoning_content).toBe("");
-        expect(second.messages.at(-1)).toEqual({
-          role: "tool",
-          content: "resultado qualquer",
-          tool_call_id: "call-sem-raciocinio",
+        // O passo de tool call não trouxe reasoning: a mensagem vai só com a chamada.
+        const [toolCallAssistant, toolResult] = unmarked(second.messages).slice(first.messages.length);
+        expect(toolCallAssistant).toEqual({
+          role: "assistant",
+          content: [{ type: "tool_use", id: "call-sem-raciocinio", name: "read_file", input: { path: "sem.txt" } }],
+        });
+        expect(toolResult).toEqual({
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "call-sem-raciocinio", content: "resultado qualquer" }],
         });
 
         const done = events.find((event) => event.type === "done") as Extract<StreamEvent, { type: "done" }>;
@@ -606,15 +571,15 @@ describe("compressHistory preserva o raciocínio integral", () => {
     text: "concluido",
   };
 
-  function expectedLoopWireReasoning(message: WireMessage): string | undefined {
-    const callId = message.tool_calls?.[0]?.id;
+  function expectedLoopWireReasoning(message: FlatMessage): string | undefined {
+    const callId = message.calls?.[0]?.id;
     if (callId) {
       if (callId === NEW_TOOL.id) return NEW_TOOL.reasoning;
       const number = Number(/^call-(\d+)$/.exec(callId)?.[1]);
       return Number.isFinite(number) && number > 0 ? loopCallReasoning(number) : undefined;
     }
     if (message.role === "assistant") {
-      const match = /^resposta (\d+)$/.exec(String(message.content));
+      const match = /^resposta (\d+)$/.exec(message.content);
       if (match) return loopFinalReasoning(Number(match[1]));
     }
     return undefined;
@@ -629,7 +594,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
         if (body.stream !== true) {
           // A compactação semântica é tentada antes do primeiro passo; falha e cai no fallback.
           summaryBodies.push(body);
-          return Response.json({ error: { message: "resumo indisponível neste teste" } }, { status: 400 });
+          return refusal("resumo indisponível neste teste");
         }
         streamBodies.push(body);
         if (streamBodies.length === 1) return toolCallResponse(NEW_TOOL.reasoning, NEW_TOOL.id, NEW_TOOL.path);
@@ -658,13 +623,13 @@ describe("compressHistory preserva o raciocínio integral", () => {
 
         for (const request of [first, second]) {
           expect(request.model).toBe(testCase.model);
-          expect(request.messages[0]).toEqual({ role: "system", content: "sistema fixo do teste" });
-          expect(request.messages[1]!.role).toBe("user"); // a nota de compactação (ou o pedido)
+          expect(request.system).toEqual(SYSTEM_BLOCKS);
+          expect(request.messages[0]!.role).toBe("user"); // a nota de compactação (ou o pedido)
           expectCompleteWire(request.messages);
         }
 
         // O histórico antigo foi mesmo compactado: o primeiro turno saiu e a nota está lá.
-        expect(String(first.messages[1]!.content)).toContain("[compactação]");
+        expect(flat(first)[1]!.content).toContain("[compactação]");
         expect(JSON.stringify(first)).not.toContain(loopCallReasoning(1));
         expect(JSON.stringify(first)).not.toContain(loopFinalReasoning(1));
         // O último turno antigo chegou inteiro, com o reasoning do tool call preservado.
@@ -674,34 +639,29 @@ describe("compressHistory preserva o raciocínio integral", () => {
         // Em toda requisição, nenhum reasoning encurtado: o texto é o original completo,
         // inclusive no assistant final sem tool call.
         for (const request of [first, second]) {
-          for (const message of request.messages) {
+          for (const message of flat(request)) {
             if (message.role !== "assistant") continue;
             const expected = expectedLoopWireReasoning(message);
             expect(expected).toBeDefined();
-            expect(message.reasoning_content).toBe(expected!);
+            expect(message.thinking).toBe(expected!);
           }
         }
 
         // O passo novo, no segundo pedido: o reasoning do tool call vai integral e o resultado
         // pequeno que o modelo ainda não viu tem de chegar inteiro (não "mostrados 0 de N").
         const newAssistant = second.messages.at(-2)!;
-        const newToolResult = second.messages.at(-1)!;
+        const newToolResult = flat(second).at(-1)!;
         expect(newAssistant).toEqual({
           role: "assistant",
-          content: "",
-          tool_calls: [
-            {
-              id: NEW_TOOL.id,
-              type: "function",
-              function: { name: "read_file", arguments: JSON.stringify({ path: NEW_TOOL.path }) },
-            },
+          content: [
+            { type: "thinking", thinking: NEW_TOOL.reasoning, signature: "" },
+            { type: "tool_use", id: NEW_TOOL.id, name: "read_file", input: { path: NEW_TOOL.path } },
           ],
-          reasoning_content: NEW_TOOL.reasoning,
         });
         expect(newToolResult.role).toBe("tool");
-        expect(newToolResult.tool_call_id).toBe(NEW_TOOL.id);
-        expect(String(newToolResult.content)).toContain(NEW_TOOL.result);
-        expect(String(newToolResult.content)).not.toContain("resultado cortado");
+        expect(newToolResult.callId).toBe(NEW_TOOL.id);
+        expect(newToolResult.content).toContain(NEW_TOOL.result);
+        expect(newToolResult.content).not.toContain("resultado cortado");
 
         const done = events.find((event) => event.type === "done") as Extract<StreamEvent, { type: "done" }>;
         expect(done.content).toBe(NEW_FINAL.text);
@@ -742,7 +702,7 @@ describe("compressHistory preserva o raciocínio integral", () => {
       const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
-          return Response.json({ error: { message: "resumo não esperado neste cenário" } }, { status: 400 });
+          return refusal("resumo não esperado neste cenário");
         }
         streamBodies.push(body);
         const step = steps[streamBodies.length - 1];
@@ -885,7 +845,7 @@ describe("reasoning gigante do passo atual acima do orçamento", () => {
       const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
-          return Response.json({ error: { message: "resumo não esperado neste cenário" } }, { status: 400 });
+          return refusal("resumo não esperado neste cenário");
         }
         streamBodies.push(body);
         if (streamBodies.length === 1) return toolCallResponse(HUGE_REASONING, "call-gigante", "pequeno.txt");
@@ -905,19 +865,14 @@ describe("reasoning gigante do passo atual acima do orçamento", () => {
         expect(summaryBodies.length).toBe(0);
         expect(streamBodies.length).toBe(2);
         const second = streamBodies[1]!;
-        expect(second.messages[0]).toEqual({ role: "system", content: "sistema fixo do teste" });
-        expect(second.messages[1]).toEqual({ role: "user", content: "pedido atual" });
-        expect(second.messages.length).toBe(4);
-        const assistant = second.messages[2]!;
-        expect(assistant.role).toBe("assistant");
-        expect(assistant.tool_calls?.[0]?.id).toBe("call-gigante");
-        // O reasoning gigante saiu do contexto. DeepSeek reenvia o campo vazio (exige presença);
-        // as demais famílias simplesmente omitem o campo.
-        if (testCase.family === "deepseek") expect(assistant.reasoning_content).toBe("");
-        else expect("reasoning_content" in assistant).toBe(false);
-        expect(second.messages[3]).toEqual({ role: "tool", content: SMALL_RESULT, tool_call_id: "call-gigante" });
+        expect(second.system).toEqual(SYSTEM_BLOCKS);
+        // O reasoning gigante saiu do contexto: a chamada vai sem bloco thinking, nas três famílias.
+        expect(unmarked(second.messages)).toEqual([
+          { role: "user", content: [{ type: "text", text: "pedido atual" }] },
+          { role: "assistant", content: [{ type: "tool_use", id: "call-gigante", name: "read_file", input: { path: "pequeno.txt" } }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "call-gigante", content: SMALL_RESULT }] },
+        ]);
         expect(JSON.stringify(second)).not.toContain("RACIOCINIO-GIGANTE-");
-        expect(String(second.messages[3]!.content)).not.toContain("resultado cortado");
         expectCompleteWire(second.messages);
 
         const done = events.find((event) => event.type === "done") as Extract<StreamEvent, { type: "done" }>;
@@ -956,7 +911,7 @@ function prepareProject(): string {
 
 describe("retomada de conversa salva", () => {
   for (const testCase of CASES) {
-    test(`${testCase.family}: retomar a conversa reenvia o reasoning_content integral e mantém o prefixo`, async () => {
+    test(`${testCase.family}: retomar a conversa reenvia o thinking integral e mantém o prefixo`, async () => {
       expect(keepsReasoning(testCase.model)).toBe(testCase.keepsAllReasoning);
       const convDir = tempDir("sf-loop-conv-");
       const cwd = prepareProject();
@@ -977,7 +932,7 @@ describe("retomada de conversa salva", () => {
       const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
-          return Response.json({ error: { message: "resumo não esperado neste cenário" } }, { status: 400 });
+          return refusal("resumo não esperado neste cenário");
         }
         streamBodies.push(body);
         const step = steps[streamBodies.length - 1];
@@ -1042,46 +997,45 @@ describe("retomada de conversa salva", () => {
 
         // Prefixo/cache íntegro na retomada: a última requisição do 1º turno é prefixo exato da
         // primeira requisição da nova sessão, com o mesmo system e as mesmas ferramentas.
-        expect(resumed.messages.slice(0, lastOfFirstTurn.messages.length)).toEqual(lastOfFirstTurn.messages);
-        expect(resumed.messages[0]).toEqual(firstEver.messages[0]);
-        expect(resumed.tools).toEqual(firstEver.tools);
+        expectSamePrefix(resumed, lastOfFirstTurn);
+        expectSamePrefix(resumed, firstEver);
         expect(resumed.messages.length).toBe(lastOfFirstTurn.messages.length + 2);
         // O assistant final do 1º turno entra com o reasoning integral, seguido do
         // novo pedido do usuário.
-        const replayedFinal = resumed.messages[lastOfFirstTurn.messages.length]!;
-        expect(replayedFinal.role).toBe("assistant");
-        expect(replayedFinal.content).toBe("li c1 e c2");
-        expect(replayedFinal.reasoning_content).toBe(r3);
-        expect(resumed.messages[lastOfFirstTurn.messages.length + 1]).toEqual({ role: "user", content: "agora leia c3" });
+        expect(unmarked(resumed.messages).slice(lastOfFirstTurn.messages.length)).toEqual([
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: r3, signature: "" },
+              { type: "text", text: "li c1 e c2" },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "agora leia c3" }] },
+        ]);
 
-        // Todo o histórico retomado com reasoning_content integral é reenviado ao provedor.
-        const replayedAssistants = resumed.messages.filter((message) => message.role === "assistant");
+        // Todo o histórico retomado com thinking integral é reenviado ao provedor.
+        const replayedAssistants = flat(resumed).filter((message) => message.role === "assistant");
         expect(replayedAssistants.length).toBe(3);
-        expect(replayedAssistants[0]!.reasoning_content).toBe(r1);
-        expect(replayedAssistants[1]!.reasoning_content).toBe(r2);
-        expect(replayedAssistants[2]!.reasoning_content).toBe(r3);
+        expect(replayedAssistants[0]!.thinking).toBe(r1);
+        expect(replayedAssistants[1]!.thinking).toBe(r2);
+        expect(replayedAssistants[2]!.thinking).toBe(r3);
         expectCompleteWire(resumed.messages);
 
         // A continuação do turno retomado mantém o mesmo prefixo e o raciocínio do novo tool call.
-        expect(afterTool.messages.slice(0, resumed.messages.length)).toEqual(resumed.messages);
+        expectSamePrefix(afterTool, resumed);
         expect(afterTool.messages.length).toBe(resumed.messages.length + 2);
         const newCall = afterTool.messages.at(-2)!;
-        const newTool = afterTool.messages.at(-1)!;
+        const newTool = flat(afterTool).at(-1)!;
         expect(newCall).toEqual({
           role: "assistant",
-          content: "",
-          tool_calls: [
-            {
-              id: "call-c3",
-              type: "function",
-              function: { name: "read_file", arguments: JSON.stringify({ path: "c3.txt" }) },
-            },
+          content: [
+            { type: "thinking", thinking: r4, signature: "" },
+            { type: "tool_use", id: "call-c3", name: "read_file", input: { path: "c3.txt" } },
           ],
-          reasoning_content: r4,
         });
         expect(newTool.role).toBe("tool");
-        expect(newTool.tool_call_id).toBe("call-c3");
-        expect(String(newTool.content)).toContain("gamma");
+        expect(newTool.callId).toBe("call-c3");
+        expect(newTool.content).toContain("gamma");
         expectCompleteWire(afterTool.messages);
 
         // Ao fim, o disco guarda os dois turnos com todo o reasoning no histórico da API.
@@ -1139,14 +1093,7 @@ describe("retomada de conversa salva", () => {
       const provider = await startFakeProvider((body) => {
         if (body.stream !== true) {
           summaryBodies.push(body);
-          return Response.json({
-            id: "chatcmpl-resumo",
-            object: "chat.completion",
-            created: 1,
-            model: testCase.model,
-            choices: [{ index: 0, message: { role: "assistant", content: `## Objetivo\n${SUMMARY}` }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 },
-          });
+          return Response.json(wireMessage([text(`## Objetivo\n${SUMMARY}`), usage({ input: 50, output: 20 })], testCase.model));
         }
         streamBodies.push(body);
         const step = steps[streamBodies.length - 1];
@@ -1176,8 +1123,8 @@ describe("retomada de conversa salva", () => {
         expect(compacted.tokensAfter).toBeLessThan(compacted.tokensBefore);
         expect(summaryBodies.length).toBe(1);
         const summaryRequest = summaryBodies[0]!;
-        expect(summaryRequest.messages.map((message) => message.role)).toEqual(["system", "user"]);
-        expect(summaryRequest.messages.every((message) => !("reasoning_content" in message))).toBe(true);
+        expect(flat(summaryRequest).map((message) => message.role)).toEqual(["system", "user"]);
+        expect(flat(summaryRequest).every((message) => !("thinking" in message))).toBe(true);
         const summaryPayload = JSON.stringify(summaryRequest);
         // O resumo recebe o conteúdo antigo (transcript), mas nunca o reasoning, nem truncado.
         expect(summaryPayload).toContain("primeira tarefa");
@@ -1235,9 +1182,10 @@ describe("retomada de conversa salva", () => {
         ];
 
         // O prefixo do prompt (system + tools) continua igual entre as duas sessões.
-        expect(resumed.messages[0]).toEqual(firstEver.messages[0]);
+        expect(resumed.system).toEqual(firstEver.system);
         expect(resumed.tools).toEqual(firstEver.tools);
-        expect(resumed.messages.map((message) => message.role)).toEqual([
+        const replayed = flat(resumed);
+        expect(replayed.map((message) => message.role)).toEqual([
           "system",
           "user",
           "user",
@@ -1247,40 +1195,33 @@ describe("retomada de conversa salva", () => {
           "user",
         ]);
         // O resumo substitui o 1º turno; o 2º turno recente volta com o reasoning integral.
-        expect(String(resumed.messages[1]!.content)).toContain("[compactação semântica]");
-        expect(String(resumed.messages[1]!.content)).toContain(SUMMARY);
-        expect(resumed.messages[2]).toEqual({ role: "user", content: "segunda tarefa" });
-        expect(resumed.messages[3]!.tool_calls?.[0]?.id).toBe("call-c2");
-        expect(resumed.messages[3]!.reasoning_content).toBe(r3);
-        expect(resumed.messages[4]!.role).toBe("tool");
-        expect(String(resumed.messages[4]!.content)).toContain("beta");
-        expect(resumed.messages[5]!.role).toBe("assistant");
-        expect(resumed.messages[5]!.content).toBe("feito 2");
-        expect(resumed.messages[5]!.reasoning_content).toBe(r4);
-        expect(resumed.messages[6]).toEqual({ role: "user", content: "terceira tarefa" });
+        expect(replayed[1]!.content).toContain("[compactação semântica]");
+        expect(replayed[1]!.content).toContain(SUMMARY);
+        expect(replayed[2]).toEqual({ role: "user", content: "segunda tarefa" });
+        expect(replayed[3]!.calls?.[0]?.id).toBe("call-c2");
+        expect(replayed[3]!.thinking).toBe(r3);
+        expect(replayed[4]!.role).toBe("tool");
+        expect(replayed[4]!.content).toContain("beta");
+        expect(replayed[5]).toEqual({ role: "assistant", content: "feito 2", thinking: r4 });
+        expect(replayed[6]).toEqual({ role: "user", content: "terceira tarefa" });
         expect(JSON.stringify(resumed)).not.toContain("raciocinio-semantico-call-1");
         expect(JSON.stringify(resumed)).not.toContain("raciocinio-semantico-final-1");
         expectCompleteWire(resumed.messages);
 
-        expect(afterTool.messages.slice(0, resumed.messages.length)).toEqual(resumed.messages);
+        expectSamePrefix(afterTool, resumed);
         expect(afterTool.messages.length).toBe(resumed.messages.length + 2);
         const newCall = afterTool.messages.at(-2)!;
-        const newTool = afterTool.messages.at(-1)!;
+        const newTool = flat(afterTool).at(-1)!;
         expect(newCall).toEqual({
           role: "assistant",
-          content: "",
-          tool_calls: [
-            {
-              id: "call-c3",
-              type: "function",
-              function: { name: "read_file", arguments: JSON.stringify({ path: "c3.txt" }) },
-            },
+          content: [
+            { type: "thinking", thinking: r5, signature: "" },
+            { type: "tool_use", id: "call-c3", name: "read_file", input: { path: "c3.txt" } },
           ],
-          reasoning_content: r5,
         });
         expect(newTool.role).toBe("tool");
-        expect(newTool.tool_call_id).toBe("call-c3");
-        expect(String(newTool.content)).toContain("gamma");
+        expect(newTool.callId).toBe("call-c3");
+        expect(newTool.content).toContain("gamma");
         expectCompleteWire(afterTool.messages);
 
         const finalSaved = readSavedConversation(convDir, id);
