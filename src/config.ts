@@ -4,6 +4,7 @@ import { ensureDir, getGlobalDataDir, tempSiblingPath } from "./fs-util.js";
 import { contextBudget } from "./context.js";
 import { isWindows } from "./platform.js";
 import { parsePrices } from "./cost.js";
+import { isAlibabaEndpoint } from "./reasoning.js";
 import { DEFAULT_WEIGHTS, type TokenWeights } from "./turn-limits.js";
 import type { AppConfig, McpOAuthConfig, McpServerConfig, Mode, ModelProfiles, PermissionRules, ProviderId } from "./types.js";
 import { PROVIDER_IDS, REASONING_LEVELS } from "./types.js";
@@ -23,10 +24,22 @@ export function configFile(): string {
 
 /** Addresses offered by the setup wizard (the Token Plan and the API of each region). */
 export const ALIBABA_ENDPOINTS: { name: string; url: string }[] = [
-  { name: "Token Plan (Singapura)", url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1" },
-  { name: "API Model Studio internacional (Singapura)", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-  { name: "API Model Studio China (Pequim)", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+  { name: "Token Plan (Singapura)", url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic" },
+  { name: "API Model Studio internacional (Singapura)", url: "https://dashscope-intl.aliyuncs.com/apps/anthropic" },
+  { name: "API Model Studio China (Pequim)", url: "https://dashscope.aliyuncs.com/apps/anthropic" },
 ];
+
+/**
+ * The address the agent uses, from what is in the config: the Chat Completions ones of earlier
+ * versions (`/compatible-mode/v1`, or `/v1` on the Coding Plan) become `/apps/anthropic`, and a
+ * pasted `/v1/messages` is dropped, because the SDK adds it.
+ */
+export function messagesBaseURL(raw: string): string {
+  const url = raw.trim().replace(/\/+$/, "");
+  if (/\/compatible-mode(?:\/v1)?$/i.test(url)) return url.replace(/\/compatible-mode(?:\/v1)?$/i, "/apps/anthropic");
+  const base = url.replace(/\/v1(?:\/messages)?$/i, "");
+  return base !== url && isAlibabaEndpoint(base) && new URL(base).pathname === "/" ? `${base}/apps/anthropic` : base;
+}
 
 export async function configExists(): Promise<boolean> {
   try {
@@ -110,7 +123,7 @@ export function applyEnvOverrides(config: AppConfig): AppConfig {
   const out: AppConfig = {
     ...config,
     apiKey: process.env.SILICONFLOWER_API_KEY?.trim() || config.apiKey,
-    baseURL: process.env.SILICONFLOWER_BASE_URL?.trim() || config.baseURL,
+    baseURL: messagesBaseURL(process.env.SILICONFLOWER_BASE_URL?.trim() || config.baseURL),
     model: process.env.SILICONFLOWER_MODEL?.trim() || config.model,
     ...(provider && PROVIDER_IDS.includes(provider as ProviderId) ? { provider: provider as ProviderId } : {}),
   };
@@ -332,7 +345,7 @@ export function normalize(data: Partial<AppConfig>, opts: { applyEnv?: boolean }
   const applyEnv = opts.applyEnv ?? true;
   const env = (name: string) => (applyEnv ? process.env[name]?.trim() : undefined);
   const apiKey = (env("SILICONFLOWER_API_KEY") || text(data.apiKey)).trim();
-  const baseURL = (env("SILICONFLOWER_BASE_URL") || text(data.baseURL)).trim();
+  const baseURL = messagesBaseURL(env("SILICONFLOWER_BASE_URL") || text(data.baseURL));
   const model = (env("SILICONFLOWER_MODEL") || text(data.model)).trim();
   const provider = parseProvider(env("SILICONFLOWER_PROVIDER") || data.provider);
   const modelProfiles = parseModelProfiles(data.modelProfiles);

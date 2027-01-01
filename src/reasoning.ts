@@ -31,12 +31,12 @@ export function modelFamily(model: string): ModelFamily {
   return "generic";
 }
 
-/** Qwen-Omni models accept audio and video. */
+/** Qwen-Omni models: of their media, images and video are sent. */
 export function isQwenOmniModel(model: string): boolean {
   return /qwen/i.test(model) && /omni/i.test(model);
 }
 
-/** Models that take video files (`video_url`) even without "omni" in the name. */
+/** Models that take video files even without "omni" in the name. */
 export function isVideoModel(model: string): boolean {
   return isAutoModel(model) || /qwen[-_.]?4|qwen3\.(5|6|7|8)|qwen3[-_.]?vl|qwen3[-_.]?omni|glm-5\.4/i.test(model);
 }
@@ -89,32 +89,26 @@ export function reasoningLabel(level: ReasoningLevel, model = ""): string {
 export interface ThinkingFieldOptions {
   /** Retry of a step that spent the whole output limit thinking: force it off. */
   lowered?: boolean;
-  /** False after the endpoint refuses `preserve_thinking`/`clear_thinking`. */
-  preserveThinking?: boolean;
-  /** False for one-shot summaries (compaction, sampling) that do not need the flag. */
-  includePreserve?: boolean;
+}
+
+export interface ThinkingFields {
+  thinking?: { type: "enabled" | "disabled" };
 }
 
 /**
- * `enable_thinking`, and the flags that keep the full `reasoning_content` of earlier turns in
- * context (`preserve_thinking` for Qwen, `clear_thinking: false` for GLM), which is also what keeps
- * the prompt-prefix cache hit. An unknown model gets none of them.
+ * The `thinking` field of the request; its depth goes in `output_config.effort`
+ * (`reasoningEffortFor`). An unknown model does not get it.
  */
-export function thinkingFieldsFor(model: string, reasoning: ReasoningLevel, opts: ThinkingFieldOptions = {}): Record<string, unknown> {
+export function thinkingFieldsFor(model: string, reasoning: ReasoningLevel, opts: ThinkingFieldOptions = {}): ThinkingFields {
   const family = modelFamily(model);
   if (family === "generic" || !modelSupportsThinking(model)) return {};
   const on = reasoning !== "none" && !opts.lowered;
   if (!on && !canDisableThinking(model)) return {};
-  const fields: Record<string, unknown> = { enable_thinking: on };
-  if (on && opts.includePreserve !== false && opts.preserveThinking !== false) {
-    if (isAutoModel(model) || /qwen[-_.]?4|qwen3\.(8|7|6)/i.test(model)) fields.preserve_thinking = true;
-    if (family === "glm" && /glm[-_.]?5/i.test(model)) fields.clear_thinking = false;
-  }
-  return fields;
+  return { thinking: { type: on ? "enabled" : "disabled" } };
 }
 
 /**
- * The `reasoning_effort` value to send: the endpoint answers 400 to a level the model does not
+ * The `output_config.effort` value to send: the endpoint answers 400 to a level the model does not
  * list, so the app levels are mapped to the closest one it takes. No model lists "ultra".
  */
 export function reasoningEffortFor(model: string, reasoning: ReasoningLevel): string | undefined {
@@ -127,7 +121,7 @@ export function reasoningEffortFor(model: string, reasoning: ReasoningLevel): st
       if (top) return /glm[-_.]?5\.1/i.test(model) ? "xhigh" : "max";
       return reasoning === "medium" ? "high" : reasoning;
     case "qwen":
-      // Qwen3-Omni-Flash uses enable_thinking alone; only Qwen3.8-Omni-Flash takes an effort.
+      // Qwen3-Omni-Flash only turns thinking on or off; only Qwen3.8-Omni-Flash takes an effort.
       if (isQwenOmniModel(model) && !/qwen3\.8[-_.]?omni/i.test(model)) return undefined;
       // The qwen3.7/3.6/3.5 line stops at xhigh.
       if (top) return isAutoModel(model) || /qwen[-_.]?4|qwen3\.8/i.test(model) ? "max" : "xhigh";
@@ -141,7 +135,7 @@ export function reasoningEffortFor(model: string, reasoning: ReasoningLevel): st
 }
 
 /**
- * Whether every assistant message keeps its `reasoning_content` in the history and sends it back:
+ * Whether every assistant message keeps its thinking in the history and sends it back:
  * dropping or cutting it breaks the preserved thinking and the prompt cache.
  */
 export function keepsReasoning(model = ""): boolean {

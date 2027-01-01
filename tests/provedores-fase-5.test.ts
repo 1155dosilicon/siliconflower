@@ -45,17 +45,17 @@ describe("catálogo de modelos chineses e perfis", () => {
 
   test("normalize keeps modelProfiles and permissions; drops removed provider protocols", () => {
     const norm = normalize({
-      baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
       apiKey: "k",
       model: "Qwen/Qwen3-Max",
-      provider: "openai-chat",
+      provider: "anthropic-messages",
       modelProfiles: { main: "qwen4-max", subagent: "glm-5.4", compaction: " ", other: "x" },
       permissions: { allow: ["read_file", "read_file", " "], ask: ["command:git push *"], deny: "nope" },
     } as never);
-    expect(norm.provider).toBe("openai-chat");
+    expect(norm.provider).toBe("anthropic-messages");
     expect(norm.modelProfiles).toEqual({ main: "qwen4-max", subagent: "glm-5.4" });
     expect(norm.permissions).toEqual({ allow: ["read_file"], ask: ["command:git push *"] });
-    for (const removed of ["anthropic-messages", "google-gemini", "openai-responses", "provider-que-nao-existe"]) {
+    for (const removed of ["openai-chat", "google-gemini", "openai-responses", "provider-que-nao-existe"]) {
       expect(normalize({ provider: removed } as never).provider).toBeUndefined();
     }
   });
@@ -71,7 +71,7 @@ describe("catálogo de modelos chineses e perfis", () => {
 
   test("/model switches the main model in real time and shows the profiles", async () => {
     const config: AppConfig = {
-      baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
       apiKey: "k",
       model: "m-base",
       reasoning: "high",

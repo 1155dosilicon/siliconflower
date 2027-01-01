@@ -301,7 +301,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
   {
     name: "read_media",
     description:
-      "Envia um arquivo local de imagem, áudio ou vídeo para você ver ou ouvir, como um print de erro ou uma gravação. Imagem: JPEG, PNG, GIF, WebP, BMP. Áudio: MP3, WAV, FLAC, M4A, OGG. Vídeo: MP4, MOV, AVI, WMV. Até 7 MB por arquivo. Imagem funciona nos modelos com visão; vídeo, nos Qwen (Qwen4/Qwen3.5+, menos o qwen3.7-max) e no GLM-5.4; áudio, só no Qwen-Omni. PDF não é suportado. Para arquivos de texto, use read_file.",
+      "Envia um arquivo local de imagem ou vídeo para você ver, como um print de erro ou uma gravação de tela. Imagem: JPEG, PNG, GIF, WebP, BMP. Vídeo: MP4, MOV, AVI, WMV. Até 7 MB por arquivo. Imagem funciona nos modelos com visão; vídeo, nos Qwen (Qwen4/Qwen3.5+, menos o qwen3.7-max) e no GLM-5.4. Áudio e PDF não são suportados. Para arquivos de texto, use read_file.",
     concurrencySafe: true,
     inputSchema: {
       type: "object",
@@ -316,7 +316,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       if (await isPathBlockedSafe(path)) return { result: `Acesso bloqueado: ${path}`, isError: true };
       const mediaOptions: ReturnType<typeof mediaKindsFor> = ctx?.config
         ? mediaKindsFor(ctx.config)
-        : { allowAudio: false, allowVideo: false, allowDocument: false };
+        : { allowVideo: false, allowDocument: false };
       try {
         const attachment = await loadMedia(path, {
           ...mediaOptions,

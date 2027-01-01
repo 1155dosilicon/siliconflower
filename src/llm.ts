@@ -1,4 +1,4 @@
-import OpenAI from "openai";
+import type Anthropic from "@anthropic-ai/sdk";
 import { log } from "./logger.js";
 import { askAfterMinutes, askAfterSteps, askAfterTokens, knownSecrets, redactKnownSecrets } from "./config.js";
 import {
@@ -15,7 +15,7 @@ import {
   splitHistoryForCompaction,
 } from "./context.js";
 import { LoopGuard, TurnBudget, describeLimit, limitHeader, wrapUpPrompt, type LimitHit } from "./turn-limits.js";
-import type { AppConfig, ChatMessage, MediaAttachment, McpTool, ReasoningLevel, StreamEvent, TodoItem, ToolResult } from "./types.js";
+import type { AppConfig, ChatMessage, MediaAttachment, McpTool, ReasoningLevel, StreamEvent, ThinkingBlock, TodoItem, ToolResult } from "./types.js";
 import { isConcurrencySafeTool } from "./tool-policy.js";
 import { resolveMcpToolName } from "./mcp.js";
 import {
@@ -27,9 +27,20 @@ import {
 } from "./reasoning.js";
 import { hasMediaData, mediaNote, pruneMedia, rejectMedia } from "./services/media.js";
 import { configForRole } from "./providers/profiles.js";
-import { buildOpenAIMessages, buildOpenAITools } from "./providers/openai-chat.js";
+import {
+  buildMessages,
+  buildTools,
+  createClient,
+  ONE_SHOT_TIMEOUT_MS,
+  readUsage,
+  reasoningFields,
+  responseText,
+  type RequestUsage,
+} from "./providers/anthropic-messages.js";
 import { isChatModel, maxOutputFor } from "./providers/catalog.js";
 import {
+  apiErrorMessage,
+  causeChain,
   describeApiError,
   connectFailureReason,
   setupFailureReason,
@@ -40,10 +51,11 @@ import {
   isContextOverflow,
   isOutputLimitRejection,
   isPayloadRejection,
-  isPreserveThinkingRejection,
   isReasoningEffortRejection,
+  isStreamFailure,
   isThinkingParameterRejection,
   isTransientFailure,
+  isUnknownModel,
   retryAfterMs,
 } from "./providers/errors.js";
 import {
@@ -53,8 +65,8 @@ import {
 } from "./providers/http.js";
 import { initialOneShotParams, withOneShotFallback } from "./providers/one-shot.js";
 
-export { buildOpenAIMessages, buildOpenAITools } from "./providers/openai-chat.js";
-export type { BuildMessagesOptions } from "./providers/openai-chat.js";
+export { buildMessages, buildTools } from "./providers/anthropic-messages.js";
+export type { BuildMessagesOptions } from "./providers/anthropic-messages.js";
 export { keepsReasoning } from "./reasoning.js";
 export { isConnectionDrop, isContextOverflow } from "./providers/errors.js";
 export { withIdleTimeout, STREAM_IDLE_TIMEOUT_MS } from "./providers/http.js";
@@ -92,7 +104,7 @@ export interface ChatOptions {
 
 export async function* streamChat(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   try {
-    yield* streamOpenAI(opts);
+    yield* streamMessages(opts);
   } catch (err) {
     if (isCancellation(err, opts.signal)) throw err;
     void log("error", `streamChat: ${describeApiError(err)}`);
@@ -109,16 +121,16 @@ export function isCancellation(err: unknown, signal?: AbortSignal): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-/** The `fetch` of Node only says "terminated"; what happened is the code of the cause. */
+/** The `fetch` of Node only says "terminated"; what happened is the code of one of the causes. */
 function dropCode(err: unknown): string | undefined {
-  const code = (err as { cause?: { code?: unknown } } | undefined)?.cause?.code;
-  return typeof code === "string" ? code : undefined;
+  for (const e of causeChain(err)) if (typeof e.code === "string") return e.code;
+  return undefined;
 }
 
 export function enrichError(err: unknown, config: AppConfig): string {
-  const e = err as { message?: string; status?: number; status_code?: number; error?: { message?: string } };
+  const e = err as { status?: number; status_code?: number };
   const status = e?.status ?? e?.status_code;
-  const raw = e?.error?.message ?? e?.message ?? String(err);
+  const raw = apiErrorMessage(err);
   const unreachable = connectFailureReason(err);
   const inner = unreachable
     ? `Sem conexão com o provedor: ${unreachable}`
@@ -135,14 +147,15 @@ function errorHint(err: unknown, status: number | undefined, raw: string, model:
   if (status === undefined) return "";
   if (!isChatModel(model)) return " - este modelo é de voz, imagem ou vídeo e não conversa: troque com /model (ex.: /model qwen4-max).";
   if (isInvalidWorkspace(raw)) return " - este endereço não existe na Alibaba: confira o baseURL no painel e rode `siliconflower config`.";
-  if (status === 404) return " - confira o nome do modelo e o baseURL, que termina em /compatible-mode/v1.";
+  if (isUnknownModel(raw)) return " - a Alibaba não conhece este modelo: confira o nome ou troque com /model.";
+  if (status === 404) return " - confira o nome do modelo e o baseURL, que termina em /apps/anthropic.";
   if (status === 401) return " - a chave de API é inválida ou venceu: rode `siliconflower config` para trocar.";
   if (status === 429) return " - limite de uso do provedor: espere um pouco; se continuar, confira o saldo e a cota no painel.";
   if (status >= 500) return " - falha do lado do provedor: tente de novo em alguns minutos.";
   return "";
 }
 
-/* ----------------------------- OpenAI-compatible ----------------------------- */
+/* ------------------------------- Agent loop ------------------------------- */
 
 // Enough for a large file in one call, even with reasoning on. A higher value only makes a
 // runaway response cost more: 16k tokens already took 4.5 minutes.
@@ -180,7 +193,7 @@ export interface SummarizeHistoryOptions {
   inputBudget?: number;
   signal?: AbortSignal;
   /** Usage of the summarizing request, so its tokens can enter the turn budget and costs. */
-  onUsage?: (promptTokens: number, completionTokens: number, cachedTokens?: number) => void;
+  onUsage?: (promptTokens: number, completionTokens: number, cachedTokens?: number, cacheWriteTokens?: number) => void;
 }
 
 const SUMMARY_SYSTEM_PROMPT = `Você resume conversas entre um usuário e um agente de programação. Escreva em português do Brasil, de forma técnica e concisa (no máximo ~700 palavras). Não invente nada que não esteja na conversa: o resumo substitui as mensagens antigas no contexto do agente.`;
@@ -210,34 +223,30 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
     const bounded = [...earlier, ...compressHistory(messages.slice(earlier.length), room, { plan: opts.plan })];
     const transcript = buildCompactionTranscript(bounded);
     const transcriptMessage = `${SUMMARY_INSTRUCTION}\n\n--- INÍCIO DA CONVERSA ---\n${transcript}\n--- FIM DA CONVERSA ---`;
-    const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
+    const client = createClient(config);
     // A summary does not need reasoning (a model that cannot disable it is left to its default).
     const state = initialOneShotParams({
       model: config.model,
       reasoning: "none",
       maxTokens: summaryTokens,
-      includePreserve: false,
     });
     const res = await withOneShotFallback(state, (params) =>
-      client.chat.completions.create(
+      client.messages.create(
         {
           model: config.model,
-          messages: [
-            { role: "system", content: SUMMARY_SYSTEM_PROMPT },
-            { role: "user", content: transcriptMessage },
-          ],
+          system: SUMMARY_SYSTEM_PROMPT,
+          messages: [{ role: "user", content: transcriptMessage }],
           stream: false,
           ...params,
-        } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-        { signal }
+        } as Anthropic.MessageCreateParamsNonStreaming,
+        { signal, timeout: ONE_SHOT_TIMEOUT_MS }
       )
     );
     if (res.usage) {
-      const prompt = res.usage.prompt_tokens ?? 0;
-      const completion = res.usage.completion_tokens ?? Math.max(0, (res.usage.total_tokens ?? 0) - prompt);
-      opts.onUsage?.(prompt, completion, cachedInputTokens(res.usage));
+      const usage = readUsage(res.usage);
+      opts.onUsage?.(usage.input, usage.output, usage.cached, usage.cacheWrite);
     }
-    const text = res.choices?.[0]?.message?.content?.trim();
+    const text = responseText(res);
     if (!text) {
       void log("warn", "Compactação semântica: o modelo não escreveu resumo; usando a compactação determinística");
       return undefined;
@@ -248,22 +257,6 @@ export async function summarizeHistory(opts: SummarizeHistoryOptions): Promise<s
     void log("warn", `Compactação semântica falhou; usando a compactação determinística: ${describeApiError(err)}`);
     return undefined;
   }
-}
-
-/**
- * The share of the input the provider served from its prompt cache. OpenAI reports it in
- * `prompt_tokens_details.cached_tokens` (a hit inside `prompt_tokens`); DeepSeek in
- * `prompt_cache_hit_tokens` (a count beside `prompt_tokens`). Providers that report neither
- * get 0, and the whole input is priced as new.
- */
-function cachedInputTokens(usage: {
-  prompt_tokens_details?: { cached_tokens?: number | null } | null;
-  prompt_cache_hit_tokens?: number | null;
-}): number {
-  const openai = usage.prompt_tokens_details?.cached_tokens;
-  if (typeof openai === "number" && openai > 0) return openai;
-  const deepseek = usage.prompt_cache_hit_tokens;
-  return typeof deepseek === "number" && deepseek > 0 ? deepseek : 0;
 }
 
 /** Null when the arguments are not a JSON object: usually a response cut off mid tool call. */
@@ -277,12 +270,28 @@ function parseToolArgs(raw: string): Record<string, unknown> | null {
   }
 }
 
-function invalidArgsMessage(name: string, finishReason: string | null, outputLimit: number): string {
-  if (finishReason === "length") {
+/** The response stopped because there was no room for more output. */
+function isCutOff(stopReason: string | null): boolean {
+  return stopReason === "max_tokens" || stopReason === "model_context_window_exceeded";
+}
+
+function usageEvent(usage: RequestUsage): StreamEvent {
+  return {
+    type: "usage",
+    totalTokens: usage.input + usage.output,
+    promptTokens: usage.input,
+    completionTokens: usage.output,
+    cachedTokens: usage.cached,
+    cacheWriteTokens: usage.cacheWrite,
+  };
+}
+
+function invalidArgsMessage(name: string, stopReason: string | null, outputLimit: number): string {
+  if (isCutOff(stopReason)) {
     return `Nada foi executado: a resposta atingiu o limite de ${outputLimit} tokens de saída e os argumentos de ${name} foram cortados. Refaça em partes menores: escreva o arquivo com a primeira parte e acrescente o restante em chamadas separadas com edit_file.`;
   }
-  // The stream ended without a finish_reason: the arguments may have been correct so far.
-  if (finishReason === null) {
+  // The stream ended without a stop_reason: the arguments may have been correct so far.
+  if (stopReason === null) {
     return `Nada foi executado: a resposta foi interrompida antes do fim (o provedor ou a conexão encerrou o stream) e os argumentos de ${name} ficaram incompletos. Repita a chamada.`;
   }
   return `Nada foi executado: os argumentos de ${name} não são um objeto JSON válido. Corrija e tente de novo.`;
@@ -326,21 +335,18 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
+async function* streamMessages(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   const { config, messages, tools, reasoning, executeTool, signal, confirmContinue, plan, getTools, takeSteering } = opts;
-  // Retries are ours (`isTransientFailure`): the SDK's own would multiply them and ignore the
-  // `Retry-After` the provider sends.
-  const client = new OpenAI({ baseURL: config.baseURL, apiKey: config.apiKey, maxRetries: 0 });
+  const client = createClient(config);
   const secrets = await knownSecrets(config);
   // `let`: `getTools` refreshes it between steps when lazy MCP tools are activated.
-  let apiTools = buildOpenAITools(getTools ? getTools() : tools);
+  let apiTools = buildTools(getTools ? getTools() : tools);
   // The reasoning of every assistant message is stored and sent back (preserved thinking, cache).
   const keepReasoning = keepsReasoning(config.model);
   // A model released after the catalog may refuse one of these parameters: each one is dropped
   // on its own instead of failing the request. Declared outside the step loop so the adjustment
   // is kept for the following steps.
   let sendThinking = keepReasoning;
-  let preserveThinking = true;
   let effort = reasoningEffortFor(config.model, reasoning);
   let effortReduced = false;
   let supportsEffort = true;
@@ -402,7 +408,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
   async function* wrapUp(hit: LimitHit): AsyncGenerator<StreamEvent> {
     const header = limitHeader(hit);
     yield* appendText(`${header}\n\n`);
-    const request = buildOpenAIMessages(
+    const request = buildMessages(
       config,
       [
         ...compressHistory(pruneMedia(history), historyBudget, {
@@ -410,17 +416,16 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
           plan,
         }),
         { role: "user", content: wrapUpPrompt(hit) },
-      ]
+      ],
+      { cache: true }
     );
     let summary = "";
     let failure = "";
     // The summary does not need reasoning; a provider that cannot disable thinking
     // (forced-thinking models) simply gets no flag.
-    const thinkingOff: Record<string, unknown> = sendThinking
-      ? { ...thinkingFieldsFor(config.model, "none", { includePreserve: false }) }
-      : {};
-    // Qwen refuses an effort together with thinking off (HTTP 400), and the summary was lost.
-    const sendEffort = supportsEffort && Boolean(effort) && Object.keys(thinkingOff).length === 0;
+    const thinkingOff = sendThinking ? thinkingFieldsFor(config.model, "none") : {};
+    // An effort says nothing when the thinking is off.
+    const sendEffort = supportsEffort && Boolean(effort) && !thinkingOff.thinking;
     // tool_choice "none" keeps the request equal to the earlier ones (prompt cache); a provider
     // that refuses it gets the request again without tools.
     for (let withTools = apiTools.length > 0; ; withTools = false) {
@@ -430,47 +435,37 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
         const stream = await withConnectTimeout(
-          client.chat.completions.create(
+          client.messages.create(
             {
               model: config.model,
-              messages: request,
+              ...request,
               stream: true,
-              max_completion_tokens: outputLimit,
-              stream_options: { include_usage: true },
-              ...(sendEffort ? { reasoning_effort: "low" } : {}),
+              max_tokens: outputLimit,
+              ...(sendEffort ? { output_config: { effort: "low" } } : {}),
               ...thinkingOff,
-              ...(withTools ? { tools: apiTools, tool_choice: "none" } : {}),
-            } as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+              ...(withTools ? { tools: apiTools, tool_choice: { type: "none" } } : {}),
+            } as Anthropic.MessageCreateParamsStreaming,
             { signal: controller.signal }
           ),
           signal,
           () => controller.abort()
         );
-        const chunks = withIdleTimeout(stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>, signal, () => controller.abort());
-        for await (const chunk of chunks) {
-          if (chunk.usage) {
-            const prompt = chunk.usage.prompt_tokens ?? 0;
-            const completion = chunk.usage.completion_tokens ?? Math.max(0, (chunk.usage.total_tokens ?? 0) - prompt);
-            const cached = cachedInputTokens(chunk.usage);
-            budget.addUsage(prompt, completion, cached);
-            yield {
-              type: "usage",
-              totalTokens: chunk.usage.total_tokens,
-              promptTokens: chunk.usage.prompt_tokens,
-              completionTokens: chunk.usage.completion_tokens,
-              cachedTokens: cached,
-            };
+        const events = withIdleTimeout(stream as AsyncIterable<Anthropic.RawMessageStreamEvent>, signal, () => controller.abort());
+        for await (const ev of events) {
+          if (ev.type === "message_delta" && ev.usage) {
+            const usage = readUsage(ev.usage);
+            budget.addUsage(usage.input, usage.output, usage.cached);
+            yield usageEvent(usage);
           }
-          const delta = chunk.choices?.[0]?.delta as { content?: string | null; reasoning_content?: string; reasoning?: string } | undefined;
-          const reasoningText = delta?.reasoning_content || delta?.reasoning;
-          if (reasoningText) {
-            finalThinking += reasoningText;
-            yield { type: "thinking", text: reasoningText };
+          if (ev.type !== "content_block_delta") continue;
+          if (ev.delta.type === "thinking_delta" && ev.delta.thinking) {
+            finalThinking += ev.delta.thinking;
+            yield { type: "thinking", text: ev.delta.thinking };
           }
-          if (delta?.content) {
-            summary += delta.content;
-            finalContent += delta.content;
-            yield { type: "text", text: delta.content };
+          if (ev.delta.type === "text_delta" && ev.delta.text) {
+            summary += ev.delta.text;
+            finalContent += ev.delta.text;
+            yield { type: "text", text: ev.delta.text };
           }
         }
         throwIfAborted(signal);
@@ -480,7 +475,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         void log("warn", `Resumo do turno parado falhou${withTools ? "; repetindo sem ferramentas" : ""}: ${describeApiError(err)}`);
         // Only before any text: otherwise the summary would be written twice.
         if (withTools && !summary) continue;
-        failure = err instanceof Error ? err.message : String(err);
+        failure = apiErrorMessage(err);
         break;
       } finally {
         signal?.removeEventListener("abort", onAbort);
@@ -530,28 +525,20 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     ) {
       const split = splitHistoryForCompaction(history, historyBudget);
       if (split) {
-        const compactionUsages: { promptTokens: number; completionTokens: number; cachedTokens: number }[] = [];
+        const compactionUsages: RequestUsage[] = [];
         const summary = await summarizeHistory({
           config,
           messages: split.oldMessages,
           plan,
           inputBudget: Math.min(historyBudget, 60_000),
           signal,
-          onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
-            budget.addUsage(promptTokens, completionTokens, cachedTokens);
-            compactionUsages.push({ promptTokens, completionTokens, cachedTokens });
+          onUsage: (input, output, cached = 0, cacheWrite = 0) => {
+            budget.addUsage(input, output, cached);
+            compactionUsages.push({ input, output, cached, cacheWrite });
           },
         });
         throwIfAborted(signal);
-        for (const u of compactionUsages) {
-          yield {
-            type: "usage",
-            promptTokens: u.promptTokens,
-            completionTokens: u.completionTokens,
-            totalTokens: u.promptTokens + u.completionTokens,
-            cachedTokens: u.cachedTokens,
-          };
-        }
+        for (const usage of compactionUsages) yield usageEvent(usage);
         if (summary) {
           history.splice(0, split.cutIndex, buildSummaryMessage(summary, split.oldMessages.length, plan), ...split.keptRequests);
           semanticCompacted = true;
@@ -567,7 +554,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       }
     }
     if (getTools) {
-      const nextTools = buildOpenAITools(getTools());
+      const nextTools = buildTools(getTools());
       if (JSON.stringify(nextTools) !== JSON.stringify(apiTools)) {
         apiTools = nextTools;
         // A provider-forced shrink of historyBudget in this turn is kept only when no tool changed.
@@ -610,20 +597,22 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       name: string;
       args: string;
     }[] = [];
-    let finishReason: string | null = null;
-    // Set by the OpenAI-only retry with less thinking (the notice names it).
+    let thinkingBlocks: ThinkingBlock[] = [];
+    let stopReason: string | null = null;
+    // Set by the retry with less thinking (the notice names it).
     let lowered = false;
     let argBuffersDebug = "";
     const buildRequest = () =>
-      buildOpenAIMessages(
+      buildMessages(
         config,
         compressHistory(pruneMedia(history), historyBudget, {
           keepReasoning,
           plan,
-        })
+        }),
+        { cache: true }
       );
     let working = buildRequest();
-    let argBuffers = new Map<number, { id?: string; name?: string; args: string }>();
+    let argBuffers = new Map<number, { id?: string; name?: string; args: string; input: string }>();
     let toolCallChunkCount = 0;
     // What earlier steps wrote: a step requested again starts from here.
     const contentBefore = finalContent;
@@ -634,7 +623,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     lowered = false;
     const thinkingField = () =>
       sendThinking
-        ? thinkingFieldsFor(config.model, reasoning, { lowered, preserveThinking })
+        ? thinkingFieldsFor(config.model, reasoning, { lowered })
         : {};
     // Whether the "less thinking" retry actually changes the request: a model that cannot
     // disable thinking (GLM-5.4/5.3) would otherwise be requested again with the exact same parameters.
@@ -642,9 +631,8 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       if (reasoning === "none" || lowered) return false;
       if (supportsEffort && effort && effort !== "low") return true;
       if (sendThinking) {
-        const next = thinkingFieldsFor(config.model, reasoning, { lowered: true, preserveThinking });
-        const disables = next.enable_thinking === false;
-        if (disables) return true;
+        const next = thinkingFieldsFor(config.model, reasoning, { lowered: true });
+        if (next.thinking?.type === "disabled") return true;
       }
       return false;
     };
@@ -657,26 +645,25 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       const onExternalAbort = () => requestController?.abort();
       signal?.addEventListener("abort", onExternalAbort, { once: true });
       detachRequestAbort = () => signal?.removeEventListener("abort", onExternalAbort);
-      // After an empty response, the retry goes without reasoning_effort: with it, GLM-5.2 on
+      // After an empty response, the retry goes without an effort: with it, GLM-5.2 on
       // Alibaba sometimes writes the whole answer as thinking (10 of 36 requests; 0 of 12 without).
       const sentEffort = empties > 0 ? undefined : effort && lowered ? "low" : effort;
       const fields = thinkingField();
       // qwen4-max has a smaller output ceiling when thinking is off; the "less thinking" retry
       // may disable it, so the limit follows the request actually being sent.
-      const thinkingDisabled = fields.enable_thinking === false;
+      const thinkingDisabled = fields.thinking?.type === "disabled";
       const requestLimit = Math.min(outputLimit, outputBudget(config.model, !thinkingDisabled));
-      return client.chat.completions.create(
+      return client.messages.create(
         {
           model: config.model,
-          messages: working,
+          ...working,
           stream: true,
-          max_completion_tokens: requestLimit,
-          stream_options: { include_usage: true },
-          ...(withEffort && sentEffort ? { reasoning_effort: sentEffort } : {}),
+          max_tokens: requestLimit,
+          ...(withEffort && sentEffort && !thinkingDisabled ? { output_config: { effort: sentEffort } } : {}),
           ...fields,
           // No tool_choice: "auto" is the default, and the `auto` model refuses the parameter.
           ...(apiTools.length ? { tools: apiTools } : {}),
-        } as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+        } as Anthropic.MessageCreateParamsStreaming,
         { signal: requestController.signal }
       );
     };
@@ -686,20 +673,20 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     for (;;) {
       content = "";
       thinking = "";
+      thinkingBlocks = [];
       argBuffers = new Map();
-      finishReason = null;
+      stopReason = null;
       toolCallChunkCount = 0;
       finalContent = contentBefore;
       finalThinking = thinkingBefore;
 
-      let stream: Awaited<ReturnType<typeof client.chat.completions.create>> | undefined;
+      let stream: AsyncIterable<Anthropic.RawMessageStreamEvent> | undefined;
       void log("info", `LLM step ${step}: conectando (timeout=${STREAM_CONNECT_TIMEOUT_MS / 1000}s)`);
       // Providers differ in which optional parameters they accept. Each rejected parameter
       // is adjusted at most once and remembered for the following steps.
       // A 400/422 that names a parameter the request actually sent (and that the branches below
       // could not adjust): never blamed on the attached media.
       const sentParameterRejected = (err: unknown): boolean =>
-        (preserveThinking && isPreserveThinkingRejection(err)) ||
         (sendThinking && isThinkingParameterRejection(err)) ||
         (supportsEffort && Boolean(effort) && isReasoningEffortRejection(err));
       // Counted across the whole step: a retry loop that keeps failing must end somewhere.
@@ -744,24 +731,19 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
             // Before the checks below: they would blame the media or the parameter name.
             outputLimit = FALLBACK_OUTPUT_TOKENS;
             void log("warn", `Provedor recusou o limite de saída; repetindo com ${outputLimit}: ${describeApiError(err)}`);
-          } else if (preserveThinking && isPreserveThinkingRejection(err)) {
-            // A model that does not know the preservation flag keeps working
-            // without it; the history is still sent whole, only the vendor flag is dropped.
-            preserveThinking = false;
-            void log("warn", `Provedor não aceita preserve_thinking/clear_thinking; repetindo sem o campo: ${describeApiError(err)}`);
           } else if (sendThinking && isThinkingParameterRejection(err)) {
             // A model that does not know the thinking parameter: thinking
-            // stays on unless the model lets `reasoning_effort` turn it off.
+            // stays at the default of the model.
             sendThinking = false;
             void log("warn", `Provedor não aceita thinking; repetindo sem ele: ${describeApiError(err)}`);
           } else if (supportsEffort && effort && !effortReduced && isExtendedReasoning(effort) && isReasoningEffortRejection(err)) {
             // Most providers stop at "high": keep thinking on instead of dropping the parameter.
-            void log("warn", `Provedor rejeitou reasoning_effort=${effort}; repetindo com ${DEFAULT_REASONING}`);
+            void log("warn", `Provedor rejeitou effort=${effort}; repetindo com ${DEFAULT_REASONING}`);
             effort = DEFAULT_REASONING;
             effortReduced = true;
           } else if (supportsEffort && effort && isReasoningEffortRejection(err)) {
             supportsEffort = false;
-            void log("warn", "Provedor rejeitou reasoning_effort; repetindo sem ele");
+            void log("warn", "Provedor rejeitou effort; repetindo sem ele");
           } else if (isPayloadRejection(err) && hasMediaData(history) && !sentParameterRejected(err)) {
             // Last among the 400/422 handling: a parameter refusal must not be blamed on the
             // file (dropping it would lose the attachment for nothing). Otherwise the refused
@@ -780,77 +762,76 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       let stepHasText = false;
       let stepHasThinking = false;
       let gotUsage = false;
+      let startUsage: RequestUsage | undefined;
+      const openThinking = new Map<number, Extract<ThinkingBlock, { type: "thinking" }>>();
       try {
-        const chunks = withIdleTimeout(
-          stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>,
-          signal,
-          () => requestController?.abort()
-        );
-        for await (const chunk of chunks) {
-          if (chunk.usage) {
-            gotUsage = true;
-            const prompt = chunk.usage.prompt_tokens ?? 0;
-            const completion = chunk.usage.completion_tokens ?? Math.max(0, (chunk.usage.total_tokens ?? 0) - prompt);
-            const cached = cachedInputTokens(chunk.usage);
-            budget.addUsage(prompt, completion, cached);
-            yield {
-              type: "usage",
-              totalTokens: chunk.usage.total_tokens,
-              promptTokens: chunk.usage.prompt_tokens,
-              completionTokens: chunk.usage.completion_tokens,
-              cachedTokens: cached,
-            };
-          }
-          const choice = chunk.choices?.[0];
-          if (!choice) continue;
-          if (choice.finish_reason) finishReason = choice.finish_reason;
-          const delta = choice.delta as
-            | (OpenAI.Chat.Completions.ChatCompletionChunk.Choice.Delta & {
-                reasoning_content?: string;
-                reasoning?: string;
-              })
-            | undefined;
-          if (!delta) continue;
-          const reasoningText = delta.reasoning_content || delta.reasoning;
-          if (reasoningText) {
-            if (!stepHasThinking && finalThinking && !finalThinking.endsWith("\n") && !reasoningText.startsWith("\n")) {
-              const sep = "\n\n";
-              finalThinking += sep;
-              yield { type: "thinking", text: sep };
+        const events = withIdleTimeout(stream, signal, () => requestController?.abort());
+        for await (const ev of events) {
+          if (ev.type === "message_start") {
+            startUsage = ev.message?.usage ? readUsage(ev.message.usage) : undefined;
+          } else if (ev.type === "message_delta") {
+            if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
+            // The numbers are the total of the response so far: a second event would count twice.
+            if (ev.usage && !gotUsage) {
+              gotUsage = true;
+              const usage = readUsage(ev.usage);
+              // Some gateways repeat only the output here, and the input came at the start.
+              const counted = usage.input || !startUsage ? usage : { ...startUsage, output: usage.output };
+              budget.addUsage(counted.input, counted.output, counted.cached);
+              yield usageEvent(counted);
             }
-            stepHasThinking = true;
-            thinking += reasoningText;
-            yield { type: "thinking", text: reasoningText };
-          }
-          if (delta.content) {
-            if (!stepHasText && finalContent && !finalContent.endsWith("\n") && !delta.content.startsWith("\n")) {
-              const sep = "\n\n";
-              finalContent += sep;
-              yield { type: "text", text: sep };
+          } else if (ev.type === "content_block_start") {
+            const block = ev.content_block;
+            if (block.type === "tool_use") {
+              toolCallChunkCount++;
+              const input = block.input && Object.keys(block.input).length ? JSON.stringify(block.input) : "";
+              argBuffers.set(ev.index, { id: block.id, name: block.name, args: "", input });
+            } else if (block.type === "thinking") {
+              openThinking.set(ev.index, { type: "thinking", thinking: "", signature: block.signature ?? "" });
+              thinkingBlocks.push(openThinking.get(ev.index)!);
+            } else if (block.type === "redacted_thinking") {
+              thinkingBlocks.push({ type: "redacted_thinking", data: block.data });
             }
-            stepHasText = true;
-            content += delta.content;
-            yield { type: "text", text: delta.content };
-          }
-          if (delta.tool_calls) {
-            toolCallChunkCount += delta.tool_calls.length;
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              const buf = argBuffers.get(idx) ?? { args: "" };
-              if (tc.id) buf.id = tc.id;
-              if (tc.function?.name) buf.name = tc.function.name;
-              if (tc.function?.arguments) buf.args += tc.function.arguments;
-              argBuffers.set(idx, buf);
+          } else if (ev.type === "content_block_delta") {
+            const delta = ev.delta;
+            if (delta.type === "thinking_delta" && delta.thinking) {
+              if (!stepHasThinking && finalThinking && !finalThinking.endsWith("\n") && !delta.thinking.startsWith("\n")) {
+                const sep = "\n\n";
+                finalThinking += sep;
+                yield { type: "thinking", text: sep };
+              }
+              stepHasThinking = true;
+              thinking += delta.thinking;
+              const block = openThinking.get(ev.index);
+              if (block) block.thinking += delta.thinking;
+              yield { type: "thinking", text: delta.thinking };
+            } else if (delta.type === "signature_delta") {
+              const block = openThinking.get(ev.index);
+              if (block) block.signature += delta.signature ?? "";
+            } else if (delta.type === "text_delta" && delta.text) {
+              if (!stepHasText && finalContent && !finalContent.endsWith("\n") && !delta.text.startsWith("\n")) {
+                const sep = "\n\n";
+                finalContent += sep;
+                yield { type: "text", text: sep };
+              }
+              stepHasText = true;
+              content += delta.text;
+              yield { type: "text", text: delta.text };
+            } else if (delta.type === "input_json_delta") {
+              toolCallChunkCount++;
+              const buf = argBuffers.get(ev.index);
+              if (buf) buf.args += delta.partial_json ?? "";
             }
           }
         }
       } catch (err) {
         // A line that is not JSON is a response damaged on the way, like a dropped connection.
         const damaged = err instanceof SyntaxError;
-        if (signal?.aborted || drops >= STREAM_DROP_RETRIES || !(damaged || isConnectionDrop(err))) throw err;
+        const failed = isStreamFailure(err);
+        if (signal?.aborted || drops >= STREAM_DROP_RETRIES || !(damaged || failed || isConnectionDrop(err))) throw err;
         drops++;
-        void log("warn", `LLM step ${step}: ${damaged ? "resposta inválida do provedor" : "conexão caiu no meio da resposta"}; repetindo o passo (${drops}/${STREAM_DROP_RETRIES}): ${describeApiError(err)}`);
-        yield { type: "retry", message: `⚠️ ${damaged ? "o provedor enviou uma resposta inválida" : "a conexão caiu"}; repetindo (${drops}/${STREAM_DROP_RETRIES})...` };
+        void log("warn", `LLM step ${step}: ${damaged ? "resposta inválida do provedor" : failed ? "falha do provedor no meio da resposta" : "conexão caiu no meio da resposta"}; repetindo o passo (${drops}/${STREAM_DROP_RETRIES}): ${describeApiError(err)}`);
+        yield { type: "retry", message: `⚠️ ${damaged ? "o provedor enviou uma resposta inválida" : failed ? "o provedor falhou no meio da resposta" : "a conexão caiu"}; repetindo (${drops}/${STREAM_DROP_RETRIES})...` };
         await wait(STREAM_DROP_RETRY_DELAY_MS * drops, signal);
         throwIfAborted(signal);
         continue;
@@ -860,31 +841,25 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       // The SDK ends the iteration silently on abort: without this, a cancelled response would
       // count as finished and the tool calls received so far would still run.
       throwIfAborted(signal);
-      // A provider without usage in the stream still spends tokens: estimate them.
+      // A response cut before its usage still spends tokens: estimate what is missing.
       if (!gotUsage) {
         const written = content.length + thinking.length + [...argBuffers.values()].reduce((n, b) => n + b.args.length, 0);
-        const prompt = estimateTokens(JSON.stringify(working));
-        const completion = Math.ceil(written / 3.5);
-        budget.addUsage(prompt, completion);
-        yield {
-          type: "usage",
-          totalTokens: prompt + completion,
-          promptTokens: prompt,
-          completionTokens: completion,
-          cachedTokens: 0,
-        };
+        const input = startUsage?.input ? startUsage : { input: estimateTokens(JSON.stringify(working)), cached: 0, cacheWrite: 0 };
+        const usage = { ...input, output: Math.ceil(written / 3.5) };
+        budget.addUsage(usage.input, usage.output, usage.cached);
+        yield usageEvent(usage);
       }
 
       // Only thinking, cut at the output limit: there is no answer to continue, and "continue"
       // would think the same again.
-      if (finishReason === "length" && !content && argBuffers.size === 0 && thinking && !lowered && canLowerReasoning()) {
+      if (isCutOff(stopReason) && !content && argBuffers.size === 0 && thinking && !lowered && canLowerReasoning()) {
         lowered = true;
         void log("warn", `LLM step ${step}: limite de saída gasto só com raciocínio (${thinking.length} chars); repetindo com menos raciocínio`);
         yield { type: "retry", message: "🧠 o modelo gastou o limite de saída pensando; repetindo com menos pensamento..." };
         continue;
       }
       // Some models end the response with nothing now and then (GLM-5.2 with a short answer).
-      if (finishReason === "stop" && !content.trim() && argBuffers.size === 0 && empties < EMPTY_RESPONSE_RETRIES) {
+      if (stopReason === "end_turn" && !content.trim() && argBuffers.size === 0 && empties < EMPTY_RESPONSE_RETRIES) {
         empties++;
         void log("warn", `LLM step ${step}: resposta vazia; repetindo o passo (${empties}/${EMPTY_RESPONSE_RETRIES})`);
         yield { type: "retry", message: `🔁 o modelo respondeu vazio; repetindo (${empties}/${EMPTY_RESPONSE_RETRIES})...` };
@@ -893,10 +868,10 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
       break;
     }
 
-    void log("info", `LLM step ${step}: finish_reason=${finishReason}, argBuffers=${argBuffers.size}, toolCallChunks=${toolCallChunkCount}`);
+    void log("info", `LLM step ${step}: stop_reason=${stopReason}, argBuffers=${argBuffers.size}, toolCallChunks=${toolCallChunkCount}`);
 
     for (const [, buf] of argBuffers) {
-      if (buf.name) pendingCalls.push({ id: buf.id ?? `call_${Math.random().toString(36).slice(2)}`, name: buf.name, args: buf.args });
+      if (buf.name) pendingCalls.push({ id: buf.id ?? `call_${Math.random().toString(36).slice(2)}`, name: buf.name, args: buf.args || buf.input });
     }
     argBuffersDebug = JSON.stringify(Object.fromEntries(argBuffers));
 
@@ -913,7 +888,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         if (pendingSteer.length) {
           const injected: ChatMessage[] = [];
           if (content || thinking) {
-            const said: ChatMessage = { role: "assistant", content, ...(thinking ? { reasoning: thinking } : {}) };
+            const said: ChatMessage = { role: "assistant", content, ...(thinking ? reasoningFields(thinking, thinkingBlocks) : {}) };
             turn.push(said);
             history.push(said);
             injected.push(said);
@@ -929,11 +904,11 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
           continue;
         }
       }
-      if (finishReason === "tool_calls") {
-        // O modelo sinalizou tool_calls mas nenhum foi parseado — log para diagnóstico
-        void log("warn", `LLM step ${step}: finish_reason=tool_calls mas 0 calls parseados. argBuffers raw: ${argBuffersDebug}`);
+      if (stopReason === "tool_use") {
+        // O modelo sinalizou tool_use mas nenhum foi parseado — log para diagnóstico
+        void log("warn", `LLM step ${step}: stop_reason=tool_use mas 0 calls parseados. argBuffers raw: ${argBuffersDebug}`);
       }
-      if (finishReason === "length" && !content && thinking) {
+      if (isCutOff(stopReason) && !content && thinking) {
         // The thinking stays out of the history: it led to nothing.
         const notice = `[O modelo gastou todo o limite de ${outputLimit} tokens de saída pensando e não escreveu nada${lowered ? ", mesmo com menos pensamento" : ""}. Reduza o nível de pensamento ou divida o pedido em partes menores.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
@@ -944,27 +919,27 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         return;
       }
       if (content || thinking) {
-        const finalMsg: ChatMessage = { role: "assistant", content, ...(thinking ? { reasoning: thinking } : {}) };
+        const finalMsg: ChatMessage = { role: "assistant", content, ...(thinking ? reasoningFields(thinking, thinkingBlocks) : {}) };
         turn.push(finalMsg);
         history.push(finalMsg);
       }
       let incomplete: string | undefined;
-      if (finishReason === "length") {
+      if (isCutOff(stopReason)) {
         const notice = `[Resposta cortada: atingiu o limite de ${outputLimit} tokens de saída. Envie "continue" para prosseguir.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
         incomplete = notice.slice(1, -1);
-      } else if (finishReason === null) {
-        void log("warn", `LLM step ${step}: stream encerrado sem finish_reason`);
+      } else if (stopReason === null) {
+        void log("warn", `LLM step ${step}: stream encerrado sem stop_reason`);
         const notice = `[Resposta interrompida: o provedor ou a conexão encerrou o stream antes do fim, e ela pode estar incompleta. Envie "continue" para prosseguir.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
         incomplete = notice.slice(1, -1);
-      } else if (finishReason === "insufficient_system_resource" || finishReason === "aborted") {
+      } else if (stopReason === "insufficient_system_resource" || stopReason === "aborted") {
         // Finish reasons of the DeepSeek models: the generation was cut short by the
         // provider itself, and the text that came may be incomplete.
-        void log("warn", `LLM step ${step}: finish_reason=${finishReason}`);
-        const why = finishReason === "aborted" ? "a geração foi abortada pelo provedor" : "o provedor ficou sem recurso";
+        void log("warn", `LLM step ${step}: stop_reason=${stopReason}`);
+        const why = stopReason === "aborted" ? "a geração foi abortada pelo provedor" : "o provedor ficou sem recurso";
         const notice = `[Resposta interrompida: ${why}, e ela pode estar incompleta. Envie "continue" para prosseguir.]`;
         finalContent += (finalContent ? "\n\n" : "") + notice;
         yield { type: "text", text: notice };
@@ -985,7 +960,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
         function: { name: c.name, arguments: c.args && parseToolArgs(c.args) ? c.args : "{}" },
       })),
       // Stored so the next request sends back the same prefix.
-      ...(keepReasoning ? { reasoning: thinking } : {}),
+      ...(keepReasoning ? reasoningFields(thinking, thinkingBlocks) : {}),
     };
     const stepMessages: ChatMessage[] = [];
     const record = (message: ChatMessage) => {
@@ -1016,7 +991,7 @@ async function* streamOpenAI(opts: ChatOptions): AsyncGenerator<StreamEvent> {
     const executeOne = async (call: { id: string; name: string; args: string }): Promise<CallOutcome> => {
       const parsed = parseToolArgs(call.args);
       if (!parsed) {
-        return { parsed: null, result: invalidArgsMessage(call.name, finishReason, outputLimit), isError: true, media: [] };
+        return { parsed: null, result: invalidArgsMessage(call.name, stopReason, outputLimit), isError: true, media: [] };
       }
       try {
         const r = await executeTool(call.name, parsed);

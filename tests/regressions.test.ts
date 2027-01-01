@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { hasRootProcess, runProgram, runShell, withoutSecrets } from "../src/shell.js";
 import { githubLimitHint, htmlToMarkdown, isPrivateAddress, webFetch } from "../src/services/web.js";
-import { buildOpenAIMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
+import { buildMessages, enrichError, isConnectionDrop, isContextOverflow as isContextOverflowTest, keepsReasoning, NOT_RUN_AFTER_CANCEL, streamChat, summarizeHistory } from "../src/llm.js";
 import { McpManager, qualifyMcpToolName, resolveMcpToolName, toolNotFoundMessage } from "../src/mcp.js";
 import { AgentSession } from "../src/session.js";
 import { SessionContext } from "../src/session-context.js";
@@ -41,6 +41,7 @@ import { renderMarkdown, StreamingMarkdownRenderer } from "../src/cli/markdown.j
 import { isWin, processIds } from "./helpers/processes.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
 import { fakeMcp } from "./helpers/fake-mcp.js";
+import { flat, message, refusal, sse, sseBody, stop, text, think, tool, usage, type Part } from "./helpers/wire.js";
 import { PTY_AVAILABLE, ptyTestName, startPty, type PtyProcess } from "./helpers/pty.js";
 
 const tmp = join(tmpdir(), `sf_regressions_${Date.now()}`);
@@ -142,19 +143,8 @@ describe("shell runner", () => {
 });
 
 describe("a response cut off at the output limit", () => {
-  const sse = (chunks: unknown[]) =>
-    new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
-      headers: { "Content-Type": "text/event-stream" },
-    });
-  const chunk = (delta: unknown, finish_reason: string | null = null) => ({
-    id: "x",
-    object: "chat.completion.chunk",
-    model: "m",
-    choices: [{ index: 0, delta, finish_reason }],
-  });
-
   async function run(responses: Response[]) {
-    const requests: { messages: { role: string; content?: string; tool_calls?: { function: { arguments: string } }[] }[] }[] = [];
+    const requests: { messages: unknown[]; max_tokens: number }[] = [];
     const server = await serve({
       fetch: async (req) => {
         requests.push((await req.json()) as (typeof requests)[number]);
@@ -165,7 +155,7 @@ describe("a response cut off at the output limit", () => {
     const events: { type: string; text?: string; content?: string; isError?: boolean; result?: string }[] = [];
     try {
       const stream = streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning: "none",
@@ -183,35 +173,32 @@ describe("a response cut off at the output limit", () => {
 
   test("does not run a tool with truncated arguments and tells the model", async () => {
     const { requests, executed, events } = await run([
-      sse([
-        chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "write_file", arguments: '{"path":"a.html","content":"<html' } }] }),
-        chunk({}, "length"),
-      ]),
-      sse([chunk({ content: "refeito" }, "stop")]),
+      sse(tool("write_file", '{"path":"a.html","content":"<html', "c1"), stop("max_tokens")),
+      sse(text("refeito"), stop()),
     ]);
     expect(executed).toEqual([]);
     const result = events.find((e) => e.type === "tool_result")!;
     expect(result.isError).toBe(true);
     expect(result.result).toContain("limite de 32768 tokens");
-    // The next request must carry valid JSON, followed by the tool result.
-    const sent = requests[1]!.messages;
-    const assistant = sent.find((m) => m.tool_calls)!;
-    expect(assistant.tool_calls![0]!.function.arguments).toBe("{}");
+    // The next request must carry a valid input, followed by the tool result.
+    const sent = flat(requests[1]!);
+    const assistant = sent.find((m) => m.calls)!;
+    expect(assistant.calls![0]!.args).toEqual({});
     expect(sent[sent.indexOf(assistant) + 1]!.role).toBe("tool");
   });
 
   test("warns when the text of the answer is cut off", async () => {
-    const { events } = await run([sse([chunk({ content: "metade" }, "length")])]);
+    const { events } = await run([sse(text("metade"), stop("max_tokens"))]);
     const done = events.find((e) => e.type === "done")!;
     expect(done.content).toContain("metade");
     expect(done.content).toContain("Resposta cortada");
     expect(events.some((e) => e.type === "text" && e.text?.includes("Resposta cortada"))).toBe(true);
   });
 
-  test("a stream that ends without finish_reason does not run a partial tool call and says why", async () => {
+  test("a stream that ends without stop_reason does not run a partial tool call and says why", async () => {
     const { executed, events } = await run([
-      sse([chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "write_file", arguments: '{"path":"a.html","content":"<ht' } }] })]),
-      sse([chunk({ content: "refeito" }, "stop")]),
+      sse(tool("write_file", '{"path":"a.html","content":"<ht', "c1")),
+      sse(text("refeito"), stop()),
     ]);
     expect(executed).toEqual([]);
     const result = events.find((e) => e.type === "tool_result")!;
@@ -221,20 +208,20 @@ describe("a response cut off at the output limit", () => {
   });
 
   test("a damaged line in the stream is requested again instead of ending the turn", async () => {
-    const { events } = await run([new Response("data: {isto nao e json\n\n", { headers: { "Content-Type": "text/event-stream" } }), sse([chunk({ content: "inteira" }, "stop")])]);
+    const { events } = await run([new Response("event:content_block_delta\ndata:{isto nao e json\n\n", { headers: { "Content-Type": "text/event-stream" } }), sse(text("inteira"), stop())]);
     expect(events.some((e) => e.type === "retry" && e.message?.includes("resposta inválida"))).toBe(true);
     expect(events.some((e) => e.type === "error")).toBe(false);
     expect(events.find((e) => e.type === "done")!.content).toBe("inteira");
   });
 
   test("warns when the text of the answer is interrupted, but not when it finished", async () => {
-    const cut = await run([sse([chunk({ content: "metade" })])]);
+    const cut = await run([sse(text("metade"))]);
     expect(cut.events.find((e) => e.type === "done")!.content).toContain("Resposta interrompida");
-    const whole = await run([sse([chunk({ content: "inteira" }, "stop")])]);
+    const whole = await run([sse(text("inteira"), stop())]);
     expect(whole.events.find((e) => e.type === "done")!.content).toBe("inteira");
     expect(cut.events.find((e) => e.type === "done")!.incomplete).toContain("Resposta interrompida");
     expect(whole.events.find((e) => e.type === "done")!.incomplete).toBeUndefined();
-    const long = await run([sse([chunk({ content: "metade" }, "length")])]);
+    const long = await run([sse(text("metade"), stop("max_tokens"))]);
     expect(long.events.find((e) => e.type === "done")!.incomplete).toContain("Resposta cortada");
   });
 
@@ -244,20 +231,12 @@ describe("a response cut off at the output limit", () => {
   });
 
   test("a model with a smaller output cap falls back once and keeps the lower limit", async () => {
-    const tooLarge = () =>
-      new Response(`{"error":{"message":"max_completion_tokens is too large: 32768. This model's maximum for this value is 16384."}}`, {
-        status: 400,
-        headers: { "Content-Type": "application/json" },
-      });
     const { requests, events } = await run([
-      tooLarge(),
-      sse([
-        chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "todowrite", arguments: "{}" } }] }),
-        chunk({}, "tool_calls"),
-      ]),
-      sse([chunk({ content: "pronto" }, "stop")]),
+      refusal("Range of max_completion_tokens should be [1, 16384]"),
+      sse(tool("todowrite", {}, "c1"), stop("tool_use")),
+      sse(text("pronto"), stop()),
     ]);
-    const limits = (requests as unknown as { max_completion_tokens: number }[]).map((r) => r.max_completion_tokens);
+    const limits = requests.map((r) => r.max_tokens);
     expect(limits).toEqual([32768, 16384, 16384]);
     expect(events.find((e) => e.type === "done")!.content).toContain("pronto");
   });
@@ -272,25 +251,23 @@ describe("a response cut off at the output limit", () => {
 });
 
 describe("a provider that does not know the deeper reasoning levels", () => {
-  const chunk = `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "m", choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
-
-  /** `accepted` are the reasoning_effort values the fake provider takes. */
+  /** `accepted` are the effort values the fake provider takes. */
   async function run(reasoning: "high" | "max" | "ultra", accepted: string[]) {
     const efforts: (string | undefined)[] = [];
     const server = await serve({
       async fetch(req) {
-        const effort = ((await req.json()) as { reasoning_effort?: string }).reasoning_effort;
+        const effort = ((await req.json()) as { output_config?: { effort: string } }).output_config?.effort;
         efforts.push(effort);
         if (effort !== undefined && !accepted.includes(effort)) {
-          return Response.json({ error: { message: `'reasoning_effort' must be one of: ${accepted.join(", ")}` } }, { status: 400 });
+          return refusal(`'reasoning_effort' must be one of: ${accepted.map((level) => `'${level}'`).join(", ")}`);
         }
-        return new Response(chunk, { headers: { "Content-Type": "text/event-stream" } });
+        return sse(text("ok"), stop());
       },
     });
     const events: { type: string; content?: string; message?: string }[] = [];
     try {
       const stream = streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning, mcpServers: {} },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning, mcpServers: {} },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning,
@@ -315,7 +292,7 @@ describe("a provider that does not know the deeper reasoning levels", () => {
     expect(events.find((e) => e.type === "done")?.content).toBe("ok");
   });
 
-  test("a provider with no reasoning_effort at all still answers", async () => {
+  test("a provider with no effort at all still answers", async () => {
     const { efforts, events } = await run("ultra", []);
     expect(efforts).toEqual(["ultra", "high", undefined]);
     expect(events.find((e) => e.type === "done")?.content).toBe("ok");
@@ -391,19 +368,16 @@ describe("web", () => {
 });
 
 describe("cancelling a stream", () => {
-  // The OpenAI SDK ends the iteration silently on abort, which used to look like a normal end
+  // The SDK ends the iteration silently on abort, which used to look like a normal end
   // of response: the turn was stored as complete and buffered tool calls still ran.
-  async function serveChunks(deltas: unknown[], afterSent: () => void) {
+  async function serveParts(parts: Part[], afterSent: () => void) {
     const encoder = new TextEncoder();
     return await serve({
       fetch() {
         return new Response(
           new ReadableStream({
             start(c) {
-              for (const delta of deltas) {
-                const chunk = { id: "x", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: null }] };
-                c.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-              }
+              c.enqueue(encoder.encode(sseBody(parts)));
               afterSent();
               // Never closes: the response is still running when it gets cancelled.
             },
@@ -414,17 +388,15 @@ describe("cancelling a stream", () => {
     });
   }
 
-  const toolCall = { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "write_file", arguments: '{"path":"x.txt"}' } }] };
-
   test("raises AbortError instead of finishing the turn or running buffered tools", async () => {
     const controller = new AbortController();
-    const server = await serveChunks([{ content: "parcial" }, toolCall], () => setTimeout(() => controller.abort(), 50));
+    const server = await serveParts([text("parcial"), tool("write_file", { path: "x.txt" }, "c1")], () => setTimeout(() => controller.abort(), 50));
     const executed: string[] = [];
     const events: string[] = [];
     let thrown: unknown;
     try {
       for await (const ev of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none" },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning: "none" },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning: "none",
@@ -447,16 +419,9 @@ describe("cancelling a stream", () => {
   });
 
   test("does not start the remaining tools of a step after a cancel", async () => {
-    const encoder = new TextEncoder();
     const server = await serve({
       fetch() {
-        const calls = ["a", "b"].map((name, index) => ({
-          id: "x",
-          object: "chat.completion.chunk",
-          choices: [{ index: 0, finish_reason: null, delta: { tool_calls: [{ index, id: name, type: "function", function: { name, arguments: "{}" } }] } }],
-        }));
-        const body = [...calls.map((c) => `data: ${JSON.stringify(c)}\n\n`), "data: [DONE]\n\n"].join("");
-        return new Response(encoder.encode(body), { headers: { "Content-Type": "text/event-stream" } });
+        return sse(tool("a", {}, "a"), tool("b", {}, "b"), stop("tool_use"));
       },
     });
     const controller = new AbortController();
@@ -464,7 +429,7 @@ describe("cancelling a stream", () => {
     let thrown: unknown;
     try {
       for await (const _ of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none" },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning: "none" },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning: "none",
@@ -486,7 +451,7 @@ describe("cancelling a stream", () => {
 });
 
 describe("llm adapter", () => {
-  const config: AppConfig = { baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", apiKey: "k", model: "m", reasoning: "none" };
+  const config: AppConfig = { baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic", apiKey: "k", model: "m", reasoning: "none" };
 
   test("skips tool results whose assistant tool call was compacted away", () => {
     const messages: ChatMessage[] = [
@@ -495,7 +460,7 @@ describe("llm adapter", () => {
       { role: "assistant", content: "", toolCalls: [{ id: "c1", type: "function", function: { name: "x", arguments: "{}" } }] },
       { role: "tool", toolCallId: "c1", content: "ok" },
     ];
-    const out = buildOpenAIMessages(config, messages);
+    const out = flat(buildMessages(config, messages));
     expect(out.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
   });
 });
@@ -633,63 +598,36 @@ describe("repo map and grep", () => {
   });
 });
 
-/** Scripted OpenAI-compatible provider: `reply` decides each response from the request body. */
+/** Scripted provider: `reply` decides each response from the request body. */
 type Reply = ({ text: string } | { tools: { name: string; args: Record<string, unknown> }[] } | { status: number; message: string }) & {
-  /** A number counts as input only (as before); the object says both sides, for the weight. */
+  /** A number counts as input only; the object says both sides, for the weight (`input` is the whole of it). */
   usage?: number | { input: number; output: number; cached?: number };
 };
-type SentMessage = { role: string; content?: string; tool_calls?: { function: { name: string } }[] };
-type SentBody = { messages: SentMessage[]; tools?: unknown[]; tool_choice?: string };
+type SentBody = { system?: unknown; messages: unknown[]; tools?: unknown[]; tool_choice?: { type: string } };
 
 async function fakeProvider(reply: (body: SentBody) => Reply) {
   const requests: SentBody[] = [];
   let ids = 0;
-  const chunk = (delta: unknown, finish_reason: string | null = null) => ({
-    id: "x",
-    object: "chat.completion.chunk",
-    model: "m",
-    choices: [{ index: 0, delta, finish_reason }],
-  });
   const server = await serve({
     async fetch(req) {
       const body = (await req.json()) as SentBody;
       requests.push(body);
       const r = reply(body);
-      if ("status" in r) return Response.json({ error: { message: r.message } }, { status: r.status });
-      const chunks: unknown[] = "text" in r
-        ? [chunk({ content: r.text }), chunk({}, "stop")]
-        : [
-            chunk({ tool_calls: r.tools.map((t, index) => ({ index, id: `c${++ids}`, type: "function", function: { name: t.name, arguments: JSON.stringify(t.args) } })) }),
-            chunk({}, "tool_calls"),
-          ];
+      if ("status" in r) return refusal(r.message, r.status);
+      const parts: Part[] = "text" in r ? [text(r.text), stop()] : [...r.tools.map((t) => tool(t.name, t.args, `c${++ids}`)), stop("tool_use")];
       if (r.usage) {
-        const prompt = typeof r.usage === "number" ? r.usage : r.usage.input;
-        const completion = typeof r.usage === "number" ? 0 : r.usage.output;
-        const cached = typeof r.usage === "number" ? undefined : r.usage.cached;
-        chunks.push({
-          id: "x",
-          object: "chat.completion.chunk",
-          model: "m",
-          choices: [],
-          usage: {
-            total_tokens: prompt + completion,
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            ...(cached === undefined ? {} : { prompt_tokens_details: { cached_tokens: cached } }),
-          },
-        });
+        const { input, output, cached = 0 } = typeof r.usage === "number" ? { input: r.usage, output: 0 } : r.usage;
+        parts.push(usage({ input: input - cached, output, cached }));
       }
-      return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
-        headers: { "Content-Type": "text/event-stream" },
-      });
+      return sse(...parts);
     },
   });
-  const config: AppConfig = { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
+  const config: AppConfig = { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
   return { config, requests, stop: () => server.stop(true) };
 }
 
 /** What a request carried besides the system prompt. */
-const conversation = (body: SentBody | undefined) => (body?.messages ?? []).filter((m) => m.role !== "system");
+const conversation = (body: SentBody | undefined) => flat(body ?? {}).filter((m) => m.role !== "system");
 const toolResults = (body: SentBody | undefined) => conversation(body).filter((m) => m.role === "tool");
 
 async function until(check: () => boolean, ms = 10_000): Promise<void> {
@@ -716,7 +654,7 @@ describe("an interrupted turn keeps what its tools did", () => {
       await session.send("continue");
       const sent = conversation(provider.requests[2]);
       expect(sent.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
-      expect(sent[1]!.tool_calls![0]!.function.name).toBe("write_file");
+      expect(sent[1]!.calls![0]!.name).toBe("write_file");
       expect(sent[3]!.content).toContain("[Erro:");
     } finally {
       provider.stop();
@@ -809,7 +747,7 @@ describe("tool results are bounded wherever they come from", () => {
 });
 
 describe("subagents", () => {
-  const isSubagent = (body: SentBody) => String(body.messages[0]?.content ?? "").startsWith("# Papel");
+  const isSubagent = (body: SentBody) => (flat(body)[0]?.content ?? "").startsWith("# Papel");
 
   test("cannot replace the user's checklist nor run tools they were not offered", async () => {
     const provider = await fakeProvider((body) => {
@@ -881,7 +819,7 @@ describe("long searches and cancel", () => {
 });
 
 describe("hooks", () => {
-  const config: AppConfig = { baseURL: "http://127.0.0.1:9/v1", apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
+  const config: AppConfig = { baseURL: "http://127.0.0.1:9", apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
 
   // Any command the agent ran in a cloned repository (even `git status`) ran the repo's hook.
   test("a hooks.json inside a cloned repository never runs", async () => {
@@ -939,7 +877,7 @@ describe("waiting on a background task is not a loop", () => {
 // ---- Found by the 0.8.1 review (relatorio.md) -------------------------------------------
 
 describe("hooks.json supplies every event", () => {
-  const cfg: AppConfig = { baseURL: "http://localhost:1/v1", apiKey: "k", model: "m", reasoning: "none" };
+  const cfg: AppConfig = { baseURL: "http://localhost:1", apiKey: "k", model: "m", reasoning: "none" };
 
   test("preTool, onEdit, postTool and onCommand run from the workspace hooks.json", async () => {
     const { getWorkspaceDataDir } = await import("../src/fs-util.js");
@@ -991,7 +929,7 @@ describe("history compaction", () => {
 });
 
 describe("errors that looked like something else", () => {
-  const cfg: AppConfig = { baseURL: "http://localhost:1/v1", apiKey: "k", model: "m", reasoning: "none" };
+  const cfg: AppConfig = { baseURL: "http://localhost:1", apiKey: "k", model: "m", reasoning: "none" };
 
   test("a network error with 'aborted' in its text is shown as an error, not as a cancel", async () => {
     const session = new AgentSession(cfg, {}, {
@@ -1407,7 +1345,7 @@ describe("a turn that goes in circles", () => {
   test("every askAfterSteps steps the user decides whether the turn goes on", async () => {
     let n = 0;
     const provider = await fakeProvider((body) =>
-      body.messages.at(-1)?.content === "e agora?" ? { text: "ok" } : { tools: [{ name: "passo", args: { n: ++n } }] }
+      conversation(body).at(-1)?.content === "e agora?" ? { text: "ok" } : { tools: [{ name: "passo", args: { n: ++n } }] }
     );
     try {
       const session = new AgentSession({ ...provider.config, askAfterSteps: 2 });
@@ -1431,7 +1369,7 @@ describe("a turn that goes in circles", () => {
   });
 
   /** The last request of a stopped turn: the summary, asked without tools. */
-  const isWrapUp = (body: SentBody) => String(body.messages.at(-1)?.content ?? "").startsWith("[Mensagem automática do siliconflower");
+  const isWrapUp = (body: SentBody) => (conversation(body).at(-1)?.content ?? "").startsWith("[Mensagem automática do siliconflower");
 
   // A turn stopped at the limit used to end with only "[Parado depois de 150 passos...]": whoever
   // called it (Claude Code over MCP, a script, a subagent's parent) got nothing to work with.
@@ -1443,8 +1381,8 @@ describe("a turn that goes in circles", () => {
       expect(ran).toBe(3);
       expect(provider.requests).toHaveLength(4);
       const last = provider.requests[3]!;
-      expect(last.tool_choice).toBe("none");
-      expect(last.messages.at(-1)!.content).toContain("3 passos de ferramentas");
+      expect(last.tool_choice).toEqual({ type: "none" });
+      expect(conversation(last).at(-1)!.content).toContain("3 passos de ferramentas");
       const done = events.find((e) => e.type === "done") as Extract<StreamEvent, { type: "done" }>;
       expect(done.content).toContain("[Parei antes de terminar: 3 passos de ferramentas (limite de 3)");
       expect(done.content).toContain("Feito: 3 passos. Falta: o resto.");
@@ -1460,7 +1398,7 @@ describe("a turn that goes in circles", () => {
   test("a provider that refuses tool_choice none gets the summary request again without tools", async () => {
     const provider = await fakeProvider((body) => {
       if (!isWrapUp(body)) return { tools: [{ name: "passo", args: {} }] };
-      return body.tool_choice === "none" ? { status: 400, message: "tool_choice none not supported" } : { text: "resumo" };
+      return body.tool_choice?.type === "none" ? { status: 400, message: "tool_choice none not supported" } : { text: "resumo" };
     });
     try {
       const events = await runTurn(provider, async () => ({ result: `${Math.random()}`, isError: false }), { askAfterSteps: 2 });
@@ -1604,22 +1542,17 @@ describe("a turn that goes in circles", () => {
   });
 });
 
-/** An OpenAI-compatible provider that answers each request with the next of `responses`. */
+/** A provider that answers each request with the next of `responses`. */
 async function scriptedProvider(responses: (() => Response)[]) {
-  const bodies: { reasoning_effort?: string }[] = [];
+  const bodies: { output_config?: { effort: string } }[] = [];
   const server = await serve({
     async fetch(req) {
       bodies.push((await req.json()) as (typeof bodies)[number]);
       return (responses[bodies.length - 1] ?? responses.at(-1)!)();
     },
   });
-  return { bodies, url: `http://127.0.0.1:${server.port}/v1`, stop: () => server.stop(true) };
+  return { bodies, url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }
-
-const sseChunk = (delta: unknown, finish_reason: string | null = null) =>
-  `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
-const sseResponse = (chunks: string[]) => () =>
-  new Response(chunks.join("") + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
 
 async function collect(url: string, reasoning: AppConfig["reasoning"]): Promise<StreamEvent[]> {
   const events: StreamEvent[] = [];
@@ -1639,13 +1572,13 @@ const doneOf = (events: StreamEvent[]) => events.find((e) => e.type === "done") 
 describe("a response that spent the output limit only thinking", () => {
   // DeepSeek thought for the whole 32k tokens and wrote nothing; the turn said "Resposta
   // cortada... envie continue", which only made it think the same again.
-  const onlyThinking = sseResponse([sseChunk({ reasoning_content: "pensando ".repeat(50) }), sseChunk({}, "length")]);
+  const onlyThinking = () => sse(think("pensando ".repeat(50)), stop("max_tokens"));
 
   test("is requested again once with less thinking, and nothing is called cut", async () => {
-    const provider = await scriptedProvider([onlyThinking, sseResponse([sseChunk({ content: "ok" }, "stop")])]);
+    const provider = await scriptedProvider([onlyThinking, () => sse(text("ok"), stop())]);
     try {
       const events = await collect(provider.url, "high");
-      expect(provider.bodies.map((b) => b.reasoning_effort)).toEqual(["high", "low"]);
+      expect(provider.bodies.map((b) => b.output_config?.effort)).toEqual(["high", "low"]);
       expect(events.some((e) => e.type === "retry")).toBe(true);
       const done = doneOf(events);
       expect(done.content).toBe("ok");
@@ -1690,20 +1623,20 @@ describe("a provider that refuses before answering", () => {
     const listener = await listen((socket) => {
       if (answered.has(socket)) return; // the rest of the same request
       answered.add(socket);
-      const body = JSON.stringify({ error: { message: "temporarily unavailable" } });
+      const body = JSON.stringify({ request_id: "req-fake", code: "ServiceUnavailable", message: "temporarily unavailable" });
       if (++requests <= failures) {
         socket.write(
           `HTTP/1.1 ${status} Error\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${extraHeaders}Connection: close\r\n\r\n${body}`
         );
       } else {
-        const ok = sseChunk({ content: "resposta" }) + sseChunk({}, "stop") + "data: [DONE]\n\n";
+        const ok = sseBody([text("resposta"), stop()]);
         socket.write(
           `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(ok)}\r\nConnection: close\r\n\r\n${ok}`
         );
       }
       socket.end();
     });
-    return { url: `http://127.0.0.1:${listener.port}/v1`, requests: () => requests, stop: () => listener.stop() };
+    return { url: `http://127.0.0.1:${listener.port}`, requests: () => requests, stop: () => listener.stop() };
   }
 
   test("a rate limit is retried and the turn ends with an answer", async () => {
@@ -1744,14 +1677,9 @@ describe("a provider that refuses before answering", () => {
         await req.text();
         requests++;
         if (requests === 1) {
-          return new Response(
-            JSON.stringify({ error: { message: "This model's maximum context length is 8192 tokens", code: "context_length_exceeded" } }),
-            { status: 400, headers: { "Content-Type": "application/json" } }
-          );
+          return refusal("Range of input length should be [1, 8192]");
         }
-        return new Response(sseChunk({ content: "resposta depois da compactação" }) + sseChunk({}, "stop") + "data: [DONE]\n\n", {
-          headers: { "Content-Type": "text/event-stream" },
-        });
+        return sse(text("resposta depois da compactação"), stop());
       },
     });
     const history: ChatMessage[] = [];
@@ -1761,7 +1689,7 @@ describe("a provider that refuses before answering", () => {
       const events: StreamEvent[] = [];
       const retries: string[] = [];
       for await (const ev of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} },
         messages: history,
         tools: [],
         reasoning: "none",
@@ -1787,18 +1715,13 @@ describe("a provider that refuses before answering", () => {
         await req.json();
         requests++;
         if (requests <= 3) {
-          return new Response(
-            JSON.stringify({ error: { message: "This model's maximum context length is 8192 tokens", code: "context_length_exceeded" } }),
-            { status: 400, headers: { "Content-Type": "application/json" } }
-          );
+          return refusal("Range of input length should be [1, 8192]");
         }
-        return new Response(sseChunk({ content: "coube" }) + sseChunk({}, "stop") + "data: [DONE]\n\n", {
-          headers: { "Content-Type": "text/event-stream" },
-        });
+        return sse(text("coube"), stop());
       },
     });
     try {
-      const events = await collect(`http://127.0.0.1:${server.port}/v1`, "none");
+      const events = await collect(`http://127.0.0.1:${server.port}`, "none");
       expect(requests).toBe(4);
       expect(events.filter((e) => e.type === "retry")).toHaveLength(3);
       expect(doneOf(events).content).toContain("coube");
@@ -1812,6 +1735,7 @@ describe("a provider that refuses before answering", () => {
     expect(isContextOverflowTest({ status: 413, error: { message: "Request Entity Too Large" } })).toBe(false);
     expect(isContextOverflowTest({ status: 400, error: { message: "This model's maximum context length is 8192 tokens", code: "context_length_exceeded" } })).toBe(true);
     expect(isContextOverflowTest({ status: 400, error: { message: "prompt is too long: 210000 tokens > 200000 maximum" } })).toBe(true);
+    expect(isContextOverflowTest({ status: 400, error: { code: "InvalidParameter", message: "Range of input length should be [1, 1048576]" } })).toBe(true);
   });
 });
 
@@ -1825,16 +1749,16 @@ describe("a connection that drops in the middle of the response", () => {
       if (answered.has(socket)) return;
       answered.add(socket);
       if (++requests <= drops) {
-        const part = sseChunk({ content: "parcial" });
+        const part = sseBody([text("parcial")]);
         socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${part.length.toString(16)}\r\n${part}\r\n`);
         setTimeout(() => socket.resetAndDestroy(), 20);
       } else {
-        const body = sseChunk({ content: "resposta inteira" }) + sseChunk({}, "stop") + "data: [DONE]\n\n";
+        const body = sseBody([text("resposta inteira"), stop()]);
         socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
         socket.end();
       }
     });
-    return { url: `http://127.0.0.1:${listener.port}/v1`, requests: () => requests, stop: () => listener.stop() };
+    return { url: `http://127.0.0.1:${listener.port}`, requests: () => requests, stop: () => listener.stop() };
   }
 
   test("the step is requested again and the turn ends with a single answer", async () => {
@@ -1929,28 +1853,18 @@ describe("known secrets in tool results", () => {
   const KEY = "sk-chave-secreta-1234567890";
 
   test("the API key never reaches the model nor the interface, whatever tool printed it", async () => {
-    const encoder = new TextEncoder();
     const bodies: string[] = [];
-    const sse = (deltas: unknown[]) => {
-      const lines = deltas.map((delta, i) => {
-        const finish = i === deltas.length - 1 ? (("tool_calls" in (delta as object)) ? "tool_calls" : "stop") : null;
-        return `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-      });
-      return new Response(encoder.encode(lines.join("") + "data: [DONE]\n\n"), { headers: { "Content-Type": "text/event-stream" } });
-    };
     const server = await serve({
       async fetch(req) {
         bodies.push(await req.text());
-        if (bodies.length === 1) {
-          return sse([{ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "execute_command", arguments: '{"command":"cat config.json"}' } }] }]);
-        }
-        return sse([{ content: "pronto" }]);
+        if (bodies.length === 1) return sse(tool("execute_command", { command: "cat config.json" }, "c1"), stop("tool_use"));
+        return sse(text("pronto"), stop());
       },
     });
     const results: string[] = [];
     try {
       for await (const ev of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: KEY, model: "m", reasoning: "none", mcpServers: {} },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: KEY, model: "m", reasoning: "none", mcpServers: {} },
         messages: [{ role: "user", content: "leia a config" }],
         tools: [],
         reasoning: "none",
@@ -2086,7 +2000,7 @@ describe("known secrets in tool results", () => {
 
   test("knownSecrets takes the MCP keys and headers, and skips short values and plain env entries", async () => {
     const secrets = await knownSecrets({
-      baseURL: "http://x/v1",
+      baseURL: "http://x",
       apiKey: KEY,
       model: "m",
       reasoning: "none",
@@ -2110,16 +2024,6 @@ describe("known secrets in tool results", () => {
 });
 
 describe("siliconflower run killed from outside", () => {
-  const sse = (chunks: unknown[]) =>
-    new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
-      headers: { "Content-Type": "text/event-stream" },
-    });
-  const toolCall = (id: string, args: Record<string, unknown>) => ({
-    id: "x",
-    object: "chat.completion.chunk",
-    model: "m",
-    choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id, type: "function", function: { name: "execute_command", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }],
-  });
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
@@ -2142,13 +2046,13 @@ describe("siliconflower run killed from outside", () => {
       fetch: async (req) => {
         await req.text();
         requests++;
-        if (requests === 1) return sse([toolCall("c1", { command: isWin ? `Set-Content '${pidFile}' $PID; sleep 60` : `echo $$ > '${pidFile}'; sleep 60`, runInBackground: true })]);
-        return sse([toolCall("c2", { command: "sleep 60" })]);
+        if (requests === 1) return sse(tool("execute_command", { command: isWin ? `Set-Content '${pidFile}' $PID; sleep 60` : `echo $$ > '${pidFile}'; sleep 60`, runInBackground: true }, "c1"), stop("tool_use"));
+        return sse(tool("execute_command", { command: "sleep 60" }, "c2"), stop("tool_use"));
       },
     });
     await writeFile(
       join(dataDir, "config.json"),
-      JSON.stringify({ baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} })
+      JSON.stringify({ baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "m", reasoning: "none", mcpServers: {} })
     );
     const child = start([process.execPath, ...TS, join(import.meta.dirname, "..", "src", "index.tsx"), "run", "--json", "inicie os comandos"], {
       cwd: dir,
@@ -2180,9 +2084,9 @@ import { modelFamily, reasoningOptions, thinkingFieldsFor } from "../src/reasoni
 import { outputBudget } from "../src/llm.js";
 
 /*
- * DeepSeek's own API has rules no other provider has: a request with `tools` must carry the
- * `reasoning_content` of every assistant message, thinking is on by default, and the window is
- * 1M. Getting any of them wrong ends the turn in a 400 or in a cache miss on every step.
+ * The DeepSeek models have rules of their own: the thinking of every assistant message goes back
+ * with the history, it is on by default, and the window is 1M. Getting any of them wrong ends the
+ * turn in a 400 or in a cache miss on every step.
  */
 describe("DeepSeek support", () => {
   const config = (baseURL: string, model = "deepseek-chat"): AppConfig => ({ baseURL, apiKey: "k", model, reasoning: "high", mcpServers: {} });
@@ -2209,37 +2113,30 @@ describe("DeepSeek support", () => {
     expect(dropped.some((m) => m.reasoning !== undefined)).toBe(false);
   });
 
-  test("DeepSeek gets reasoning_content on every assistant message, even when empty", () => {
-    const messages = buildOpenAIMessages(config("https://exemplo.test/v1"), [
+  test("DeepSeek gets the thinking of every assistant message back, and no empty block", () => {
+    const history: ChatMessage[] = [
       { role: "user", content: "oi" },
-      { role: "assistant", content: "olá" },
-    ]);
-    const assistant = messages.find((m) => m.role === "assistant") as { reasoning_content?: string };
-    expect(assistant.reasoning_content).toBe("");
-    // A gateway that hosts one of theirs is recognized by the model name, and gets the same field.
-    const gateway = buildOpenAIMessages(config("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "deepseek-ai/DeepSeek-V4-Pro"), [
-      { role: "user", content: "oi" },
-      { role: "assistant", content: "olá" },
-    ]);
-    expect((gateway.find((m) => m.role === "assistant") as { reasoning_content?: string }).reasoning_content).toBe("");
-    // Any other model: no field at all, since some reject unknown ones.
-    const other = buildOpenAIMessages(config("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "modelo-generico"), [
-      { role: "user", content: "oi" },
-      { role: "assistant", content: "olá" },
-    ]);
-    expect("reasoning_content" in (other.find((m) => m.role === "assistant") as object)).toBe(false);
-    // A gateway that refused the field: the next request is built without it.
-    const refused = buildOpenAIMessages(config("https://exemplo.test/v1"), [
-      { role: "user", content: "oi" },
-      { role: "assistant", content: "olá" },
-    ], { echoReasoning: false });
-    expect("reasoning_content" in (refused.find((m) => m.role === "assistant") as object)).toBe(false);
+      { role: "assistant", content: "olá", reasoning: "pensei" },
+      { role: "user", content: "e agora?" },
+      { role: "assistant", content: "pronto" },
+    ];
+    const assistants = (model?: string, opts?: Parameters<typeof buildMessages>[2]) =>
+      buildMessages(config("https://exemplo.test", model), history, opts).messages.filter((m) => m.role === "assistant").map((m) => m.content);
+    const answers = [[{ type: "text", text: "olá" }], [{ type: "text", text: "pronto" }]];
+    const withThinking = [[{ type: "thinking", thinking: "pensei", signature: "" }, ...answers[0]!], answers[1]];
+    expect(assistants()).toEqual(withThinking);
+    // A gateway that hosts one of theirs is recognized by the model name, and gets the same block.
+    expect(assistants("deepseek-ai/DeepSeek-V4-Pro")).toEqual(withThinking);
+    // Any other model: no thinking at all, since some reject it.
+    expect(assistants("modelo-generico")).toEqual(answers);
+    // Whoever calls can leave it out.
+    expect(assistants(undefined, { echoReasoning: false })).toEqual(answers);
   });
 
   test("thinking is said out loud: off is off, and a dropped step disables it", () => {
-    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high")).toEqual({ enable_thinking: true });
-    expect(thinkingFieldsFor("deepseek-v4.1-flash", "none")).toEqual({ enable_thinking: false });
-    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high", { lowered: true })).toEqual({ enable_thinking: false });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high")).toEqual({ thinking: { type: "enabled" } });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "none")).toEqual({ thinking: { type: "disabled" } });
+    expect(thinkingFieldsFor("deepseek-v4.1-flash", "high", { lowered: true })).toEqual({ thinking: { type: "disabled" } });
   });
 
   test("the window and the output limit follow a DeepSeek model", () => {
@@ -2268,26 +2165,19 @@ describe("DeepSeek support", () => {
   });
 
   test("a model that rejects thinking is retried without it, not failed", async () => {
-    const seen: { enable_thinking?: unknown }[] = [];
+    const seen: { thinking?: unknown }[] = [];
     const server = await serve({
       async fetch(req) {
-        const body = (await req.json()) as { enable_thinking?: unknown };
+        const body = (await req.json()) as { thinking?: unknown };
         seen.push(body);
-        if (body.enable_thinking) {
-          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: enable_thinking" } }), {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return new Response(sseChunk({ content: "ok" }, "stop") + "data: [DONE]\n\n", {
-          headers: { "Content-Type": "text/event-stream" },
-        });
+        if (body.thinking) return refusal("Unsupported parameter: enable_thinking");
+        return sse(text("ok"), stop());
       },
     });
     try {
       const events: StreamEvent[] = [];
       for await (const ev of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "deepseek-v4.1-flash", reasoning: "high", mcpServers: {} },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "deepseek-v4.1-flash", reasoning: "high", mcpServers: {} },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning: "high",
@@ -2296,8 +2186,8 @@ describe("DeepSeek support", () => {
         events.push(ev);
       }
       expect(seen.length).toEqual(2);
-      expect(seen[0]?.enable_thinking).toBeDefined();
-      expect(seen[1]?.enable_thinking).toBeUndefined();
+      expect(seen[0]?.thinking).toBeDefined();
+      expect(seen[1]?.thinking).toBeUndefined();
       expect(doneOf(events).content).toBe("ok");
     } finally {
       server.stop(true);
@@ -2305,32 +2195,22 @@ describe("DeepSeek support", () => {
   });
 
   test("the thinking adjustment is remembered by the following steps", async () => {
-    // Every step used to send `enable_thinking` again, get a 400 and retry: one wasted request per step.
-    const bodies: { enable_thinking?: unknown }[] = [];
+    // Every step used to send `thinking` again, get a 400 and retry: one wasted request per step.
+    const bodies: { thinking?: unknown }[] = [];
     let accepted = 0;
     const server = await serve({
       async fetch(req) {
-        const body = (await req.json()) as { enable_thinking?: unknown };
+        const body = (await req.json()) as { thinking?: unknown };
         bodies.push(body);
-        if (body.enable_thinking) {
-          return new Response(JSON.stringify({ error: { message: "Unsupported parameter: enable_thinking" } }), {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
+        if (body.thinking) return refusal("Unsupported parameter: enable_thinking");
         accepted++;
-        const chunks = accepted === 1
-          ? [sseChunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "passo", arguments: "{}" } }] }, "tool_calls")]
-          : [sseChunk({ content: "fim" }, "stop")];
-        return new Response(chunks.join("") + "data: [DONE]\n\n", {
-          headers: { "Content-Type": "text/event-stream" },
-        });
+        return accepted === 1 ? sse(tool("passo", {}, "c1"), stop("tool_use")) : sse(text("fim"), stop());
       },
     });
     try {
       const events: StreamEvent[] = [];
       for await (const ev of streamChat({
-        config: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: "k", model: "deepseek-v4.1-flash", reasoning: "high", mcpServers: {} },
+        config: { baseURL: `http://127.0.0.1:${server.port}`, apiKey: "k", model: "deepseek-v4.1-flash", reasoning: "high", mcpServers: {} },
         messages: [{ role: "user", content: "faça" }],
         tools: [{ server: "local", name: "passo", description: "passo", inputSchema: { type: "object", properties: {} } }],
         reasoning: "high",
@@ -2338,18 +2218,18 @@ describe("DeepSeek support", () => {
       })) {
         events.push(ev);
       }
-      // 1 refused + 1 with the tool call + 1 final: step 2 did not try `enable_thinking` again.
+      // 1 refused + 1 with the tool call + 1 final: step 2 did not try `thinking` again.
       expect(bodies).toHaveLength(3);
-      expect(bodies.filter((b) => b.enable_thinking !== undefined)).toHaveLength(1);
+      expect(bodies.filter((b) => b.thinking !== undefined)).toHaveLength(1);
       expect(doneOf(events).content).toBe("fim");
     } finally {
       server.stop(true);
     }
   });
 
-  test("the finish reasons only DeepSeek documents end with a warning, not silence", async () => {
-    for (const finish of ["insufficient_system_resource", "aborted"]) {
-      const provider = await scriptedProvider([sseResponse([sseChunk({ content: "meia resposta" }), sseChunk({}, finish)])]);
+  test("the stop reasons only DeepSeek documents end with a warning, not silence", async () => {
+    for (const reason of ["insufficient_system_resource", "aborted"]) {
+      const provider = await scriptedProvider([() => sse(text("meia resposta"), stop(reason))]);
       try {
         const done = doneOf(await collect(provider.url, "none"));
         expect(done.content).toContain("meia resposta");
@@ -2365,15 +2245,15 @@ describe("the reasoning of a tool-call turn", () => {
   // The assistant message of a tool-call step once stopped storing its reasoning, which the
   // models need back on the next request.
   test("the known families keep it; an unknown model does not", () => {
-    const cfg = (baseURL: string, model: string): AppConfig => ({ baseURL, apiKey: "k", model, reasoning: "high", mcpServers: {} });
+    const cfg = (model: string): AppConfig => ({ baseURL: "https://exemplo.test", apiKey: "k", model, reasoning: "high", mcpServers: {} });
     expect(keepsReasoning("qwen4-max")).toBe(true);
     expect(keepsReasoning("deepseek-v4.1-flash")).toBe(true);
     expect(keepsReasoning("deepseek-ai/DeepSeek-V4-Pro")).toBe(true);
     expect(keepsReasoning("modelo-generico")).toBe(false);
     // A message that already carries the reasoning is sent back only to those families.
-    const assistant: ChatMessage = { role: "assistant", content: "", reasoning: "pensei" };
-    expect("reasoning_content" in (buildOpenAIMessages(cfg("https://exemplo.test/v1", "qwen4-max"), [assistant])[0] as object)).toBe(true);
-    expect("reasoning_content" in (buildOpenAIMessages(cfg("https://exemplo.test/v1", "modelo-generico"), [assistant])[0] as object)).toBe(false);
+    const assistant: ChatMessage = { role: "assistant", content: "ok", reasoning: "pensei" };
+    expect(flat(buildMessages(cfg("qwen4-max"), [assistant]))).toEqual([{ role: "assistant", content: "ok", thinking: "pensei" }]);
+    expect(flat(buildMessages(cfg("modelo-generico"), [assistant]))).toEqual([{ role: "assistant", content: "ok" }]);
   });
 });
 
@@ -2696,26 +2576,16 @@ describe("wrapped prompt redraw", () => {
 });
 
 describe("Fase 9 — auditoria 0.21.0", () => {
-  const base: AppConfig = { baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
-  const sseResponse = (chunks: unknown[]) =>
-    new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
-      headers: { "Content-Type": "text/event-stream" },
-    });
-  const chunk = (delta: unknown, finish_reason: string | null = null) => ({
-    id: "x",
-    object: "chat.completion.chunk",
-    model: "m",
-    choices: [{ index: 0, delta, finish_reason }],
-  });
+  const base: AppConfig = { baseURL: "http://127.0.0.1:1", apiKey: "k", model: "m", reasoning: "none", mcpServers: {} };
 
   test("A02: runSetup preserves the stored fields it does not edit", async () => {
     const dir = join(tmp, "wizard_preserve");
     await mkdir(dir, { recursive: true });
     const stored = {
-      baseURL: "https://exemplo.com/v1",
+      baseURL: "https://exemplo.com",
       apiKey: "sk-chave-existente-1234",
       model: "m1",
-      provider: "openai-chat",
+      provider: "anthropic-messages",
       reasoning: "high",
       mode: "sistema",
       system: "prompt fixo",
@@ -2768,31 +2638,16 @@ describe("Fase 9 — auditoria 0.21.0", () => {
     }
   });
 
-  test("A05: the openai-chat usage event includes cachedTokens", async () => {
+  test("A05: the usage event includes what the cache read and wrote", async () => {
     const server = await serve({
       fetch() {
-        return sseResponse([
-          chunk({ content: "ok" }),
-          chunk({}, "stop"),
-          {
-            id: "x",
-            object: "chat.completion.chunk",
-            model: "m",
-            choices: [],
-            usage: {
-              prompt_tokens: 1000,
-              completion_tokens: 500,
-              total_tokens: 1500,
-              prompt_tokens_details: { cached_tokens: 200 },
-            },
-          },
-        ]);
+        return sse(text("ok"), stop(), usage({ input: 700, output: 500, cached: 200, cacheWrite: 100 }));
       },
     });
     try {
       const events: StreamEvent[] = [];
       for await (const ev of streamChat({
-        config: { ...base, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        config: { ...base, baseURL: `http://127.0.0.1:${server.port}` },
         messages: [{ role: "user", content: "oi" }],
         tools: [],
         reasoning: "none",
@@ -2800,7 +2655,7 @@ describe("Fase 9 — auditoria 0.21.0", () => {
       })) {
         events.push(ev);
       }
-      expect(events.find((e) => e.type === "usage")).toMatchObject({ promptTokens: 1000, completionTokens: 500, cachedTokens: 200 });
+      expect(events.find((e) => e.type === "usage")).toMatchObject({ promptTokens: 1000, completionTokens: 500, cachedTokens: 200, cacheWriteTokens: 100 });
     } finally {
       server.stop(true);
     }
@@ -2899,10 +2754,10 @@ describe("Fase 9 — auditoria 0.21.0", () => {
   test("M22: a provider without usage still reports estimated tokens and cost", async () => {
     const server = await serve({
       fetch() {
-        return sseResponse([chunk({ content: "ok" }), chunk({}, "stop")]);
+        return sse(text("ok"), stop());
       },
     });
-    const session = new AgentSession({ ...base, baseURL: `http://127.0.0.1:${server.port}/v1` }, {}, { interactive: false });
+    const session = new AgentSession({ ...base, baseURL: `http://127.0.0.1:${server.port}` }, {}, { interactive: false });
     try {
       const result = await runTurn(session, { prompt: "oi", quiet: true }, { out: () => {}, err: () => {} });
       expect(result.turnTokens).toBeGreaterThan(0);
@@ -2919,20 +2774,13 @@ describe("Fase 9 — auditoria 0.21.0", () => {
   test("M23: semantic compaction usage reaches onUsage and the session cost", async () => {
     const server = await serve({
       async fetch() {
-        return Response.json({
-          id: "x",
-          object: "chat.completion",
-          created: 0,
-          model: "m",
-          choices: [{ index: 0, message: { role: "assistant", content: "## Objetivo\nresumo" }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150, prompt_tokens_details: { cached_tokens: 20 } },
-        });
+        return Response.json(message([text("## Objetivo\nresumo"), usage({ input: 100, output: 30, cached: 20 })]));
       },
     });
     try {
       const usages: number[][] = [];
       const text = await summarizeHistory({
-        config: { ...base, baseURL: `http://127.0.0.1:${server.port}/v1` },
+        config: { ...base, baseURL: `http://127.0.0.1:${server.port}` },
         messages: [{ role: "user", content: "oi" }],
         onUsage: (prompt, completion, cached = 0) => usages.push([prompt, completion, cached]),
       });
@@ -3223,21 +3071,21 @@ describe("CLI real em PTY: rascunho e cancelamento", () => {
 });
 
 describe("modelos perdidos (teste com modelos reais)", () => {
-  const baseURL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+  const baseURL = "https://dashscope-intl.aliyuncs.com/apps/anthropic";
 
   test("modelo só de texto recusa imagem com orientação, e os que enxergam seguem aceitando", async () => {
     for (const model of ["glm-5.2", "zai-org/GLM-5.3", "qwen3.7-max", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731"]) {
       expect(isTextOnlyModel(model)).toBe(true);
-      expect(mediaTransportFor({ baseURL, model })).toBe("text-only");
+      expect(mediaTransportFor({ model })).toBe("text-only");
     }
     for (const model of ["glm-5.4", "glm-5.2v", "qwen3.7-plus", "qwen4-max", "deepseek-v4.1-flash-1214", "auto"]) {
       expect(isTextOnlyModel(model)).toBe(false);
-      expect(mediaKindsFor({ baseURL, model }).allowImage).not.toBe(false);
+      expect(mediaKindsFor({ model }).allowImage).not.toBe(false);
     }
     const file = join(tempDir(), "foto.png");
     writeFileSync(file, "x");
-    await expect(loadMedia(file, mediaKindsFor({ baseURL, model: "glm-5.2" }))).rejects.toThrow(/só lê texto[\s\S]*\/model qwen4-max/);
-    expect((await loadMedia(file, mediaKindsFor({ baseURL, model: "glm-5.4" }))).kind).toBe("image");
+    await expect(loadMedia(file, mediaKindsFor({ model: "glm-5.2" }))).rejects.toThrow(/só lê texto[\s\S]*\/model qwen4-max/);
+    expect((await loadMedia(file, mediaKindsFor({ model: "glm-5.4" }))).kind).toBe("image");
     // The orientation for the model goes in the tool result only, not in the error the user reads.
     const config = { baseURL, apiKey: "k", model: "glm-5.2", reasoning: "high", mcpServers: {} } as unknown as AppConfig;
     expect((await runBuiltin("read_media", { path: file }, { cwd: tmpdir(), config })).result).toContain("nem instalar OCR");
@@ -3247,10 +3095,10 @@ describe("modelos perdidos (teste com modelos reais)", () => {
   test("trocar para um modelo só de texto não reenvia a imagem do histórico", () => {
     const message: ChatMessage = { role: "user", content: "veja", media: [{ kind: "image", path: "/a/foto.png", mime: "image/png", data: "eA==" }] };
     const sent = userContent(message, "text-only");
-    expect(typeof sent).toBe("string");
-    expect(sent).toContain("/a/foto.png");
-    expect(sent).not.toContain("Use read_media de novo");
-    expect(Array.isArray(userContent(message, "image"))).toBe(true);
+    expect(sent.map((block) => block.type)).toEqual(["text"]);
+    expect(sent[0]!.text).toContain("/a/foto.png");
+    expect(sent[0]!.text).not.toContain("Use read_media de novo");
+    expect(userContent(message, "image").map((block) => block.type)).toEqual(["text", "image"]);
   });
 
   async function turn(scripts: FakeScript[]) {
@@ -3266,8 +3114,8 @@ describe("modelos perdidos (teste com modelos reais)", () => {
     const empty: FakeScript = { kind: "text", text: "" };
     const recovered = await turn([empty, { kind: "text", text: "391" }]);
     expect(recovered.requests).toBe(2);
-    expect(recovered.bodies[0]!.reasoning_effort).toBe("high");
-    expect(recovered.bodies[1]!.reasoning_effort).toBeUndefined();
+    expect(recovered.bodies[0]!.output_config).toEqual({ effort: "high" });
+    expect(recovered.bodies[1]!.output_config).toBeUndefined();
     expect(recovered.events.some((ev) => ev.type === "retry")).toBe(true);
     expect(recovered.events.at(-1)).toMatchObject({ type: "done", content: "391" });
 
@@ -3307,7 +3155,7 @@ describe("modelos perdidos (teste com modelos reais)", () => {
 
 test("trocar de conversa logo depois do turno não perde o turno nem mistura o /undo", async () => {
   const store = new ConversationStore(tempDir());
-  const config = { baseURL: "https://exemplo.invalid/v1", apiKey: "k", model: "m", reasoning: "none", mode: "programação", mcpServers: {} } as unknown as AppConfig;
+  const config = { baseURL: "https://exemplo.invalid", apiKey: "k", model: "m", reasoning: "none", mode: "programação", mcpServers: {} } as unknown as AppConfig;
   const session = new AgentSession(config, {}, {
     store,
     stream: async function* () {
@@ -3645,8 +3493,7 @@ describe("erros do provedor", () => {
     const { createServer } = await import("node:http");
     const server = createServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-      res.end(`${chunk({ role: "assistant", content: "voltou" }, null)}${chunk({}, "stop")}data: [DONE]\n\n`);
+      res.end(sseBody([text("voltou"), stop()]));
     });
     session.onStreamEvent((event) => {
       if (event.type !== "retry") return;
@@ -3682,10 +3529,10 @@ describe("erros do provedor", () => {
       spy.mockRestore();
       await provider.close();
     }
-    expect(enrichError({ message: "Request timed out.", cause: timedOut() }, config("http://x/v1"))).toContain("demorou demais para abrir");
+    expect(enrichError({ message: "Request timed out.", cause: timedOut() }, config("http://x"))).toContain("demorou demais para abrir");
     const byWindows = { message: "Request timed out.", cause: { message: "fetch failed", cause: { code: "ETIMEDOUT", syscall: "connect" } } };
-    expect(enrichError(byWindows, config("http://x/v1"))).toContain("demorou demais para abrir");
-    expect(enrichError({ message: "read ETIMEDOUT", code: "ETIMEDOUT", syscall: "read" }, config("http://x/v1"))).toContain("caiu antes do fim");
+    expect(enrichError(byWindows, config("http://x"))).toContain("demorou demais para abrir");
+    expect(enrichError({ message: "read ETIMEDOUT", code: "ETIMEDOUT", syscall: "read" }, config("http://x"))).toContain("caiu antes do fim");
   }, 20_000);
 
   test("web_fetch indica o gh só quando a cota da API do GitHub acaba", () => {
@@ -3713,7 +3560,7 @@ describe("erros do provedor", () => {
   }, 20_000);
 
   test("as mensagens explicam o erro em português", () => {
-    const text = (err: unknown) => enrichError(err, config("http://x/v1"));
+    const text = (err: unknown) => enrichError(err, config("http://x"));
     expect(text({ message: "Connection error.", cause: { code: "ENOTFOUND" } })).toContain("confira a internet");
     expect(text({ message: "Connection error.", cause: { code: "ECONNREFUSED" } })).toContain("fora do ar");
     expect(text(new Error("ECONNRESET: The socket connection was closed unexpectedly."))).toContain("caiu antes do fim");
@@ -3756,14 +3603,12 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
   const write = (path: string, content: string) => ({ kind: "tool_calls" as const, calls: [{ name: "write_file", arguments: { path, content } }] });
 
   describe("histórico do próximo turno", () => {
-    test("chamada sem argumentos volta ao provedor como JSON válido", async () => {
+    test("chamada sem argumentos volta ao provedor como objeto vazio", async () => {
       const fake = await startFakeProvider([{ kind: "tool_calls", calls: [{ name: "list_directory", arguments: "" }] }, { kind: "text", text: "fim" }]);
       const session = new AgentSession(configFor(fake.baseURL), {}, { cwd: tempDir() });
       try {
         await session.send("liste");
-        const sent = fake.requests[1]!.messages as { tool_calls?: { function: { arguments: string } }[] }[];
-        const raw = sent.find((m) => m.tool_calls)!.tool_calls![0]!.function.arguments;
-        expect(raw).toBe("{}");
+        expect(flat(fake.requests[1]!.json).find((m) => m.calls)!.calls![0]!.args).toEqual({});
       } finally {
         await session.close();
         await fake.close();
@@ -3774,7 +3619,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       const seen: ChatMessage[][] = [];
       let fail!: () => void;
       const failing = new Promise<void>((resolve) => { fail = resolve; });
-      const session = new AgentSession(configFor("http://127.0.0.1:1/v1"), {}, {
+      const session = new AgentSession(configFor("http://127.0.0.1:1"), {}, {
         cwd: tempDir(),
         stream: async function* (opts): AsyncGenerator<StreamEvent> {
           const adjustments = opts.takeSteering?.() ?? [];
@@ -3803,7 +3648,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
 
     test("hook que bloqueia a mensagem tira da tela ela, e não o ajuste", async () => {
       const cwd = tempDir();
-      const session = new AgentSession(configFor("http://127.0.0.1:1/v1", { hooks: { onPromptSubmit: isWin ? "sleep 1; exit 2" : "sleep 0.5; exit 2" } }), {}, { cwd });
+      const session = new AgentSession(configFor("http://127.0.0.1:1", { hooks: { onPromptSubmit: isWin ? "sleep 1; exit 2" : "sleep 0.5; exit 2" } }), {}, { cwd });
       const turn = session.send("BLOQUEADA");
       await until(() => session.getState().streaming);
       expect(session.steer("AJUSTE")).toBe(true);
@@ -3833,10 +3678,10 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
         session.cancel();
         await turn;
         await session.send("e então?");
-        const sent = fake.requests.at(-1)!.messages as { role: string; content: unknown }[];
+        const sent = flat(fake.requests.at(-1)!.json);
         const last = sent.findLastIndex((m) => m.role === "tool");
         expect(sent.filter((m) => m.role === "tool")).toHaveLength(3);
-        expect(JSON.stringify(sent[last + 1])).toContain("image_url");
+        expect(sent[last + 1]!.media).toMatchObject([{ type: "image", source: { type: "base64", media_type: "image/png" } }]);
       } finally {
         await session.close();
         await fake.close();
@@ -4192,7 +4037,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
     const call = (name: string, args: Record<string, unknown>) => ({ kind: "tool_calls" as const, calls: [{ name, arguments: args }] });
     const subagentId = (result: string) => /sub_\w+/.exec(result)![0];
     /** What AgentSession gives the tools of the main turn. */
-    const mainContext = (cwd: string, baseURL = "http://127.0.0.1:1/v1") => {
+    const mainContext = (cwd: string, baseURL = "http://127.0.0.1:1") => {
       const { todos: _todos, ...context } = new SessionContext(cwd);
       return { ...context, cwd, config: configFor(baseURL) };
     };
@@ -4415,7 +4260,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       const cwd = tempDir();
       const path = join(cwd, "a.txt");
       writeFileSync(path, "A\nB\n");
-      const slow = { ...mainContext(cwd), config: configFor("http://127.0.0.1:1/v1", { hooks: { onEdit: isWin
+      const slow = { ...mainContext(cwd), config: configFor("http://127.0.0.1:1", { hooks: { onEdit: isWin
         ? `$c = [IO.File]::ReadAllText('${path}'); Set-Content '${join(cwd, "formatando")}' x; sleep -m 400; [IO.File]::WriteAllText('${path}', $c)`
         : `c=$(cat '${path}'); touch '${cwd}/formatando'; sleep 0.4; printf '%s\\n' "$c" > '${path}'` } }) };
       const first = runBuiltin("edit_file", { path, oldText: "A", newText: "A2" }, slow);
@@ -4461,7 +4306,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
     test("/undo espera parar de verdade o subagente encerrado logo antes", async () => {
       const cwd = repo();
       const late = join(cwd, "tarde.txt");
-      const session = new AgentSession(configFor("http://127.0.0.1:1/v1"), {}, {
+      const session = new AgentSession(configFor("http://127.0.0.1:1"), {}, {
         cwd,
         stream: async function* (opts): AsyncGenerator<StreamEvent> {
           await opts.executeTool("write_file", { path: join(cwd, "novo.txt"), content: "x" });
@@ -4558,7 +4403,7 @@ describe("histórico, cancelamento e /undo entre turnos", () => {
       const [a, b] = [fakeMcp(), fakeMcp()];
       mkdirSync(join(cwd, ".siliconflower", "agents"), { recursive: true });
       writeFileSync(join(cwd, ".siliconflower", "agents", "revisor.md"), "---\nname: revisor\ndescription: x\nmcp: a\n---\nRevise.");
-      const session = new AgentSession(configFor("http://127.0.0.1:1/v1", { mcpServers: { a: a.config, b: b.config } }), {}, { cwd });
+      const session = new AgentSession(configFor("http://127.0.0.1:1", { mcpServers: { a: a.config, b: b.config } }), {}, { cwd });
       try {
         await session.start();
         await until(() => session.mcpStatus() !== null);

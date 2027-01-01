@@ -145,6 +145,8 @@ export function estimateMessagesTokens(messages: ChatMessage[]): number {
   for (const msg of messages) {
     total += estimateTokens(msg.content);
     if (msg.reasoning) total += estimateTokens(msg.reasoning);
+    // The text of the blocks is the `reasoning` above: what they add is the encrypted part.
+    for (const block of msg.thinkingBlocks ?? []) total += estimateTokens(block.type === "thinking" ? block.signature : block.data);
     if (msg.media) total += msg.media.filter((a) => a.data).length * MEDIA_TOKEN_ESTIMATE;
     if (msg.toolCalls) {
       for (const tc of msg.toolCalls) {
@@ -219,6 +221,9 @@ export interface CompressOptions {
   /** Current plan (`todowrite`): it is the one thing the model cannot rebuild from the files. */
   plan?: TodoItem[];
 }
+
+/** The text and the blocks are the same thinking: one never goes without the other. */
+const NO_REASONING = { reasoning: undefined, thinkingBlocks: undefined } satisfies Partial<ChatMessage>;
 
 function shorten(text: string, max: number, note: string): string {
   return text.length > max ? `${text.slice(0, max)}${note}` : text;
@@ -423,7 +428,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
       return {
         ...msg,
         content: msg.content.slice(0, 1000) + `\n... [Resposta antiga reduzida]`,
-        reasoning: keepsReasoning(msg) ? msg.reasoning : undefined,
+        ...(keepsReasoning(msg) ? {} : NO_REASONING),
       };
     }
     return msg;
@@ -437,9 +442,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // stays complete and unmodified — shortening it would break both the preserved thinking and
   // the cached prefix).
   for (const message of result) {
-    message.reasoning = keepsReasoning(message) && message.reasoning !== undefined
-      ? message.reasoning
-      : undefined;
+    if (!keepsReasoning(message)) Object.assign(message, NO_REASONING);
   }
 
   // Keep every message so tool-call role ordering remains valid, and shrink what the model
@@ -479,7 +482,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // If metadata and many small messages still exceed the budget, discard the oldest turns.
   // Discard whole turns at once: dropping only the leading "assistant" message of a
   // tool-call turn would leave an orphan "tool" message at the front, which breaks the
-  // assistant(tool_calls) -> tool(result) pairing the OpenAI-compatible APIs require.
+  // assistant(tool_calls) -> tool(result) pairing the API requires.
   // Discarding costs a few tokens for the note that says so: count it from the first drop,
   // but never drop anything to make room for a note that would not exist otherwise.
   const noteSize = estimateMessagesTokens([compactionNote(messages.length, opts.plan)]);
@@ -548,7 +551,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
         for (const message of result) {
           if (message.reasoning === undefined) continue;
           const before = estimateMessagesTokens([message]);
-          message.reasoning = undefined;
+          Object.assign(message, NO_REASONING);
           total += estimateMessagesTokens([message]) - before;
         }
       }
@@ -579,7 +582,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
     for (const message of result) {
       if (message.reasoning === undefined) continue;
       const before = estimateMessagesTokens([message]);
-      message.reasoning = undefined;
+      Object.assign(message, NO_REASONING);
       total += estimateMessagesTokens([message]) - before;
     }
   }
@@ -593,7 +596,7 @@ export function compressHistory(messages: ChatMessage[], maxTokens = CONTEXT_TOK
   // A single recent message can exceed the whole context budget; bound it as a last resort.
   if (total > maxTokens && result.length <= 2) {
     const last = result[result.length - 1]!;
-    last.reasoning = undefined;
+    Object.assign(last, NO_REASONING);
     last.toolCalls = undefined;
     let charBudget = Math.max(0, Math.floor(maxTokens * CHARS_PER_TOKEN));
     last.content = last.content.slice(0, charBudget);

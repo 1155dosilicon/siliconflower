@@ -1,7 +1,8 @@
+import { API_VERSION } from "./providers/anthropic-messages.js";
 import { connectFailureReason } from "./providers/errors.js";
 import { isChatModel, modelNotice } from "./providers/catalog.js";
 import { modelFamily } from "./reasoning.js";
-import { adjustOneShotParams, initialOneShotParams, oneShotNote } from "./providers/one-shot.js";
+import { adjustOneShotParams, initialOneShotParams, oneShotNote, type OneShotParams } from "./providers/one-shot.js";
 import type { ProviderId } from "./types.js";
 
 const CHECK_TIMEOUT_MS = 30_000;
@@ -44,8 +45,8 @@ export async function checkProvider(
 ): Promise<ProviderCheck> {
   const notice = modelNotice(target.model);
   if (!isChatModel(target.model)) return { ok: false, message: notice!, status: 400 };
-  const url = `${target.baseURL.replace(/\/+$/, "")}/chat/completions`;
-  const headers = { Authorization: `Bearer ${target.apiKey}` };
+  const url = `${target.baseURL.replace(/\/+$/, "")}/v1/messages`;
+  const headers = { Authorization: `Bearer ${target.apiKey}`, "anthropic-version": API_VERSION };
   const post = (body: unknown) => fetchImpl(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
@@ -62,10 +63,9 @@ export async function checkProvider(
       model: target.model,
       reasoning: "high",
       maxTokens: CHECK_MAX_TOKENS,
-      includePreserve: false,
       includeEffort: family !== "generic",
     });
-    const send = (p: Record<string, unknown>) =>
+    const send = (p: OneShotParams) =>
       attempt({
         model: target.model,
         messages: [{ role: "user", content: CHECK_PROMPT }],

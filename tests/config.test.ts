@@ -6,8 +6,8 @@ import { validateBaseURL, validateModel } from "../src/wizard.js";
 describe("config", () => {
   test("o assistente só oferece e só aceita endereços https da Alibaba Cloud", () => {
     for (const { url } of ALIBABA_ENDPOINTS) expect(validateBaseURL(url)).toBe(true);
-    expect(validateBaseURL("https://meu-workspace.us-east-1.maas.aliyuncs.com/compatible-mode/v1")).toBe(true);
-    for (const url of ["https://api.siliconflow.cn/v1", "https://api.deepseek.com/v1", "https://aliyuncs.com.evil.test/v1", "https://fakealiyuncs.com/v1", "http://dashscope.aliyuncs.com/compatible-mode/v1", "texto"]) {
+    expect(validateBaseURL("https://meu-workspace.us-east-1.maas.aliyuncs.com/apps/anthropic")).toBe(true);
+    for (const url of ["https://api.siliconflow.cn/v1", "https://api.deepseek.com/v1", "https://aliyuncs.com.evil.test/v1", "https://fakealiyuncs.com/v1", "http://dashscope.aliyuncs.com/apps/anthropic", "texto"]) {
       expect(validateBaseURL(url)).toContain("aliyuncs.com");
     }
   });
@@ -20,7 +20,7 @@ describe("config", () => {
 
   test("isValid validates configuration completeness", () => {
     const valid: AppConfig = {
-      baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
       apiKey: "sk-123",
       model: "Qwen/Qwen3-Max",
       reasoning: "high",
@@ -76,7 +76,7 @@ describe("config", () => {
   });
 
   test("normalize drops the legacy provider key from config data", () => {
-    const norm = normalize({ provider: "anthropic-messages", model: "Qwen/Qwen3-Max" } as any);
+    const norm = normalize({ provider: "openai-chat", model: "Qwen/Qwen3-Max" } as any);
     expect("provider" in norm).toBe(false);
   });
 });

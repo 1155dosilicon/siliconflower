@@ -13,9 +13,11 @@ export interface TokenTotals {
   input: number;
   output: number;
   cached: number;
+  /** The share of `input` written to the prompt cache, which some models charge above the input price. */
+  cacheWrite?: number;
 }
 
-/** Cost broken down by kind. `cacheHit` is part of `input`, not added to it. */
+/** Cost broken down by kind. `input` is what did not come from the cache, and includes writing to it. */
 export interface MoneyCost {
   input: number;
   cacheHit: number;
@@ -38,12 +40,14 @@ export function parsePrices(value: unknown): PriceTable | undefined {
     const input = num(data.input);
     const output = num(data.output);
     const cacheHit = num(data.cacheHit);
+    const cacheWrite = num(data.cacheWrite);
     const currency = typeof data.currency === "string" && data.currency.trim() ? data.currency.trim().toUpperCase() : undefined;
-    if (input === undefined && output === undefined && cacheHit === undefined) continue;
+    if (input === undefined && output === undefined && cacheHit === undefined && cacheWrite === undefined) continue;
     out[key] = {
       ...(input !== undefined ? { input } : {}),
       ...(output !== undefined ? { output } : {}),
       ...(cacheHit !== undefined ? { cacheHit } : {}),
+      ...(cacheWrite !== undefined ? { cacheWrite } : {}),
       ...(currency ? { currency } : {}),
     };
   }
@@ -90,8 +94,9 @@ export function computeMoneyCost(price: ModelPrice, totals: TokenTotals): MoneyC
   const cachePrice = price.cacheHit ?? inputPrice;
   const input = Math.max(0, totals.input);
   const cached = Math.min(Math.max(0, totals.cached), input);
-  const fresh = input - cached;
-  const inputCost = (fresh * inputPrice) / 1_000_000;
+  const written = Math.min(Math.max(0, totals.cacheWrite ?? 0), input - cached);
+  const fresh = input - cached - written;
+  const inputCost = (fresh * inputPrice + written * (price.cacheWrite ?? inputPrice)) / 1_000_000;
   const cacheCost = (cached * cachePrice) / 1_000_000;
   const outputCost = (Math.max(0, totals.output) * outputPrice) / 1_000_000;
   return { input: inputCost, cacheHit: cacheCost, output: outputCost, total: inputCost + cacheCost + outputCost, currency };

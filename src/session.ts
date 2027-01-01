@@ -1,4 +1,4 @@
-import { NOT_RUN_AFTER_CANCEL, buildOpenAITools, streamChat, summarizeHistory } from "./llm.js";
+import { NOT_RUN_AFTER_CANCEL, buildTools, streamChat, summarizeHistory } from "./llm.js";
 import {
   McpManager,
   formatMcpToolIndex,
@@ -939,8 +939,8 @@ export class AgentSession {
       plan: this.context.todos.get(),
       inputBudget: Math.min(budget, 60_000),
       ...(signal ? { signal } : {}),
-      onUsage: (promptTokens, completionTokens, cachedTokens = 0) => {
-        this.addUsageCost(promptTokens, completionTokens, cachedTokens);
+      onUsage: (promptTokens, completionTokens, cachedTokens = 0, cacheWriteTokens = 0) => {
+        this.addUsageCost(promptTokens, completionTokens, cachedTokens, cacheWriteTokens);
         this.patch({
           ...(promptTokens + completionTokens > 0 ? { apiTokens: promptTokens + completionTokens } : {}),
           turnTokens: this.state.turnTokens + promptTokens + completionTokens,
@@ -952,6 +952,7 @@ export class AgentSession {
           completionTokens,
           totalTokens: promptTokens + completionTokens,
           cachedTokens,
+          cacheWriteTokens,
         });
       },
     });
@@ -1566,7 +1567,7 @@ export class AgentSession {
         media = await this.storeUploads(uploads);
       } catch (e) {
         // Nothing was sent to the model. The page checks the file type before sending, so
-        // this is rare (audio or video on a provider without them, a file too large).
+        // this is rare (a video on a model without it, a file too large).
         this.abort = null;
         this.patch({ error: `Anexo não enviado: ${e instanceof Error ? e.message : String(e)}` });
         return;
@@ -1765,7 +1766,8 @@ export class AgentSession {
             this.addUsageCost(
               ev.promptTokens ?? 0,
               ev.completionTokens ?? Math.max(0, (ev.totalTokens ?? 0) - (ev.promptTokens ?? 0)),
-              ev.cachedTokens ?? 0
+              ev.cachedTokens ?? 0,
+              ev.cacheWriteTokens ?? 0
             );
             this.patch({
               ...(ev.totalTokens ? { apiTokens: ev.totalTokens } : {}),
@@ -1883,13 +1885,13 @@ export class AgentSession {
   }
 
   /** Adds one request's usage to the turn and session totals and prices it when configured. */
-  private addUsageCost(input: number, output: number, cached: number): void {
+  private addUsageCost(input: number, output: number, cached: number, cacheWrite: number): void {
     const price = resolveModelPrice(this.config.prices, this.state.model);
     for (const acc of [this.turnCost, this.sessionCost]) {
       acc.totals.input += Math.max(0, input);
       acc.totals.output += Math.max(0, output);
       acc.totals.cached += Math.max(0, Math.min(cached, Math.max(0, input)));
-      if (price) acc.money = addMoneyCost(acc.money, computeMoneyCost(price.price, { input, output, cached }));
+      if (price) acc.money = addMoneyCost(acc.money, computeMoneyCost(price.price, { input, output, cached, cacheWrite }));
     }
   }
 
@@ -2229,7 +2231,7 @@ export class AgentSession {
       this.schemaTokens = {
         toolCount: tools.length,
         revision: this.toolsRevision,
-        tokens: estimateTokens(JSON.stringify(buildOpenAITools(tools))),
+        tokens: estimateTokens(JSON.stringify(buildTools(tools))),
       };
     }
     return this.schemaTokens.tokens;

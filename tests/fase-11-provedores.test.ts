@@ -6,18 +6,22 @@ import { isContextOverflow, isOutputLimitRejection } from "../src/providers/erro
 
 const refusal = (status: number, message: string) => ({ status, message, error: { message } });
 
-describe("M10 — estouro de contexto reconhecido no caminho OpenAI-compatible", () => {
+describe("M10 — estouro de contexto reconhecido", () => {
   test("isContextOverflow reconhece as mensagens dos provedores/ gateways", () => {
     const message = "The input token count (1048576) exceeds the maximum number of tokens allowed (1048575).";
     expect(isContextOverflow(refusal(400, message))).toBe(true);
     expect(isContextOverflow({ status: 400, error: { message } })).toBe(true);
     expect(isContextOverflow({ status: 400, error: { message: "maximum context length exceeded" } })).toBe(true);
+    expect(isContextOverflow(refusal(400, "Range of input length should be [1, 1048576]"))).toBe(true);
   });
 
   test("erro do limite de saída não é confundido com estouro de contexto", () => {
     const message = "max_tokens: 100000 exceeds the maximum number of tokens allowed (16384)";
     expect(isOutputLimitRejection(refusal(400, message))).toBe(true);
     expect(isContextOverflow(refusal(400, message))).toBe(false);
+    const range = "Range of max_completion_tokens should be [1, 131072]";
+    expect(isOutputLimitRejection(refusal(400, range))).toBe(true);
+    expect(isContextOverflow(refusal(400, range))).toBe(false);
     // A real context overflow that mentions max_tokens incidentally is still a context overflow.
     expect(
       isContextOverflow({ status: 400, error: { message: "This model's maximum context length is 8192 tokens; max_tokens was 100" } })
@@ -81,48 +85,47 @@ function captureFetch(responses: Response[]): { calls: CapturedRequest[]; fetchI
 
 const okJson = () => new Response("{}", { status: 200 });
 
-describe("M14 — provider-check usa sempre Chat Completions OpenAI-compatible", () => {
-  test("host antigo e provider explícito removido continuam caindo em /chat/completions", async () => {
+describe("M14 — provider-check usa sempre Anthropic Messages", () => {
+  test("qualquer host e modelo recebe o pedido em /v1/messages", async () => {
     const { calls, fetchImpl } = captureFetch([okJson()]);
     const check = await checkProvider(
-      { baseURL: "https://api.anthropic.com/v1", apiKey: "k-123456789", model: "claude-sonnet-4-5" },
+      { baseURL: "https://api.anthropic.com/", apiKey: "k-123456789", model: "claude-sonnet-4-5" },
       fetchImpl
     );
     expect(check.ok).toBe(true);
-    expect(calls[0]?.url).toBe("https://api.anthropic.com/v1/chat/completions");
+    expect(calls[0]?.url).toBe("https://api.anthropic.com/v1/messages");
     expect(calls[0]?.headers.Authorization).toBe("Bearer k-123456789");
-    expect(calls[0]?.body.max_completion_tokens).toBe(16);
+    expect(calls[0]?.body.max_tokens).toBe(16);
     expect(Array.isArray(calls[0]?.body.messages)).toBe(true);
   });
 
   test("um provedor chinês recebe os parâmetros do protocolo e a chave no Bearer", async () => {
     const { calls, fetchImpl } = captureFetch([okJson()]);
     const check = await checkProvider(
-      { baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKey: "k-123456789", model: "qwen4-max" },
+      { baseURL: "https://dashscope.aliyuncs.com/apps/anthropic", apiKey: "k-123456789", model: "qwen4-max" },
       fetchImpl
     );
     expect(check.ok).toBe(true);
-    expect(calls[0]?.url).toBe("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
+    expect(calls[0]?.url).toBe("https://dashscope.aliyuncs.com/apps/anthropic/v1/messages");
     expect(calls[0]?.headers.Authorization).toBe("Bearer k-123456789");
-    expect(calls[0]?.body.enable_thinking).toBe(true);
-    expect(calls[0]?.body.reasoning_effort).toBe("high");
+    expect(calls[0]?.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(calls[0]?.body.thinking).toEqual({ type: "enabled" });
+    expect(calls[0]?.body.output_config).toEqual({ effort: "high" });
   });
 
-  test("erro preserva o status e esconde a chave", async () => {
-    const { fetchImpl } = captureFetch([
-      new Response(
-        JSON.stringify({ type: "error", error: { message: "invalid key: k-123456789" } }),
-        { status: 401, headers: { "Content-Type": "application/json" } }
-      ),
-    ]);
-    const check = await checkProvider(
-      { baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", apiKey: "k-123456789", model: "deepseek-ai/DeepSeek-V4-Pro" },
-      fetchImpl
-    );
-    expect(check.ok).toBe(false);
-    expect(check.status).toBe(401);
-    expect(check.message).toContain("invalid key");
-    expect(check.message).toContain("***");
-    expect(check.message).not.toContain("k-123456789");
+  test("erro preserva o status e esconde a chave, no formato da Alibaba e no da Anthropic", async () => {
+    for (const body of [
+      { request_id: "req", code: "InvalidApiKey", message: "invalid key: k-123456789" },
+      { type: "error", error: { type: "authentication_error", message: "invalid key: k-123456789" } },
+    ]) {
+      const { fetchImpl } = captureFetch([Response.json(body, { status: 401 })]);
+      const check = await checkProvider(
+        { baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic", apiKey: "k-123456789", model: "deepseek-ai/DeepSeek-V4-Pro" },
+        fetchImpl
+      );
+      expect(check.ok).toBe(false);
+      expect(check.status).toBe(401);
+      expect(check.message).toBe("O provedor respondeu 401: invalid key: ***");
+    }
   });
 });

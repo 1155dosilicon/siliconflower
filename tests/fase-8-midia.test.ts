@@ -17,38 +17,38 @@ function pdfFile(name = "doc.pdf"): string {
   return path;
 }
 
-const CHAT: AppConfig = { baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", apiKey: "k", model: "Qwen/Qwen3-Max", reasoning: "none" };
+const CHAT: AppConfig = { baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic", apiKey: "k", model: "Qwen/Qwen3-Max", reasoning: "none" };
 const OMNI: AppConfig = { ...CHAT, model: "qwen3.5-omni" };
 
-describe("Fase 8 — mídia no caminho OpenAI-compatible", () => {
-  test("mediaKindsFor aceita imagens em todos e áudio/vídeo só onde o modelo aceita; PDF não tem parte comum", () => {
-    expect(mediaKindsFor(CHAT)).toEqual({ allowAudio: false, allowVideo: false, allowDocument: false });
-    expect(mediaKindsFor(OMNI)).toEqual({ allowAudio: true, allowVideo: true, allowDocument: false });
-    // A removed native endpoint is treated as the same OpenAI-compatible protocol.
-    const old = { baseURL: "https://api.anthropic.com", apiKey: "k", model: "claude-sonnet-4", reasoning: "none" } as AppConfig;
-    expect(mediaKindsFor(old)).toEqual({ allowAudio: false, allowVideo: false, allowDocument: false });
+describe("Fase 8 — mídia no protocolo Anthropic Messages", () => {
+  test("mediaKindsFor aceita imagens em todos e vídeo só onde o modelo aceita; PDF nunca", () => {
+    expect(mediaKindsFor(CHAT)).toEqual({ allowVideo: false, allowDocument: false });
+    expect(mediaKindsFor(OMNI)).toEqual({ allowVideo: true, allowDocument: false });
+    // A model outside the catalog takes images only, whatever the address.
+    const other = { baseURL: "https://api.anthropic.com", apiKey: "k", model: "claude-sonnet-4", reasoning: "none" } as AppConfig;
+    expect(mediaKindsFor(other)).toEqual({ allowVideo: false, allowDocument: false });
   });
 
   test("loadMedia aceita PDF quando permitido e recusa com mensagem clara quando não", async () => {
     const path = pdfFile();
-    const attachment = await loadMedia(path, { allowAudio: false, allowVideo: false, allowDocument: true });
+    const attachment = await loadMedia(path, { allowVideo: false, allowDocument: true });
     expect(attachment).toMatchObject({
       kind: "document",
       mime: "application/pdf",
       path,
       data: PDF_BYTES.toString("base64"),
     });
-    await expect(loadMedia(path, { allowAudio: false, allowVideo: false })).rejects.toThrow(
-      "PDF não é suportado pela API da Alibaba"
+    await expect(loadMedia(path, { allowVideo: false })).rejects.toThrow(
+      "PDF não é suportado; envie apenas imagens"
     );
     const audio = join(dir, "a.mp3");
     writeFileSync(audio, "conteudo");
-    await expect(loadMedia(audio, { allowAudio: false, allowVideo: false, allowDocument: true })).rejects.toThrow(
-      "áudio só está disponível nos modelos Qwen-Omni"
+    await expect(loadMedia(audio, { allowVideo: false, allowDocument: true })).rejects.toThrow(
+      "áudio não é suportado; envie apenas imagens"
     );
   });
 
-  test("read_media aceita imagem em todos e áudio/vídeo só no Qwen-Omni; PDF é recusado", async () => {
+  test("read_media aceita imagem em todos e vídeo só no Qwen-Omni; áudio e PDF são recusados", async () => {
     const image = join(dir, "read.png");
     writeFileSync(image, "png");
     expect((await runBuiltin("read_media", { path: image }, { config: CHAT })).isError).toBe(false);
@@ -56,8 +56,16 @@ describe("Fase 8 — mídia no caminho OpenAI-compatible", () => {
 
     const audio = join(dir, "b.wav");
     writeFileSync(audio, "x");
-    expect((await runBuiltin("read_media", { path: audio }, { config: CHAT })).isError).toBe(true);
-    expect((await runBuiltin("read_media", { path: audio }, { config: OMNI })).isError).toBe(false);
+    for (const config of [CHAT, OMNI]) {
+      const res = await runBuiltin("read_media", { path: audio }, { config });
+      expect(res.isError).toBe(true);
+      expect(res.result).toContain("áudio não é suportado");
+    }
+
+    const video = join(dir, "b.mp4");
+    writeFileSync(video, "x");
+    expect((await runBuiltin("read_media", { path: video }, { config: CHAT })).isError).toBe(true);
+    expect((await runBuiltin("read_media", { path: video }, { config: OMNI })).isError).toBe(false);
 
     const path = pdfFile("read.pdf");
     const refused = await runBuiltin("read_media", { path }, { config: CHAT });

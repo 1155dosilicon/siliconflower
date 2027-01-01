@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import type { AppConfig, ChatMessage, MediaAttachment, MediaKind } from "../types.js";
-import { isQwenOmniModel, isTextOnlyModel, isVideoModel } from "../reasoning.js";
+import { isTextOnlyModel, isVideoModel } from "../reasoning.js";
 
 const FORMATS: Record<string, { kind: MediaKind; mime: string }> = {
   ".jpg": { kind: "image", mime: "image/jpeg" },
@@ -34,20 +34,17 @@ const MAX_FPS = 10;
 export interface LoadMediaOptions {
   /** Images: every model except the text-only ones (default: true). */
   allowImage?: boolean;
-  /** Audio: Qwen-Omni. */
-  allowAudio: boolean;
   /** Video: see `isVideoModel`. */
   allowVideo: boolean;
-  /** PDF: Alibaba's Chat Completions does not accept it. */
+  /** PDF: not sent yet. */
   allowDocument?: boolean;
   fps?: unknown;
 }
 
-/** What the model takes in a user message: `omni` adds audio and video to images, `video` only video. */
-export type MediaTransport = "omni" | "video" | "image" | "text-only";
+/** What the model takes in a user message: `video` is images and video. Audio has no block in this protocol. */
+export type MediaTransport = "video" | "image" | "text-only";
 
 const MEDIA_KINDS: Record<MediaTransport, { image: boolean; audio: boolean; video: boolean }> = {
-  omni: { image: true, audio: true, video: true },
   video: { image: true, audio: false, video: true },
   image: { image: true, audio: false, video: false },
   "text-only": { image: false, audio: false, video: false },
@@ -65,7 +62,6 @@ export const BLIND_ADVICE =
 /** The media the configured model accepts. */
 export function mediaTransportFor(config: Pick<AppConfig, "model">): MediaTransport {
   if (isTextOnlyModel(config.model)) return "text-only";
-  if (isQwenOmniModel(config.model)) return "omni";
   return isVideoModel(config.model) ? "video" : "image";
 }
 
@@ -73,25 +69,24 @@ export function mediaTransportFor(config: Pick<AppConfig, "model">): MediaTransp
 export function mediaKindsFor(config: Pick<AppConfig, "model">): {
   /** Only present (false) for text-only models. */
   allowImage?: false;
-  allowAudio: boolean;
   allowVideo: boolean;
   allowDocument: boolean;
 } {
   const kinds = MEDIA_KINDS[mediaTransportFor(config)];
-  return { ...(kinds.image ? {} : { allowImage: false }), allowAudio: kinds.audio, allowVideo: kinds.video, allowDocument: false };
+  return { ...(kinds.image ? {} : { allowImage: false }), allowVideo: kinds.video, allowDocument: false };
 }
 
 /** Throws with a message for the model when the file cannot be sent. */
 export async function loadMedia(path: string, opts: LoadMediaOptions): Promise<MediaAttachment> {
   const format = FORMATS[extname(path).toLowerCase()];
   if (!format) throw new Error(`formato não suportado. Use: ${Object.keys(FORMATS).join(", ")}`);
-  if (opts.allowImage === false && format.kind !== "document") {
-    throw new Error(`o modelo atual só lê texto e não recebe imagem, áudio nem vídeo; troque para um modelo com visão ${VISION_MODELS}`);
+  // First: no model takes it, so suggesting another one would not help.
+  if (format.kind === "audio") {
+    const accepted = opts.allowImage === false ? "" : `; envie apenas imagens${opts.allowVideo ? " ou vídeo" : ""}`;
+    throw new Error(`áudio não é suportado${accepted}`);
   }
-  if (format.kind === "audio" && !opts.allowAudio) {
-    throw new Error(
-      `áudio só está disponível nos modelos Qwen-Omni; neste modelo, envie apenas imagens${opts.allowVideo ? " ou vídeo" : ""}`
-    );
+  if (opts.allowImage === false && format.kind !== "document") {
+    throw new Error(`o modelo atual só lê texto e não recebe imagem nem vídeo; troque para um modelo com visão ${VISION_MODELS}`);
   }
   if (format.kind === "video" && !opts.allowVideo) {
     throw new Error(
@@ -99,7 +94,7 @@ export async function loadMedia(path: string, opts: LoadMediaOptions): Promise<M
     );
   }
   if (format.kind === "document" && !opts.allowDocument) {
-    throw new Error("PDF não é suportado pela API da Alibaba; envie apenas imagens");
+    throw new Error("PDF não é suportado; envie apenas imagens");
   }
   const info = await stat(path);
   if (!info.isFile()) throw new Error("o caminho não é um arquivo");
@@ -184,63 +179,30 @@ export function rejectMedia(messages: ChatMessage[]): void {
   }
 }
 
-const AUDIO_FORMATS: Record<string, string> = {
-  ".mp3": "mp3",
-  ".wav": "wav",
-  ".flac": "flac",
-  ".m4a": "m4a",
-  ".ogg": "ogg",
-  "audio/mpeg": "mp3",
-  "audio/mp3": "mp3",
-  "audio/wav": "wav",
-  "audio/x-wav": "wav",
-  "audio/wave": "wav",
-  "audio/flac": "flac",
-  "audio/x-flac": "flac",
-  "audio/mp4": "m4a",
-  "audio/m4a": "m4a",
-  "audio/x-m4a": "m4a",
-  "audio/ogg": "ogg",
-};
-
-/** The `format` field Qwen-Omni requires for audio input (e.g. "mp3", "wav"). */
-export function audioFormatOf(attachment: Pick<MediaAttachment, "path" | "mime">): string {
-  const ext = extname(attachment.path).toLowerCase();
-  const mime = attachment.mime.toLowerCase();
-  return AUDIO_FORMATS[ext] ?? AUDIO_FORMATS[mime] ?? mime.split("/")[1] ?? "mp3";
-}
-
-function dataUrl(attachment: MediaAttachment, emptyMime = false): string {
-  return `data:${emptyMime ? "" : attachment.mime};base64,${attachment.data}`;
-}
-
-function mediaPart(attachment: MediaAttachment): Record<string, unknown> {
-  if (attachment.kind === "image") return { type: "image_url", image_url: { url: dataUrl(attachment) } };
-  // Audio and video use the `data:;base64,` form (no MIME) of the Model Studio docs.
-  if (attachment.kind === "audio") {
-    return { type: "input_audio", input_audio: { data: dataUrl(attachment, true), format: audioFormatOf(attachment) } };
-  }
+/** The `source` has the MIME type apart from the Base64, never a data URL. */
+function mediaBlock(attachment: MediaAttachment): Record<string, unknown> {
   return {
-    type: "video_url",
-    video_url: { url: dataUrl(attachment, true) },
+    type: attachment.kind,
+    source: { type: "base64", media_type: attachment.mime, data: attachment.data },
     ...(attachment.fps !== undefined ? { fps: attachment.fps } : {}),
   };
 }
 
 function omittedNote(attachment: MediaAttachment, textOnly: boolean): string {
   if (textOnly) return `[O modelo atual só lê texto e não recebeu o conteúdo desta mídia: ${attachment.path}. O que já foi dito sobre ela nesta conversa continua valendo. ${BLIND_ADVICE}]`;
+  if (attachment.kind === "audio") return `[Áudio não é suportado e o modelo não recebeu o conteúdo dele: ${attachment.path}.]`;
   return attachment.rejected
     ? `[O provedor recusou esta mídia e o modelo não recebeu o conteúdo dela: ${attachment.path}. ${BLIND_ADVICE}]`
     : `[Mídia lida antes e não reenviada: ${attachment.path}. Use read_media de novo se ainda precisar dela.]`;
 }
 
-/** Plain text when no file can be sent. */
-export function userContent(message: ChatMessage, transport: MediaTransport): string | Record<string, unknown>[] {
+/** The blocks of a user message: the text, with a note for each file left out, and the files. */
+export function userContent(message: ChatMessage, transport: MediaTransport): Record<string, unknown>[] {
   const kinds = MEDIA_KINDS[transport];
   const sendable = (a: MediaAttachment) => Boolean(a.data) && a.kind !== "document" && kinds[a.kind];
   const media = message.media ?? [];
   const notes = media.filter((a) => !sendable(a)).map((a) => omittedNote(a, transport === "text-only"));
   const text = [message.content, ...notes].filter(Boolean).join("\n");
-  const parts = media.filter(sendable).map(mediaPart);
-  return parts.length ? [{ type: "text", text }, ...parts] : text;
+  const files = media.filter(sendable).map(mediaBlock);
+  return [...(text || !files.length ? [{ type: "text", text }] : []), ...files];
 }

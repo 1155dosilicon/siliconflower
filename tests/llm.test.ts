@@ -1,30 +1,32 @@
 import { describe, expect, test } from "vitest";
-import { buildOpenAIMessages, buildOpenAITools, enrichError } from "../src/llm.js";
+import { buildMessages, buildTools, enrichError } from "../src/llm.js";
 import type { AppConfig, ChatMessage, McpTool } from "../src/types.js";
 
 const testConfig: AppConfig = {
-  baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  baseURL: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
   apiKey: "test-key",
-  // A generic model name: this file checks the generic OpenAI message structure. The
-  // `reasoning_content` that the Chinese families add has its own tests.
+  // A generic model name: this file checks the message structure. The thinking
+  // blocks that the Chinese families add have their own tests.
   model: "modelo-generico",
   system: "You are a helpful coding assistant.",
   reasoning: "high",
   mode: "programação",
 };
 
-describe("OpenAI LLM adapter", () => {
-  test("builds OpenAI message structure with system and user messages", () => {
+describe("Anthropic Messages LLM adapter", () => {
+  test("builds the message structure, with the system prompt apart", () => {
     const messages: ChatMessage[] = [
       { role: "user", content: "Hello!" },
       { role: "assistant", content: "Hi! How can I help?" },
     ];
 
-    const result = buildOpenAIMessages(testConfig, messages);
-    expect(result.length).toBe(3);
-    expect(result[0]).toEqual({ role: "system", content: "You are a helpful coding assistant." });
-    expect(result[1]).toEqual({ role: "user", content: "Hello!" });
-    expect(result[2]).toEqual({ role: "assistant", content: "Hi! How can I help?" });
+    expect(buildMessages(testConfig, messages)).toEqual({
+      system: [{ type: "text", text: "You are a helpful coding assistant." }],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Hello!" }] },
+        { role: "assistant", content: [{ type: "text", text: "Hi! How can I help?" }] },
+      ],
+    });
   });
 
   test("properly formats tool calls and tool responses", () => {
@@ -47,27 +49,21 @@ describe("OpenAI LLM adapter", () => {
       },
     ];
 
-    const result = buildOpenAIMessages({ ...testConfig, system: undefined }, messages);
-    expect(result.length).toBe(2);
-    expect(result[0]).toEqual({
-      role: "assistant",
-      content: "",
-      tool_calls: [
+    expect(buildMessages({ ...testConfig, system: undefined }, messages)).toEqual({
+      messages: [
         {
-          id: "call_123",
-          type: "function",
-          function: { name: "read_file", arguments: '{"path":"src/index.ts"}' },
+          role: "assistant",
+          content: [{ type: "tool_use", id: "call_123", name: "read_file", input: { path: "src/index.ts" } }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "call_123", content: "file content here" }],
         },
       ],
     });
-    expect(result[1]).toEqual({
-      role: "tool",
-      content: "file content here",
-      tool_call_id: "call_123",
-    });
   });
 
-  test("builds OpenAI function tool definitions", () => {
+  test("builds the tool definitions", () => {
     const tools: McpTool[] = [
       {
         server: "builtin",
@@ -77,11 +73,13 @@ describe("OpenAI LLM adapter", () => {
       },
     ];
 
-    const openAiTools = buildOpenAITools(tools);
-    expect(openAiTools.length).toBe(1);
-    expect(openAiTools[0].type).toBe("function");
-    expect(openAiTools[0].function.name).toBe("test_tool");
-    expect(openAiTools[0].function.description).toBe("A test tool");
+    expect(buildTools(tools)).toEqual([
+      {
+        name: "test_tool",
+        description: "A test tool",
+        input_schema: { type: "object", properties: { query: { type: "string" } } },
+      },
+    ]);
   });
 
   test("enriches errors with HTTP status and helpful hints", () => {

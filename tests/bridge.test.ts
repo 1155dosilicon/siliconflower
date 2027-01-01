@@ -9,6 +9,7 @@ import { readLines, type BridgeCommand, type BridgeEvent } from "../src/bridge.j
 import { stripAnsi } from "../src/cli/ansi.js";
 import { SLASH_COMMANDS } from "../src/cli/commands.js";
 import { startFakeProvider, type FakeProvider, type FakeScript } from "./helpers/fake-provider.js";
+import { flat } from "./helpers/wire.js";
 import { isWin, processIds } from "./helpers/processes.js";
 
 const ENTRY = join(import.meta.dirname, "..", "src", "index.tsx");
@@ -63,8 +64,7 @@ class Bridge {
   }
   /** The result the model got from its last tool. */
   toolMessage(): string {
-    const messages = this.fake.requests.at(-1)!.messages as { role: string; content: string }[];
-    return messages.filter((m) => m.role === "tool").at(-1)?.content ?? "";
+    return flat(this.fake.requests.at(-1)!.json).filter((m) => m.role === "tool").at(-1)?.content ?? "";
   }
 }
 
@@ -215,7 +215,7 @@ describe("bridge: conversa", () => {
     b.send({ type: "send", text: "veja [Imagem 1]", files: [join(b.project, "imagem-1.png")] });
     await b.next("turn_end");
     expect(b.events.filter((e) => e.type === "error")).toEqual([]);
-    expect(JSON.stringify(b.fake.requests[0]!.messages)).toContain("data:image/png;base64,iVBOR");
+    expect(JSON.stringify(b.fake.requests[0]!.messages)).toContain('"media_type":"image/png","data":"iVBOR');
   }, 30_000);
 
   test("anexo que não existe dá erro sem gastar pedido", async () => {

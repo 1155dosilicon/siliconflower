@@ -9,6 +9,7 @@ import { resolveSamplingModel, samplingMessagesToChat, samplingOutputLimit, samp
 import { completeFromCache, getMcpPromptCompletion, MAX_COMPLETION_VALUES } from "../src/services/completion.js";
 import { AgentSession } from "../src/session.js";
 import { startFakeProvider, type FakeProvider } from "./helpers/fake-provider.js";
+import { flat } from "./helpers/wire.js";
 import type { AppConfig, StreamEvent } from "../src/types.js";
 
 const dirs: string[] = [];
@@ -308,7 +309,7 @@ describe("Fase 8 — cliente MCP: elicitation, sampling, completion e logging", 
 
     test("resolveSamplingModel respeita o catálogo chinês (todos falam o mesmo protocolo)", () => {
       const qwen: AppConfig = {
-        baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        baseURL: "https://dashscope.aliyuncs.com/apps/anthropic",
         apiKey: "k",
         model: "qwen4-max",
         reasoning: "none",
@@ -371,8 +372,8 @@ describe("Fase 8 — cliente MCP: elicitation, sampling, completion e logging", 
 
         const request = provider.requests[0]!;
         expect(request.model).toBe("meu-modelo");
-        expect(request.json.max_completion_tokens).toBe(32768);
-        const system = request.messages[0] as { role: string; content: string };
+        expect(request.json.max_tokens).toBe(32768);
+        const system = flat(request.json)[0]!;
         expect(system.role).toBe("system");
         expect(system.content).toBe("seja breve");
         expect(JSON.stringify(request.messages)).toContain("diga oi");
