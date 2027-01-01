@@ -6,6 +6,8 @@ Todas as mudanças relevantes ficam registradas aqui. O formato segue o
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-01
+
 ### Alterado
 - **O agente conversa com a Alibaba só pelo endpoint compatível com a Anthropic** (`/apps/anthropic/v1/messages`), no Token Plan e na API do Model Studio; o pacote `openai` saiu e o `@anthropic-ai/sdk` entrou (`src/providers/anthropic-messages.ts`, `src/llm.ts`).
 - **Endereço antigo é convertido sozinho**: `/compatible-mode/v1` no `config.json`, em `SILICONFLOWER_BASE_URL` ou em `--base-url` vira `/apps/anthropic`; chave, modelo, hooks e MCP ficam como estavam (`src/config.ts`).
