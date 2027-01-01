@@ -138,7 +138,7 @@ Exemplo completo do `config.json`:
 
 ```json
 {
-  "baseURL": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  "baseURL": "https://dashscope-intl.aliyuncs.com/apps/anthropic",
   "apiKey": "sk-...",
   "model": "qwen4-max",
   "modelProfiles": {
@@ -201,10 +201,10 @@ Exemplo completo do `config.json`:
 
 ### Provedores, catálogo e perfis
 
-- **Só Alibaba Cloud**: o `baseURL` é um endereço `https` de `aliyuncs.com` terminado em `/compatible-mode/v1`, e a chave vai em `Authorization: Bearer`. O `siliconflower config` oferece os mais comuns e só aceita endereços da Alibaba:
-  - Token Plan: `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`
-  - API do Model Studio, internacional: `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`
-  - API do Model Studio, China: `https://dashscope.aliyuncs.com/compatible-mode/v1`
+- **Só Alibaba Cloud**: o `baseURL` é um endereço `https` de `aliyuncs.com` terminado em `/apps/anthropic` (o endpoint da Alibaba compatível com a Anthropic), e a chave vai em `Authorization: Bearer`. Um endereço antigo, terminado em `/compatible-mode/v1`, é convertido sozinho, e o resto do `config.json` fica como está. O `siliconflower config` oferece os mais comuns e só aceita endereços da Alibaba:
+  - Token Plan: `https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic`
+  - API do Model Studio, internacional: `https://dashscope-intl.aliyuncs.com/apps/anthropic`
+  - API do Model Studio, China: `https://dashscope.aliyuncs.com/apps/anthropic`
   - outra região ou workspace: copie o endereço do painel. "Workspace endpoint is invalid" quer dizer que esse endereço não existe.
 - **Outros provedores não são suportados** desde a 0.23.0 (SiliconFlow, Xiaomi MiMo e as APIs próprias da DeepSeek e da Zhipu/Z.AI). Um `config.json` antigo não é bloqueado nem alterado, mas o pedido sai no formato da Alibaba e pode ser recusado. Para usá-los, fique na 0.22.x.
 - **Modelos testados**: `qwen4-max`, `qwen4-35b-a3b`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.6-flash`, `deepseek-v4.1-flash` (e `-1214`, `-1017`), `deepseek-v4-pro` (e `-0813`), `deepseek-v4-flash-0731`, `glm-5.4`, `glm-5.3`, `glm-5.2` e `auto` (a Alibaba escolhe o modelo).
@@ -215,7 +215,7 @@ Exemplo completo do `config.json`:
   - `none` desliga o raciocínio, menos no `glm-5.4` e no `glm-5.3`, que sempre pensam e não oferecem `none`.
   - `max` e `ultra` viram `xhigh` em Qwen3.7/3.6; nos outros, `ultra` vira `max`.
   - Em DeepSeek e GLM, `medium` vira `high`.
-- **Cache**: cada passo reenvia o histórico inteiro com o raciocínio integral, e a compactação descarta turnos antigos inteiros em vez de encurtá-lo, para o cache da Alibaba continuar valendo.
+- **Cache**: cada passo reenvia o histórico inteiro com o raciocínio integral, e a compactação descarta turnos antigos inteiros em vez de encurtá-lo, para o cache da Alibaba continuar valendo. O system e o fim do histórico vão marcados com `cache_control`: no `qwen4-max` isso grava um cache próprio, e nos outros testados o cache é automático.
 - **Perfis (`modelProfiles`)**: `main`, `subagent` e `compaction`; os dois últimos herdam `main`, que herda `model`. O resumo de compactação e os subagentes usam o modelo do perfil, então dá para usar um modelo barato para resumir/explorar sem trocar o principal.
 - **`/model`**: sem argumento abre a lista dos modelos testados, com o atual e os perfis marcados (durante uma resposta, e na tela antiga, só mostra essas informações); com argumento troca o modelo principal em tempo real (vale já na próxima mensagem). `-m/--model` e `SILICONFLOWER_MODEL` continuam valendo para a sessão.
 
@@ -289,7 +289,7 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 }
 ```
 
-- O casamento usa o nome exato, depois um prefixo do nome (`deepseek-ai/...` casa com `deepseek`, `qwen3.8` casa com `qwen3.8-max-0902`) e, por último, o id do catálogo (`modelSpec`); em empate vence a chave mais específica (mais longa). O prefixo do nome vence o id do catálogo para um id genérico não cobrar de um modelo o preço de outro. Sem `cacheHit`, os tokens do cache são cobrados pelo preço de entrada; sem `currency`, considera-se `USD`.
+- O casamento usa o nome exato, depois um prefixo do nome (`deepseek-ai/...` casa com `deepseek`, `qwen3.8` casa com `qwen3.8-max-0902`) e, por último, o id do catálogo (`modelSpec`); em empate vence a chave mais específica (mais longa). O prefixo do nome vence o id do catálogo para um id genérico não cobrar de um modelo o preço de outro. Sem `cacheHit`, os tokens lidos do cache são cobrados pelo preço de entrada; `cacheWrite` é o preço dos tokens gravados no cache e, sem ele, também vale o da entrada; sem `currency`, considera-se `USD`.
 - `/cost` mostra os tokens de entrada, cache e saída e o custo do turno e da sessão em moeda; se o modelo atual não tiver preço, mostra os tokens e um exemplo de configuração. Nada é consultado na rede: você é a fonte dos preços.
 - `run --json` ganha `turnCostMoney`, `sessionCost` e `currency` quando há preço, mantendo `turnTokens`/`turnCost`/`cachedTokens` como estão.
 
@@ -322,7 +322,7 @@ Quando um acaba, a interface pergunta se deve continuar, e o orçamento recomeç
 
 - **Imagem** (JPEG, PNG, GIF, WebP, BMP): todos, menos os modelos só de texto (`glm-5.2`, `glm-5.3`, `qwen3.7-max`, `deepseek-v4-pro` e `deepseek-v4-flash-0731`). Neles, qualquer mídia é recusada com a sugestão de um modelo com visão.
 - **Vídeo** (MP4, MOV, AVI, WMV): `qwen4-*`, `qwen3.8-*`, `qwen3.7-plus`, `qwen3.6-flash`, `glm-5.4` e `auto`.
-- **Áudio** (MP3, WAV, FLAC, M4A, OGG): só nos modelos Qwen-Omni.
+- **Áudio**: não é enviado a nenhum modelo; o arquivo é recusado com um aviso.
 - **PDF**: não é suportado pela API.
 
 Um pedido que o provedor recuse por causa do arquivo (400/413/415/422) passa por `rejectMedia`, que troca o anexo por uma nota e repete o pedido; as conversas salvas guardam só o caminho.
@@ -385,7 +385,7 @@ Ferramentas oferecidas ao cliente:
 
 | Ferramenta | O que faz |
 | :--- | :--- |
-| `ask` | Manda uma tarefa ou pergunta e espera a resposta final. Argumentos: `message`; opcionais `cwd` (pasta do projeto, padrão: a pasta onde o cliente iniciou o servidor), `conversation_id` ou `continue` (continuar uma conversa), `attachments` (até 4 imagens, áudios ou vídeos, conforme o provedor; PDF não é suportado), `mode`, `model`, `reasoning` e os limites `max_steps`, `max_tokens` e `max_minutes`. A resposta termina com o `conversation_id`, para continuar depois; se parou num limite ou num loop, diz o motivo (`stopped=...`) e que a resposta é um resumo parcial. |
+| `ask` | Manda uma tarefa ou pergunta e espera a resposta final. Argumentos: `message`; opcionais `cwd` (pasta do projeto, padrão: a pasta onde o cliente iniciou o servidor), `conversation_id` ou `continue` (continuar uma conversa), `attachments` (até 4 imagens ou vídeos, conforme o modelo; áudio e PDF não são suportados), `mode`, `model`, `reasoning` e os limites `max_steps`, `max_tokens` e `max_minutes`. A resposta termina com o `conversation_id`, para continuar depois; se parou num limite ou num loop, diz o motivo (`stopped=...`) e que a resposta é um resumo parcial. |
 | `list_conversations` | Lista as conversas salvas de um projeto, com o id de cada uma. |
 | `read_conversation` | Mostra as últimas mensagens de uma conversa salva. |
 
@@ -420,14 +420,14 @@ O log fica em `~/.siliconflower/logs/siliconflower.log` (`siliconflower logs --l
 - **O certificado do servidor não é confiável:** acontece em redes que inspecionam HTTPS (comum em empresas). Peça o certificado raiz à equipe de rede e aponte `NODE_EXTRA_CA_CERTS` para o arquivo `.pem` antes de abrir o siliconflower.
 - **Proxy:** `HTTP_PROXY`, `HTTPS_PROXY` e `NO_PROXY` valem para todos os pedidos, no formato `http://servidor:porta` (sem `http://` também serve). Com um endereço inválido o programa abre, mas os pedidos falham.
 - **HTTP 401:** confira a chave no `config.json` e em `SILICONFLOWER_API_KEY`.
-- **HTTP 404:** confira o endereço base (normalmente termina em `/v1`) e o nome exato do modelo.
+- **HTTP 404:** confira o endereço base (termina em `/apps/anthropic`) e o nome exato do modelo.
 - **`config.json` com erro:** a CLI mostra o problema e não mexe no arquivo, para não perder hooks e servidores MCP. Corrija-o num editor ou apague-o para configurar do zero.
 - **Hooks pararam depois de atualizar:** `<projeto>/.siliconflower/hooks.json` não roda mais, porque um repositório clonado poderia executar comandos assim. Mova o arquivo para `~/.siliconflower/workspaces/<workspace-id>/hooks.json`; `show_hooks` mostra o caminho exato.
 - **MCP não conecta:** a CLI mostra o aviso e as ferramentas nativas continuam. `programa não encontrado` no aviso quer dizer que o agente não acha o `command` (comum com `npx` do nvm, já que os comandos rodam sem carregar `.bashrc`/`.zshrc`): use o caminho completo, por exemplo `"command": "/home/você/.nvm/versions/node/<versão>/bin/node"` com o script do servidor em `args`, ou acerte o `PATH`.
 - **Alias ou função do shell não funciona em `execute_command` :** os comandos rodam com `$SHELL -c`, sem carregar `.bashrc`/`.zshrc` (no Windows, no PowerShell sem o `$PROFILE`). Use caminhos completos.
 - **Memória de outro projeto, ou nenhuma:** a memória de projeto só existe dentro de uma pasta com `SILICONFLOWER.md`/`AGENTS.md`. Confira com `siliconflower show` (linha `Project`).
 - **Comando em background parou ao fechar:** sair da CLI (ou terminar o `run`) encerra as tarefas em background da sessão. O que deve continuar precisa ser iniciado fora do agente (`systemd`, `tmux`, `nohup`; no Windows, o Agendador de Tarefas).
-- **Resposta ou arquivo cortado:** o limite de saída segue o catálogo (32768 por padrão; 393216 em DeepSeek V4; 262144 no qwen4 com raciocínio e 131072 sem; 131072 em Qwen3.8/3.7/3.6 e GLM; 16384 se o modelo recusar o valor). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com menos pensamento (`reasoning_effort` `low` ou o parâmetro de pensamento desligado quando o modelo permite); se acontecer de novo, baixe o raciocínio (`/reasoning`) ou divida o pedido.
+- **Resposta ou arquivo cortado:** o limite de saída segue o catálogo (32768 por padrão; 393216 em DeepSeek V4; 262144 no qwen4 com raciocínio e 131072 sem; 131072 em Qwen3.8/3.7/3.6 e GLM; 16384 se o modelo recusar o valor). O modelo é avisado e pode escrever em partes; num texto cortado, envie `continue`. Se o modelo gastar o limite inteiro pensando, sem escrever nada, o passo é repetido uma vez com menos pensamento (esforço `low`, ou o pensamento desligado quando o modelo permite); se acontecer de novo, baixe o raciocínio (`/reasoning`) ou divida o pedido.
 - **A conexão caiu no meio da resposta (`ECONNRESET`):** o passo é repetido até duas vezes, e a interface mostra "a conexão caiu; repetindo". Nenhuma ferramenta roda em dobro, porque elas só executam depois que a resposta termina.
 - **O agente não para de chamar ferramentas:** não há limite fixo de passos por mensagem, para tarefas longas irem até o fim. A mesma chamada com o mesmo resultado, ou o mesmo erro de uma ferramenta com argumentos diferentes, leva um aviso ao modelo na 3ª vez, uma instrução para mudar de abordagem na 5ª e para a resposta na 8ª (na CLI, pergunta antes); buscas seguidas sem resultado também são avisadas. Além disso, os [limites por resposta](#limites-por-resposta) fazem a interface perguntar se deve continuar. A qualquer momento, `Esc` encerra a resposta: o que as ferramentas já fizeram fica no histórico.
 - **`siliconflower: command not found`:** abra um novo terminal e confira se `~/.local/bin` está no `PATH`.

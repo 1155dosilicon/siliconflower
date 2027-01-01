@@ -161,7 +161,7 @@ Salva em `~/.siliconflower/config.json` (permissão `0600`) via `siliconflower c
 
 ```json
 {
-  "baseURL": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  "baseURL": "https://dashscope-intl.aliyuncs.com/apps/anthropic",
   "apiKey": "sk-...",
   "model": "qwen4-max",
   "reasoning": "high"
