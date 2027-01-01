@@ -8,7 +8,7 @@ Tela cheia em Rust, com MCP, controle de raciocínio, subagentes e os modelos da
 [![Versão](https://img.shields.io/badge/version-0.27.1-e879a9.svg)](https://github.com/1155dosilicon/siliconflower/releases/latest)
 [![Plataforma](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x86__64-0078D6.svg)](docs/PLATAFORMAS.md)
 [![MCP](https://img.shields.io/badge/MCP-cliente%20e%20servidor-8A63D2.svg)](#-junto-com-o-claude-code)
-[![Licença](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Licença](https://img.shields.io/badge/license-No--OpenAI_1.0-green.svg)](LICENSE)
 
 [**Baixar**](https://github.com/1155dosilicon/siliconflower/releases/latest) · [Guia de uso](docs/GUIA.md) · [Segurança](SECURITY.md) · [Novidades](CHANGELOG.md)
 
@@ -214,4 +214,4 @@ O log fica em `~/.siliconflower/logs/siliconflower.log`.
 
 ## 📄 Licença
 
-**MIT** ([LICENSE](LICENSE)).
+[No-OpenAI Source-Available License 1.0](LICENSE): licença de protesto, *source-available*, sem direitos para a OpenAI nem para uso com os modelos dela ([sobre](https://github.com/1155dosilicon/no-openai-license)). Versões publicadas antes desta mudança continuam sob a licença anterior.

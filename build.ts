@@ -141,7 +141,7 @@ function windowsProgram(node: Buffer, program: Buffer): Buffer {
       OriginalFilename: "siliconflower.exe",
       CompanyName: "1155dosilicon",
       FileDescription: "Siliconflower (CLI)",
-      LegalCopyright: "MIT",
+      LegalCopyright: "No-OpenAI License 1.0, 1155dosilicon",
       FileVersion: `${APP_VERSION}.0`,
       ProductVersion: `${APP_VERSION}.0`,
     });
